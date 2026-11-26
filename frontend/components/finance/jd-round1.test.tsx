@@ -9,7 +9,7 @@ import { t } from "@/lib/i18n";
 process.env.NEXT_PUBLIC_API_URL = "http://test.local/api";
 
 const server = setupServer();
-beforeAll(() => server.listen({ onUnhandledRequest: "warn" }));
+beforeAll(() => server.listen({ onUnhandledFrame: "warn" }));
 afterEach(() => server.resetHandlers());
 afterAll(() => server.close());
 
