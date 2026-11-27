@@ -1,8 +1,8 @@
 import { fireEvent, render, screen } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MovementSummaryWire } from "@/lib/api/finance";
 import { chartDeckFrameClass } from "@/components/ui/chartTheme";
-import { trendBuckets, trendRange } from "@/lib/finance/finance";
+import { currentPeriodRange, trendBuckets, trendRange } from "@/lib/finance/finance";
 import TotalTrendSection from "./TotalTrendSection";
 
 const mock = vi.hoisted(() => ({
@@ -83,11 +83,45 @@ beforeEach(() => {
   });
 });
 
+afterEach(() => {
+  vi.useRealTimers();
+});
+
 function renderOpen() {
   render(<TotalTrendSection />);
 }
 
 describe("TotalTrendSection", () => {
+  it.each([
+    [2024, 2, 1, 29],
+    [2026, 2, 28, 28],
+    [2026, 4, 15, 30],
+    [2026, 12, 31, 31],
+  ])("shows the current month by day for %i-%i-%i", (year, month, day, days) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(year, month - 1, day, 12));
+    const prefix = `${year}-${String(month).padStart(2, "0")}`;
+    const first = `${prefix}-01`;
+    const last = `${prefix}-${days}`;
+    mock.summary.mockReturnValue({
+      data: summary({ buckets: [
+        { key: first, from: first, to: first, expense: "30.00", income: "10.00" },
+        { key: last, from: last, to: last, expense: "70.00", income: "30.00" },
+        { key: "2020-01-01", from: "2020-01-01", to: "2020-01-01", expense: "999.00", income: "999.00" },
+      ] }),
+      error: undefined,
+      isLoading: false,
+    });
+    renderOpen();
+    expect(mock.summary).toHaveBeenCalledWith({ from: first, to: last, group: "day" });
+    const rows = mock.chart.current?.data as { bucket: string; expense: number; income: number }[];
+    expect(rows).toHaveLength(days);
+    expect(rows[0]).toMatchObject({ bucket: first, expense: 30, income: 10 });
+    expect(rows[1]).toMatchObject({ bucket: `${prefix}-02`, expense: 0, income: 0 });
+    expect(rows.at(-1)).toMatchObject({ bucket: last, expense: 70, income: 30 });
+    expect(screen.getByText(/^Gastos:/)).toHaveTextContent("Gastos: $ 100");
+    expect(screen.getByText(/^Ingresos:/)).toHaveTextContent("Ingresos: $ 40");
+  });
   it("arranca abierta con los hooks de datos y el panel montados", () => {
     render(<TotalTrendSection />);
     const trigger = screen.getByRole("button", { name: "Gastos vs. ingresos" });
@@ -110,7 +144,8 @@ describe("TotalTrendSection", () => {
     expect(mock.summary).toHaveBeenCalledTimes(1);
     expect(mock.movements).not.toHaveBeenCalled();
     expect(mock.prefs).toHaveBeenCalledTimes(1);
-    expect(mock.chart.current?.data).toHaveLength(12);
+    const today = new Date();
+    expect(mock.chart.current?.data).toHaveLength(new Date(today.getFullYear(), today.getMonth() + 1, 0).getDate());
   });
 
   it("bautiza su grupo de radio con el nombre del panel total", () => {
@@ -123,9 +158,10 @@ describe("TotalTrendSection", () => {
     ]);
   });
 
-  it("cambia el número de buckets por periodo (14/8/12/5)", () => {
+  it("cambia el número de buckets por periodo", () => {
     renderOpen();
-    expect(mock.chart.current?.data).toHaveLength(12);
+    const today = new Date();
+    expect(mock.chart.current?.data).toHaveLength(new Date(today.getFullYear(), today.getMonth() + 1, 0).getDate());
     fireEvent.click(screen.getByRole("radio", { name: "Día" }));
     expect(mock.chart.current?.data).toHaveLength(14);
     fireEvent.click(screen.getByRole("radio", { name: "Semana" }));
@@ -233,10 +269,9 @@ describe("TotalTrendSection", () => {
     vi.unstubAllGlobals();
   });
 
-  it("pide su propia ventana trendRange(period) con el group del periodo (S1)", () => {
+  it("pide la ventana del mes actual por día y conserva las ventanas de los otros periodos", () => {
     renderOpen();
-    // Mes por defecto: la ventana exacta de los 12 buckets que dibuja.
-    expect(mock.summary).toHaveBeenCalledWith({ ...trendRange("month"), group: "month" });
+    expect(mock.summary).toHaveBeenCalledWith({ ...currentPeriodRange("month"), group: "day" });
 
     fireEvent.click(screen.getByRole("radio", { name: "Día" }));
     expect(mock.summary).toHaveBeenCalledWith({ ...trendRange("day"), group: "day" });
@@ -249,7 +284,9 @@ describe("TotalTrendSection", () => {
   });
 
   it("mapea los buckets del servidor por key y rellena con 0/0 los que faltan (S1)", () => {
-    const windows = trendBuckets("month");
+    const today = new Date();
+    const lastDay = new Date(today.getFullYear(), today.getMonth() + 1, 0);
+    const windows = trendBuckets("day", lastDay, lastDay.getDate());
     const first = windows[0];
     const last = windows[windows.length - 1];
     mock.summary.mockReturnValue({
@@ -265,7 +302,7 @@ describe("TotalTrendSection", () => {
     });
     renderOpen();
     const rows = mock.chart.current?.data as { bucket: string; expense: number; income: number }[];
-    expect(rows).toHaveLength(12);
+    expect(rows).toHaveLength(lastDay.getDate());
     expect(rows[0]).toMatchObject({ bucket: first.key, expense: 30, income: 10 });
     expect(rows[rows.length - 1]).toMatchObject({ bucket: last.key, expense: 70, income: 30 });
     // Las ventanas que el servidor omitió quedan en cero, nunca se descartan.

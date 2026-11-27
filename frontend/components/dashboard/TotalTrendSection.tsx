@@ -7,7 +7,7 @@ import { t } from "@/lib/i18n";
 import { usePreferences } from "@/lib/api/dashboard";
 import { useMovementsSummary } from "@/lib/api/finance";
 import { formatMoney } from "@/lib/api/money";
-import { toSummaryTrend, trendRange, type TrendPeriod } from "@/lib/finance/finance";
+import { currentPeriodRange, toSummaryTrend, trendRange, type TrendPeriod } from "@/lib/finance/finance";
 import { usePrefersReducedMotion } from "@/lib/dashboard/useReducedMotion";
 import DashboardDisclosure from "@/components/dashboard/DashboardDisclosure";
 import DeckPeriodPills from "@/components/dashboard/DeckPeriodPills";
@@ -23,12 +23,18 @@ const CategoryTrendChart = dynamic(() => import("@/components/finance/CategoryTr
 });
 
 /** SWR reads live in this panel only, so nothing fetches or mounts until the
- * disclosure is open. The window is exactly the buckets rendered, and the
- * server already returns them grouped and single-currency filtered (S1); this
- * panel only maps the keys onto the local bucket labels. */
+ * disclosure is open. The query window matches the rendered buckets; the
+ * current month is grouped by day, while other periods retain their trend windows. */
 function TotalTrendPanel({ period }: { period: TrendPeriod }) {
-  const range = useMemo(() => trendRange(period), [period]);
-  const summary = useMovementsSummary({ ...range, group: period });
+  const window = useMemo(() => {
+    const now = new Date();
+    if (period === "month") {
+      const anchor = new Date(now.getFullYear(), now.getMonth() + 1, 0);
+      return { range: currentPeriodRange("month", now), group: "day" as const, anchor, count: anchor.getDate() };
+    }
+    return { range: trendRange(period, now), group: period, anchor: now, count: undefined };
+  }, [period]);
+  const summary = useMovementsSummary({ ...window.range, group: window.group });
   const prefs = usePreferences();
   const reduced = usePrefersReducedMotion();
   const { mutate } = useSWRConfig();
@@ -36,8 +42,8 @@ function TotalTrendPanel({ period }: { period: TrendPeriod }) {
   const userCurrency = prefs.data?.preferences.currency_code ?? "COP";
   const locale = prefs.data?.preferences.locale ?? "es-CO";
   const buckets = useMemo(
-    () => toSummaryTrend(summary.data, period),
-    [summary.data, period],
+    () => toSummaryTrend(summary.data, window.group, window.anchor, window.count),
+    [summary.data, window],
   );
   const rows: TrendRow[] = useMemo(
     () =>
