@@ -7,7 +7,7 @@ import { t } from "@/lib/i18n";
 import { usePreferences } from "@/lib/api/dashboard";
 import { useMovementsSummary } from "@/lib/api/finance";
 import { formatMoney } from "@/lib/api/money";
-import { currentPeriodRange, toSummaryTrend, trendRange, type TrendPeriod } from "@/lib/finance/finance";
+import { currentPeriodRange, toSummaryTrend, type TrendPeriod } from "@/lib/finance/finance";
 import { usePrefersReducedMotion } from "@/lib/dashboard/useReducedMotion";
 import DashboardDisclosure from "@/components/dashboard/DashboardDisclosure";
 import DeckPeriodPills from "@/components/dashboard/DeckPeriodPills";
@@ -22,17 +22,27 @@ const CategoryTrendChart = dynamic(() => import("@/components/finance/CategoryTr
   ),
 });
 
-/** SWR reads live in this panel only, so nothing fetches or mounts until the
- * disclosure is open. The query window matches the rendered buckets; the
- * current month is grouped by day, while other periods retain their trend windows. */
+/** The query covers the selected current calendar period. Week and month
+ * are grouped by day; year is grouped by month. All dates are local. */
 function TotalTrendPanel({ period }: { period: TrendPeriod }) {
   const window = useMemo(() => {
     const now = new Date();
-    if (period === "month") {
-      const anchor = new Date(now.getFullYear(), now.getMonth() + 1, 0);
-      return { range: currentPeriodRange("month", now), group: "day" as const, anchor, count: anchor.getDate() };
+    const range = currentPeriodRange(period, now);
+    switch (period) {
+      case "day":
+        return { range, group: "day" as const, anchor: now, count: 1 };
+      case "week": {
+        const daysUntilSunday = (7 - now.getDay()) % 7;
+        const anchor = new Date(now.getFullYear(), now.getMonth(), now.getDate() + daysUntilSunday);
+        return { range, group: "day" as const, anchor, count: 7 };
+      }
+      case "month": {
+        const anchor = new Date(now.getFullYear(), now.getMonth() + 1, 0);
+        return { range, group: "day" as const, anchor, count: anchor.getDate() };
+      }
+      case "year":
+        return { range, group: "month" as const, anchor: new Date(now.getFullYear(), 11, 1), count: 12 };
     }
-    return { range: trendRange(period, now), group: period, anchor: now, count: undefined };
   }, [period]);
   const summary = useMovementsSummary({ ...window.range, group: window.group });
   const prefs = usePreferences();

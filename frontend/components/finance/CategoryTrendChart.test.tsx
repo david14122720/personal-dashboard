@@ -24,6 +24,20 @@ describe("CategoryTrendChart", () => {
     expect(screen.getByText("Ingresos")).toBeInTheDocument();
   });
 
+  it("shows both series as visible points when there is only one bucket", () => {
+    const { container } = render(
+      <CategoryTrendChart data={[data[0]]} series={series} locale="es-CO" currency="COP" animate={false} />,
+    );
+    expect(container.querySelectorAll(".recharts-line-dot")).toHaveLength(2);
+  });
+
+  it("keeps multi-bucket lines without dots", () => {
+    const { container } = render(
+      <CategoryTrendChart data={data} series={series} locale="es-CO" currency="COP" animate={false} />,
+    );
+    expect(container.querySelectorAll(".recharts-line-dot")).toHaveLength(0);
+  });
+
   it("accepts a custom accessible name", () => {
     render(
       <CategoryTrendChart

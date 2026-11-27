@@ -2,7 +2,7 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MovementSummaryWire } from "@/lib/api/finance";
 import { chartDeckFrameClass } from "@/components/ui/chartTheme";
-import { currentPeriodRange, trendBuckets, trendRange } from "@/lib/finance/finance";
+import { currentPeriodRange, trendBuckets } from "@/lib/finance/finance";
 import TotalTrendSection from "./TotalTrendSection";
 
 const mock = vi.hoisted(() => ({
@@ -93,6 +93,52 @@ function renderOpen() {
 
 describe("TotalTrendSection", () => {
   it.each([
+    { label: "Día", from: "2026-01-01", to: "2026-01-01", group: "day", first: "2026-01-01", last: "2026-01-01", count: 1, outside: "2025-12-31" },
+    { label: "Semana", from: "2025-12-29", to: "2026-01-04", group: "day", first: "2025-12-29", last: "2026-01-04", count: 7, outside: "2026-01-05" },
+    { label: "Año", from: "2026-01-01", to: "2026-12-31", group: "month", first: "2026-01", last: "2026-12", count: 12, outside: "2025-12" },
+  ])("shows only the current calendar period for $label", ({ label, from, to, group, first, last, count, outside }) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 0, 1, 12));
+    const bucket = (key: string, expense: string, income: string) => ({ key, from, to, expense, income });
+    mock.summary.mockReturnValue({
+      data: summary({ buckets: [
+        bucket(first, "30.00", "10.00"),
+        ...(count === 1 ? [] : [bucket(last, "70.00", "30.00")]),
+        bucket(outside, "999.00", "999.00"),
+      ] }),
+      error: undefined,
+      isLoading: false,
+    });
+    renderOpen();
+    fireEvent.click(screen.getByRole("radio", { name: label }));
+    expect(mock.summary).toHaveBeenLastCalledWith({ from, to, group });
+    const rows = mock.chart.current?.data as { bucket: string; expense: number; income: number }[];
+    expect(rows).toHaveLength(count);
+    expect(rows[0]).toMatchObject({ bucket: first, expense: 30, income: 10 });
+    if (count > 1) {
+      expect(rows[1]).toMatchObject({ expense: 0, income: 0 });
+      expect(rows.at(-1)).toMatchObject({ bucket: last, expense: 70, income: 30 });
+    }
+    expect(screen.getByText(/^Gastos:/)).toHaveTextContent(`Gastos: $ ${count === 1 ? 30 : 100}`);
+    expect(screen.getByText(/^Ingresos:/)).toHaveTextContent(`Ingresos: $ ${count === 1 ? 10 : 40}`);
+  });
+
+  it.each([
+    [new Date(2025, 11, 29, 12), "2025-12-29", "2026-01-04"],
+    [new Date(2026, 0, 4, 12), "2025-12-29", "2026-01-04"],
+  ])("keeps the same Monday–Sunday week on %s", (date, from, to) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(date);
+    renderOpen();
+    fireEvent.click(screen.getByRole("radio", { name: "Semana" }));
+    expect(mock.summary).toHaveBeenLastCalledWith({ from, to, group: "day" });
+    const rows = mock.chart.current?.data as { bucket: string }[];
+    expect(rows).toHaveLength(7);
+    expect(rows[0].bucket).toBe(from);
+    expect(rows.at(-1)?.bucket).toBe(to);
+  });
+
+  it.each([
     [2024, 2, 1, 29],
     [2026, 2, 28, 28],
     [2026, 4, 15, 30],
@@ -163,11 +209,11 @@ describe("TotalTrendSection", () => {
     const today = new Date();
     expect(mock.chart.current?.data).toHaveLength(new Date(today.getFullYear(), today.getMonth() + 1, 0).getDate());
     fireEvent.click(screen.getByRole("radio", { name: "Día" }));
-    expect(mock.chart.current?.data).toHaveLength(14);
+    expect(mock.chart.current?.data).toHaveLength(1);
     fireEvent.click(screen.getByRole("radio", { name: "Semana" }));
-    expect(mock.chart.current?.data).toHaveLength(8);
+    expect(mock.chart.current?.data).toHaveLength(7);
     fireEvent.click(screen.getByRole("radio", { name: "Año" }));
-    expect(mock.chart.current?.data).toHaveLength(5);
+    expect(mock.chart.current?.data).toHaveLength(12);
   });
 
   it("pasa las dos series con las etiquetas existentes y la moneda del usuario", () => {
@@ -243,11 +289,11 @@ describe("TotalTrendSection", () => {
   it("conserva el periodo elegido al colapsar y reabrir", () => {
     renderOpen();
     fireEvent.click(screen.getByRole("radio", { name: "Día" }));
-    expect(mock.chart.current?.data).toHaveLength(14);
+    expect(mock.chart.current?.data).toHaveLength(1);
     fireEvent.click(screen.getByRole("button", { name: "Gastos vs. ingresos" }));
     fireEvent.click(screen.getByRole("button", { name: "Gastos vs. ingresos" }));
     expect(screen.getByRole("radio", { name: "Día" })).toBeChecked();
-    expect(mock.chart.current?.data).toHaveLength(14);
+    expect(mock.chart.current?.data).toHaveLength(1);
   });
 
   it("aplica el marco D8 de chartTheme al contenedor del gráfico", () => {
@@ -269,18 +315,18 @@ describe("TotalTrendSection", () => {
     vi.unstubAllGlobals();
   });
 
-  it("pide la ventana del mes actual por día y conserva las ventanas de los otros periodos", () => {
+  it("pide la ventana actual de cada periodo con su agrupación", () => {
     renderOpen();
     expect(mock.summary).toHaveBeenCalledWith({ ...currentPeriodRange("month"), group: "day" });
 
     fireEvent.click(screen.getByRole("radio", { name: "Día" }));
-    expect(mock.summary).toHaveBeenCalledWith({ ...trendRange("day"), group: "day" });
+    expect(mock.summary).toHaveBeenCalledWith({ ...currentPeriodRange("day"), group: "day" });
 
     fireEvent.click(screen.getByRole("radio", { name: "Semana" }));
-    expect(mock.summary).toHaveBeenCalledWith({ ...trendRange("week"), group: "week" });
+    expect(mock.summary).toHaveBeenCalledWith({ ...currentPeriodRange("week"), group: "day" });
 
     fireEvent.click(screen.getByRole("radio", { name: "Año" }));
-    expect(mock.summary).toHaveBeenCalledWith({ ...trendRange("year"), group: "year" });
+    expect(mock.summary).toHaveBeenCalledWith({ ...currentPeriodRange("year"), group: "month" });
   });
 
   it("mapea los buckets del servidor por key y rellena con 0/0 los que faltan (S1)", () => {
