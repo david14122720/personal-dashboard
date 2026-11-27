@@ -182,7 +182,8 @@ describe("finance screens", () => {
     expect(within(panel).getByRole("button", { name: "Agregar gasto" })).toBeInTheDocument();
     expect(within(panel).getByRole("button", { name: "Agregar ingreso" })).toBeInTheDocument();
     // The history list and its three filters live in the same card, below the controls.
-    expect(within(panel).getByLabelText("Cuenta")).toBeInTheDocument();
+    // The filters render only after the movements query settles, so wait for them.
+    expect(await within(panel).findByLabelText("Cuenta")).toBeInTheDocument();
     expect(within(panel).getByLabelText("Categoría")).toBeInTheDocument();
     expect(within(panel).getByLabelText("Tipo")).toBeInTheDocument();
     expect(await within(panel).findByText(/Sueldo/)).toBeInTheDocument();
@@ -424,7 +425,8 @@ describe("finance T4 body", () => {
   it("filters the movements through the round direction chips", async () => {
     renderScreens();
     const panel = await screen.findByRole("region", { name: "Movimientos" });
-    const chip = within(panel).getByRole("button", { name: "Gastos" });
+    // The chips render only after the movements query settles, so wait for them.
+    const chip = await within(panel).findByRole("button", { name: "Gastos" });
     expect(chip).toHaveAttribute("aria-pressed", "false");
     fireEvent.click(chip);
     expect(chip).toHaveAttribute("aria-pressed", "true");
