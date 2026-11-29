@@ -1,12 +1,16 @@
 /**
- * API client: base URL, Bearer injection from localStorage, and
- * single-flight 401 handling (clear token once, redirect once).
+ * API client: base URL, cookie-backed session, and single-flight 401 handling
+ * (redirect once).
+ *
+ * S5: the browser session lives in the HttpOnly `pd_session` cookie set by
+ * `POST /login`. This module never stores a session credential in JS and never
+ * sends an `Authorization` header for the browser session; the browser attaches
+ * the cookie itself on same-origin requests. Personal API tokens (`pd_...`) are
+ * a separate credential and are never used by this client.
  *
  * Money coercion lives in `lib/api/money.ts` — this module never parses
  * decimal strings itself; callers coerce at the boundary only.
  */
-
-export const TOKEN_KEY = "dashboard-token";
 
 export class ApiError extends Error {
   status: number;
@@ -35,30 +39,6 @@ export function serverMessage(err: unknown, fallback: string): string {
 
 export function apiBaseUrl(): string {
   return process.env.NEXT_PUBLIC_API_URL ?? "/api";
-}
-
-export function getToken(): string | null {
-  try {
-    return localStorage.getItem(TOKEN_KEY);
-  } catch {
-    return null;
-  }
-}
-
-export function setToken(token: string): void {
-  try {
-    localStorage.setItem(TOKEN_KEY, token);
-  } catch {
-    // Private browsing / quota: session simply won't persist.
-  }
-}
-
-export function clearToken(): void {
-  try {
-    localStorage.removeItem(TOKEN_KEY);
-  } catch {
-    // Nothing to clear.
-  }
 }
 
 /** Single-flight guard: concurrent 401s trigger exactly one redirect. */
@@ -96,22 +76,30 @@ function loginPath(): string {
   return "/login/";
 }
 
+/** True when the browser is already on the login route. Re-assigning
+ * `/login/` from `/login/` would reload the page forever, so a 401 raised by
+ * the login page's own session probe navigates nowhere. */
+function alreadyOnLoginPath(): boolean {
+  return typeof window !== "undefined" && window.location.pathname.startsWith("/login");
+}
+
 export function handleUnauthorized(): void {
   if (redirectInFlight) return;
   redirectInFlight = true;
-  clearToken();
+  if (alreadyOnLoginPath()) return;
   navigateToLogin(loginPath());
 }
 
+/** `POST /login` body (S5): the session token never reaches JS, it only
+ * arrives in the HttpOnly `pd_session` cookie. */
 export interface LoginResponse {
-  token: string;
   expires_at: string;
 }
 
 /**
  * Authenticate. `rememberMe` widens the server-side session TTL to 72h; the
- * default keeps the configured 24h. The response token still goes through
- * `setToken`/`TOKEN_KEY` — this only changes the TTL the server records.
+ * default keeps the configured 24h. The `pd_session` cookie is stored by the
+ * browser from the response headers — nothing is persisted by this module.
  */
 export async function login(
   email: string,
@@ -126,51 +114,58 @@ export async function login(
   if (!res.ok) {
     throw await toApiError(res);
   }
-  const data = (await res.json()) as LoginResponse;
-  setToken(data.token);
-  return data;
+  return (await res.json()) as LoginResponse;
 }
 
-/** How long `logout` waits for the server to revoke the bearer token before
+/** How long `logout` waits for the server to revoke the session before
  * navigating anyway: a slow or unreachable backend must not trap the user. */
 export const LOGOUT_TIMEOUT_MS = 3000;
 
-/** Logout outcome. `revoked: false` means the local credential was cleared
- * without the server confirming revocation (network failure or timeout). */
+/** Logout outcome. `revoked: false` means the server did not confirm the
+ * revocation (network failure or timeout); the flow still leaves for /login/,
+ * and a successful revoke clears the cookie in its `Set-Cookie` response. */
 export interface LogoutResult {
   revoked: boolean;
 }
 
 /**
- * End the session. The local credential is cleared immediately, but the
- * server-side revoke request is awaited (bounded by `LOGOUT_TIMEOUT_MS`)
- * before navigating, so a cancelled navigation cannot leave the bearer token
- * usable until it expires. The caller receives the revocation outcome instead
- * of a silent failure; a failed revoke can still be remediated from the
- * sessions page.
+ * End the session. The server revoke request is awaited (bounded by
+ * `LOGOUT_TIMEOUT_MS`) before navigating, so a cancelled navigation cannot
+ * leave the session cookie usable until it expires. The credential itself is
+ * carried by the cookie, never by JS; a failed revoke can still be remediated
+ * from the sessions page.
  */
 export async function logout(): Promise<LogoutResult> {
-  const token = getToken();
-  clearToken();
   let revoked = true;
-  if (token) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), LOGOUT_TIMEOUT_MS);
-    try {
-      const res = await fetch(`${apiBaseUrl()}/logout`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${token}` },
-        signal: controller.signal,
-      });
-      revoked = res.ok;
-    } catch {
-      revoked = false;
-    } finally {
-      clearTimeout(timer);
-    }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), LOGOUT_TIMEOUT_MS);
+  try {
+    const res = await fetch(`${apiBaseUrl()}/logout`, {
+      method: "POST",
+      signal: controller.signal,
+    });
+    revoked = res.ok;
+  } catch {
+    revoked = false;
+  } finally {
+    clearTimeout(timer);
   }
   navigateToLogin(loginPath());
   return { revoked };
+}
+
+/** Cookie-backed session probe (S5). `GET /me` succeeds only when the
+ * `pd_session` cookie resolves to a live session; a 401 already triggers the
+ * single-flight login redirect inside `apiFetch`, so callers only need the
+ * boolean. A transient failure (network/5xx) resolves false without
+ * redirecting. */
+export async function checkSession(): Promise<boolean> {
+  try {
+    await apiGet<unknown>("/me");
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export async function toApiError(res: Response): Promise<ApiError> {
@@ -191,16 +186,12 @@ export async function toApiError(res: Response): Promise<ApiError> {
 }
 
 /**
- * Authenticated fetch. Attaches `Authorization: Bearer <token>` when a
- * token is stored; on 401 clears the token and single-flights to /login.
+ * Session fetch. Uses the browser's default same-origin credentials (the
+ * `pd_session` cookie is attached by the browser) and never sets an
+ * `Authorization` header; on 401 it single-flights to /login.
  */
 export async function apiFetch(path: string, init: RequestInit = {}): Promise<Response> {
-  const token = getToken();
-  const headers = new Headers(init.headers);
-  if (token && !headers.has("Authorization")) {
-    headers.set("Authorization", `Bearer ${token}`);
-  }
-  const res = await fetch(`${apiBaseUrl()}${path}`, { ...init, headers });
+  const res = await fetch(`${apiBaseUrl()}${path}`, init);
   if (res.status === 401) {
     handleUnauthorized();
     throw new ApiError(401, "UNAUTHORIZED", "Session expired. Redirecting to login.");
@@ -217,7 +208,7 @@ export async function apiGet<T>(path: string, init: RequestInit = {}): Promise<T
 }
 
 /**
- * Authenticated POST with a JSON body. Reuses `apiFetch` (Bearer injection
+ * Authenticated POST with a JSON body. Reuses `apiFetch` (cookie credentials
  * + single-flight 401) and `toApiError` for failures. Money travels as
  * decimal strings; this helper never coerces amounts.
  */
@@ -234,7 +225,7 @@ export async function apiPost<T>(path: string, body: unknown, init: RequestInit 
 }
 
 /**
- * Authenticated PATCH with a JSON body. Mirrors `apiPost` (Bearer injection
+ * Authenticated PATCH with a JSON body. Mirrors `apiPost` (cookie credentials
  * + single-flight 401 via `apiFetch`, `toApiError` for failures). Used for
  * `PATCH /me/preferences { dashboard_layout }`. Money travels as decimal
  * strings; this helper never coerces amounts.

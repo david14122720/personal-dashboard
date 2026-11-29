@@ -1,18 +1,15 @@
 "use client";
 
 import { useEffect } from "react";
-import { useRouter } from "next/navigation";
 import { FinanceScreensShell } from "@/components/containers/FinanceScreens";
-import { getToken } from "@/lib/api/client";
+import { checkSession } from "@/lib/api/client";
 
 export default function FinancePage() {
-  const router = useRouter();
-
   useEffect(() => {
-    if (!getToken()) {
-      router.replace("/login/");
-    }
-  }, [router]);
+    // S5: the browser session lives in the HttpOnly `pd_session` cookie;
+    // `GET /me` is the only gate, and a 401 redirects to /login/ centrally.
+    void checkSession();
+  }, []);
 
   return <FinanceScreensShell />;
 }

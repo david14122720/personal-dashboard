@@ -1,19 +1,16 @@
 "use client";
 
 import { useEffect } from "react";
-import { useRouter } from "next/navigation";
 import AppShell from "@/components/layout/AppShell";
 import HabitsDashboard from "@/components/habits/HabitsDashboard";
-import { getToken } from "@/lib/api/client";
+import { checkSession } from "@/lib/api/client";
 
 export default function HabitosPage() {
-  const router = useRouter();
-
   useEffect(() => {
-    if (!getToken()) {
-      router.replace("/login/");
-    }
-  }, [router]);
+    // S5: the browser session lives in the HttpOnly `pd_session` cookie;
+    // `GET /me` is the only gate, and a 401 redirects to /login/ centrally.
+    void checkSession();
+  }, []);
 
   return (
     <AppShell>

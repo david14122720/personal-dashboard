@@ -4,7 +4,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { delay, http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
 import useSWR, { SWRConfig } from "swr";
-import { apiGet } from "@/lib/api/client";
+import { apiGet, resetAuthRedirectForTests, setLoginNavigator } from "@/lib/api/client";
 import { HABITS_TODAY_KEY } from "@/lib/api/productivity";
 
 const replace = vi.fn();
@@ -126,6 +126,11 @@ function rangeSpanDays(range: string): number {
 }
 
 const server = setupServer(
+  // S5: the page gate now probes GET /api/me; a 200 models the live
+  // `pd_session` cookie (jsdom cannot hold an HttpOnly response cookie).
+  http.get("http://test.local/api/me", () =>
+    HttpResponse.json({ id: "u1", email: "you@example.com", display_name: "You" }),
+  ),
   http.get("http://test.local/api/habits", () => HttpResponse.json(habitRows)),
   http.get("http://test.local/api/habits/logs", ({ request }) => {
     const url = new URL(request.url);
@@ -200,8 +205,8 @@ beforeEach(() => {
 });
 afterEach(() => {
   server.resetHandlers();
-  localStorage.clear();
   replace.mockClear();
+  resetAuthRedirectForTests();
   vi.restoreAllMocks();
 });
 afterAll(() => server.close());
@@ -231,7 +236,6 @@ function kpiTile(label: string): HTMLElement {
 
 describe("habitos dashboard page", () => {
   it("renders the header with no create form open on load", async () => {
-    localStorage.setItem("dashboard-token", "tok-123");
     const { container } = renderPage();
 
     expect(await screen.findByRole("heading", { name: "Rastreador de Hábitos" })).toBeInTheDocument();
@@ -245,7 +249,6 @@ describe("habitos dashboard page", () => {
   });
 
   it("shows the four KPI cards with the exact spec labels", async () => {
-    localStorage.setItem("dashboard-token", "tok-123");
     renderPage();
 
     expect(await screen.findByText("CUMPLIMIENTO MENSUAL")).toBeInTheDocument();
@@ -256,7 +259,6 @@ describe("habitos dashboard page", () => {
   });
 
   it("renders filter tabs with real counts, the legend and the HOY badge", async () => {
-    localStorage.setItem("dashboard-token", "tok-123");
     renderPage();
 
     expect(await screen.findByRole("button", { name: "Todos (4)" })).toBeInTheDocument();
@@ -270,7 +272,6 @@ describe("habitos dashboard page", () => {
   });
 
   it("renders the grid with one row per habit and the three cell states", async () => {
-    localStorage.setItem("dashboard-token", "tok-123");
     renderPage();
     const grid = await findGrid();
 
@@ -299,7 +300,6 @@ describe("habitos dashboard page", () => {
   });
 
   it("recomputes every KPI from the live reads", async () => {
-    localStorage.setItem("dashboard-token", "tok-123");
     habitRows = [habit({ id: "h1", name: "Entrenamiento de fuerza", category: "Salud & Físico" })];
     logRows = [];
     for (let day = 1; day <= 14; day += 1) {
@@ -330,7 +330,6 @@ describe("habitos dashboard page", () => {
   });
 
   it("renders the real Racha and Éxito columns per habit", async () => {
-    localStorage.setItem("dashboard-token", "tok-123");
     renderPage();
     const grid = await findGrid();
 
@@ -344,7 +343,6 @@ describe("habitos dashboard page", () => {
   });
 
   it("filters the matrix by real category and clears back to Todos", async () => {
-    localStorage.setItem("dashboard-token", "tok-123");
     renderPage();
     const grid = await findGrid();
 
@@ -358,7 +356,6 @@ describe("habitos dashboard page", () => {
   });
 
   it("omits category tabs with no habits in the visible month", async () => {
-    localStorage.setItem("dashboard-token", "tok-123");
     habitRows = [BASE_HABITS[0]];
     renderPage();
     await findGrid();
@@ -369,7 +366,6 @@ describe("habitos dashboard page", () => {
   });
 
   it("renders a mobile card per habit with its own scrollable strip and today toggle", async () => {
-    localStorage.setItem("dashboard-token", "tok-123");
     renderPage();
     await findGrid();
 
@@ -385,7 +381,6 @@ describe("habitos dashboard page", () => {
   });
 
   it("ignores future cells and persists today's toggle through POST then DELETE", async () => {
-    localStorage.setItem("dashboard-token", "tok-123");
     renderPage();
     const grid = await findGrid();
 
@@ -408,7 +403,6 @@ describe("habitos dashboard page", () => {
   });
 
   it("reloads data when the month arrows change the visible month", async () => {
-    localStorage.setItem("dashboard-token", "tok-123");
     renderPage();
 
     expect(await screen.findByText("Septiembre")).toBeInTheDocument();
@@ -423,7 +417,6 @@ describe("habitos dashboard page", () => {
   });
 
   it("opens the create modal with Categoría and Etiqueta corta, and adds a row without reload", async () => {
-    localStorage.setItem("dashboard-token", "tok-123");
     renderPage();
 
     fireEvent.click(await screen.findByRole("button", { name: "Añadir Hábito" }));
@@ -450,19 +443,26 @@ describe("habitos dashboard page", () => {
   });
 
   it("renders no NaN/undefined/Infinity anywhere", async () => {
-    localStorage.setItem("dashboard-token", "tok-123");
     const { container } = renderPage();
     await findGrid();
     expect(container.textContent ?? "").not.toMatch(/NaN|undefined|Infinity/);
   });
 
-  it("redirects to login without a token", () => {
+  it("redirects to login without a session cookie", async () => {
+    const assign = vi.fn();
+    setLoginNavigator(assign);
+    server.use(
+      http.get("http://test.local/api/me", () =>
+        HttpResponse.json({ code: "UNAUTHORIZED" }, { status: 401 }),
+      ),
+    );
+
     renderPage();
-    expect(replace).toHaveBeenCalledWith("/login/");
+
+    await waitFor(() => expect(assign).toHaveBeenCalledWith("/login/"));
   });
 
   it("keeps today's KPI real when viewing a past month", async () => {
-    localStorage.setItem("dashboard-token", "tok-123");
     logRows = [...BASE_LOGS, { habit_id: "h1", log_date: TODAY, status: "done" }];
     renderPage();
     await findGrid();
@@ -477,7 +477,6 @@ describe("habitos dashboard page", () => {
   });
 
   it("keeps every log request inside the 366-day cap and still renders a past month", async () => {
-    localStorage.setItem("dashboard-token", "tok-123");
     renderPage();
     await findGrid();
 
@@ -501,7 +500,6 @@ describe("habitos dashboard page", () => {
   });
 
   it("updates the today KPI optimistically before the toggle mutation resolves", async () => {
-    localStorage.setItem("dashboard-token", "tok-123");
     server.use(
       http.post(
         "http://test.local/api/habits/:id/logs",
@@ -534,7 +532,6 @@ describe("habitos dashboard page", () => {
   });
 
   it("dims exactly one weekly bar when every weekday shares the same raw value", async () => {
-    localStorage.setItem("dashboard-token", "tok-123");
     habitRows = [BASE_HABITS[0]];
     logRows = [];
     for (let day = 1; day <= 15; day += 1) {
@@ -548,7 +545,6 @@ describe("habitos dashboard page", () => {
   });
 
   it("archives with confirmation and restores the row from Archivados", async () => {
-    localStorage.setItem("dashboard-token", "tok-123");
     const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
     renderPage();
     const grid = await findGrid();
@@ -569,7 +565,6 @@ describe("habitos dashboard page", () => {
   });
 
   it("keeps the row and shows a toast when archiving fails", async () => {
-    localStorage.setItem("dashboard-token", "tok-123");
     vi.spyOn(window, "confirm").mockReturnValue(true);
     server.use(
       http.patch("http://test.local/api/habits/:id", () => HttpResponse.json({ error: "boom" }, { status: 500 }), {
@@ -587,7 +582,6 @@ describe("habitos dashboard page", () => {
   });
 
   it("shows the empty-state CTA when every habit is archived", async () => {
-    localStorage.setItem("dashboard-token", "tok-123");
     habitRows = BASE_HABITS.map((row) => ({ ...row, is_archived: true }));
     renderPage();
 
@@ -598,7 +592,6 @@ describe("habitos dashboard page", () => {
   });
 
   it("shows the first-habit empty state when there are no habits at all", async () => {
-    localStorage.setItem("dashboard-token", "tok-123");
     habitRows = [];
     renderPage();
 
@@ -609,7 +602,6 @@ describe("habitos dashboard page", () => {
   });
 
   it("keeps filters visible and hides the CTA when the visible month has no active habits", async () => {
-    localStorage.setItem("dashboard-token", "tok-123");
     renderPage();
     expect(await screen.findByText("Septiembre")).toBeInTheDocument();
 
@@ -634,7 +626,6 @@ describe("habitos dashboard page", () => {
   });
 
   it("renders days before startDate as disabled futuro cells even with a log", async () => {
-    localStorage.setItem("dashboard-token", "tok-123");
     habitRows = BASE_HABITS.map((row) => (row.id === "h1" ? { ...row, start_date: "2026-09-10" } : { ...row }));
     logRows = [...BASE_LOGS, { habit_id: "h1", log_date: "2026-09-03", status: "done" }];
     renderPage();
@@ -657,7 +648,6 @@ describe("habitos dashboard page", () => {
   });
 
   it("reverts an optimistic toggle and shows a toast when the POST fails", async () => {
-    localStorage.setItem("dashboard-token", "tok-123");
     server.use(
       http.post("http://test.local/api/habits/:id/logs", () => HttpResponse.json({ error: "boom" }, { status: 500 }), {
         once: true,
@@ -674,7 +664,6 @@ describe("habitos dashboard page", () => {
   });
 
   it("keeps past days visual-only and only writes today's cell", async () => {
-    localStorage.setItem("dashboard-token", "tok-123");
     renderPage();
     const grid = await findGrid();
 
@@ -693,7 +682,6 @@ describe("habitos dashboard page", () => {
   });
 
   it("revalidates the shared today cache other screens subscribe to", async () => {
-    localStorage.setItem("dashboard-token", "tok-123");
     render(
       h(
         SWRConfig,
@@ -710,7 +698,6 @@ describe("habitos dashboard page", () => {
   });
 
   it("traps focus in the report modal and restores it to the trigger on close", async () => {
-    localStorage.setItem("dashboard-token", "tok-123");
     renderPage();
     await findGrid();
 
@@ -728,7 +715,6 @@ describe("habitos dashboard page", () => {
   });
 
   it("pulls focus back into the report modal when it escapes", async () => {
-    localStorage.setItem("dashboard-token", "tok-123");
     renderPage();
     await findGrid();
 
@@ -742,7 +728,6 @@ describe("habitos dashboard page", () => {
   });
 
   it("stops Esc at the report modal so sibling document listeners stay silent", async () => {
-    localStorage.setItem("dashboard-token", "tok-123");
     renderPage();
     await findGrid();
 
@@ -759,7 +744,6 @@ describe("habitos dashboard page", () => {
   });
 
   it("pulls focus back into the create modal when it escapes", async () => {
-    localStorage.setItem("dashboard-token", "tok-123");
     renderPage();
 
     fireEvent.click(await screen.findByRole("button", { name: "Añadir Hábito" }));
@@ -772,7 +756,6 @@ describe("habitos dashboard page", () => {
   });
 
   it("labels the month-over-month compliance delta in percentage points, never percent", async () => {
-    localStorage.setItem("dashboard-token", "tok-123");
     habitRows = [habit({ id: "h1", name: "Agua" })];
     // September (frozen today: 15 days) 9/15 = 60%; August (31 days) 0/31 = 0%.
     logRows = Array.from({ length: 9 }, (_, index) => ({
@@ -789,7 +772,6 @@ describe("habitos dashboard page", () => {
   });
 
   it("shows a neutral delta pill when month-over-month compliance does not change", async () => {
-    localStorage.setItem("dashboard-token", "tok-123");
     habitRows = [BASE_HABITS[0]];
     logRows = [];
     renderPage();
@@ -800,7 +782,6 @@ describe("habitos dashboard page", () => {
   });
 
   it("hides the delta pill when the previous month sits outside the history window", async () => {
-    localStorage.setItem("dashboard-token", "tok-123");
     habitRows = [habit({ id: "h1", name: "Agua", start_date: "2020-01-01" })];
     logRows = [{ habit_id: "h1", log_date: "2025-10-05", status: "done" }];
     renderPage();
@@ -820,7 +801,6 @@ describe("habitos dashboard page", () => {
   });
 
   it("renders the best-day footer with the full Spanish weekday in bold", async () => {
-    localStorage.setItem("dashboard-token", "tok-123");
     renderPage();
     await findGrid();
 
@@ -831,7 +811,6 @@ describe("habitos dashboard page", () => {
   });
 
   it("renders the milestone 100% phrase in bold green", async () => {
-    localStorage.setItem("dashboard-token", "tok-123");
     habitRows = [
       habit({
         id: "h1",

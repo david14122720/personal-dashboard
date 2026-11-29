@@ -3,6 +3,7 @@ import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import LoginPage from "./page";
+import { resetAuthRedirectForTests, setLoginNavigator } from "@/lib/api/client";
 
 process.env.NEXT_PUBLIC_API_URL = "http://test.local/api";
 
@@ -19,18 +20,28 @@ interface LoginBody {
 }
 
 const loginBodies: LoginBody[] = [];
+let meCalls = 0;
 
 const server = setupServer(
+  // S5: the browser session is the HttpOnly cookie set by POST /login; the
+  // response body carries only the expiry.
   http.post("http://test.local/api/login", async ({ request }) => {
     const body = (await request.json()) as LoginBody;
     loginBodies.push(body);
     if (body.email === "you@example.com" && body.password === "secret") {
-      return HttpResponse.json({ token: "tok-123", expires_at: "2026-09-08T00:00:00Z" });
+      return HttpResponse.json({ expires_at: "2026-09-08T00:00:00Z" }, {
+        headers: { "Set-Cookie": "pd_session=session-token; HttpOnly; SameSite=Strict; Path=/" },
+      });
     }
     return HttpResponse.json(
       { error: { code: "UNAUTHORIZED", message: "Invalid credentials" } },
       { status: 401 },
     );
+  }),
+  // No cookie by default in this harness: the mount probe finds no session.
+  http.get("http://test.local/api/me", () => {
+    meCalls += 1;
+    return HttpResponse.json({ code: "UNAUTHORIZED" }, { status: 401 });
   }),
 );
 
@@ -40,12 +51,29 @@ afterEach(() => {
   localStorage.clear();
   replace.mockClear();
   loginBodies.length = 0;
+  meCalls = 0;
+  resetAuthRedirectForTests();
+  vi.restoreAllMocks();
 });
 afterAll(() => server.close());
 
+/** jsdom cannot store the HttpOnly response cookie; this seam only keeps the
+ * 401 probe from attempting a real navigation. */
+function renderLogin() {
+  setLoginNavigator(vi.fn());
+  return render(<LoginPage />);
+}
+
+function submit(email: string, password: string, remember = false) {
+  fireEvent.change(screen.getByLabelText("Correo electrónico"), { target: { value: email } });
+  fireEvent.change(screen.getByLabelText("Contraseña"), { target: { value: password } });
+  if (remember) fireEvent.click(screen.getByLabelText("Recordarme"));
+  fireEvent.click(screen.getByRole("button", { name: "Iniciar sesión" }));
+}
+
 describe("login screen copy", () => {
   it("never claims encryption the deployment does not provide (audit F-01)", () => {
-    render(<LoginPage />);
+    renderLogin();
     const text = document.body.textContent ?? "";
     expect(text).not.toMatch(/cifrad/i);
     expect(text).not.toMatch(/extremo a extremo/i);
@@ -54,64 +82,41 @@ describe("login screen copy", () => {
 });
 
 describe("login screen auth flow", () => {
-  it("signs in, stores the token, and routes to the dashboard", async () => {
-    render(<LoginPage />);
+  it("signs in through the session cookie and routes to the dashboard", async () => {
+    renderLogin();
 
-    fireEvent.change(screen.getByLabelText("Correo electrónico"), {
-      target: { value: "you@example.com" },
-    });
-    fireEvent.change(screen.getByLabelText("Contraseña"), {
-      target: { value: "secret" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Iniciar sesión" }));
+    submit("you@example.com", "secret");
 
-    await waitFor(() => {
-      expect(localStorage.getItem("dashboard-token")).toBe("tok-123");
-    });
-    expect(replace).toHaveBeenCalledWith("/dashboard/");
+    await waitFor(() => expect(replace).toHaveBeenCalledWith("/dashboard/"));
+    // S5: no token ever lands in JS storage.
+    expect(localStorage.getItem("dashboard-token")).toBeNull();
   });
 
   it("renders an unchecked Recordarme checkbox by default and posts remember_me: false", async () => {
-    render(<LoginPage />);
+    renderLogin();
 
     const remember = screen.getByLabelText("Recordarme") as HTMLInputElement;
     expect(remember.type).toBe("checkbox");
     expect(remember.checked).toBe(false);
 
-    fireEvent.change(screen.getByLabelText("Correo electrónico"), {
-      target: { value: "you@example.com" },
-    });
-    fireEvent.change(screen.getByLabelText("Contraseña"), {
-      target: { value: "secret" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Iniciar sesión" }));
+    submit("you@example.com", "secret");
 
-    await waitFor(() => {
-      expect(localStorage.getItem("dashboard-token")).toBe("tok-123");
-    });
+    await waitFor(() => expect(replace).toHaveBeenCalledWith("/dashboard/"));
     expect(loginBodies.at(-1)).toEqual({
       email: "you@example.com",
       password: "secret",
       remember_me: false,
     });
+    expect(localStorage.getItem("dashboard-token")).toBeNull();
   });
 
   it("posts remember_me: true when Recordarme is checked", async () => {
-    render(<LoginPage />);
+    renderLogin();
 
-    fireEvent.change(screen.getByLabelText("Correo electrónico"), {
-      target: { value: "you@example.com" },
-    });
-    fireEvent.change(screen.getByLabelText("Contraseña"), {
-      target: { value: "secret" },
-    });
-    fireEvent.click(screen.getByLabelText("Recordarme"));
+    submit("you@example.com", "secret", true);
     expect((screen.getByLabelText("Recordarme") as HTMLInputElement).checked).toBe(true);
-    fireEvent.click(screen.getByRole("button", { name: "Iniciar sesión" }));
 
-    await waitFor(() => {
-      expect(loginBodies.length).toBe(1);
-    });
+    await waitFor(() => expect(loginBodies.length).toBe(1));
     expect(loginBodies[0]).toEqual({
       email: "you@example.com",
       password: "secret",
@@ -120,15 +125,9 @@ describe("login screen auth flow", () => {
   });
 
   it("shows an alert on invalid credentials without storing a token", async () => {
-    render(<LoginPage />);
+    renderLogin();
 
-    fireEvent.change(screen.getByLabelText("Correo electrónico"), {
-      target: { value: "you@example.com" },
-    });
-    fireEvent.change(screen.getByLabelText("Contraseña"), {
-      target: { value: "wrong" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Iniciar sesión" }));
+    submit("you@example.com", "wrong");
 
     await waitFor(() => {
       expect(screen.getByRole("alert")).toBeInTheDocument();
@@ -136,11 +135,31 @@ describe("login screen auth flow", () => {
     expect(localStorage.getItem("dashboard-token")).toBeNull();
     expect(replace).not.toHaveBeenCalledWith("/dashboard/");
   });
+
+  it("skips the form when the session cookie is already valid", async () => {
+    server.use(
+      http.get("http://test.local/api/me", () => {
+        meCalls += 1;
+        return HttpResponse.json({ id: "u1", email: "you@example.com", display_name: "You" });
+      }),
+    );
+    renderLogin();
+
+    await waitFor(() => expect(meCalls).toBeGreaterThanOrEqual(1));
+    await waitFor(() => expect(replace).toHaveBeenCalledWith("/dashboard/"));
+  });
+
+  it("stays on the login screen when there is no session", async () => {
+    renderLogin();
+
+    await waitFor(() => expect(meCalls).toBeGreaterThanOrEqual(1));
+    expect(replace).not.toHaveBeenCalledWith("/dashboard/");
+  });
 });
 
 describe("login screen control deck visuals", () => {
   it("toggles password visibility with an accessible button", () => {
-    render(<LoginPage />);
+    renderLogin();
 
     const password = screen.getByLabelText("Contraseña") as HTMLInputElement;
     expect(password.type).toBe("password");
@@ -153,7 +172,7 @@ describe("login screen control deck visuals", () => {
   });
 
   it("drops the EN LÍNEA badge and keeps no password-recovery link", () => {
-    render(<LoginPage />);
+    renderLogin();
 
     // S1/S2: the static status pill (and its role) is gone from the header.
     expect(screen.queryByText("EN LÍNEA")).toBeNull();
@@ -177,7 +196,7 @@ describe("login screen control deck visuals", () => {
 
 describe("login screen brand logo", () => {
   it("renders the official logo inside the square glow tile", () => {
-    const { container } = render(<LoginPage />);
+    const { container } = renderLogin();
 
     const logo = container.querySelector('img[src="/logo.svg"]');
     expect(logo).not.toBeNull();

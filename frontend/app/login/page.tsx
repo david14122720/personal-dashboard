@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { getToken, login } from "@/lib/api/client";
+import { checkSession, login } from "@/lib/api/client";
 import { t } from "@/lib/i18n";
 import { deck } from "@/components/ui/deckStyles";
 
@@ -83,9 +83,15 @@ export default function LoginPage() {
   const [pending, setPending] = useState(false);
 
   useEffect(() => {
-    if (getToken()) {
-      router.replace("/dashboard/");
-    }
+    // S5: an existing session is only visible through `GET /me` (the
+    // `pd_session` cookie is HttpOnly); JS never holds the token.
+    let cancelled = false;
+    void checkSession().then((authenticated) => {
+      if (!cancelled && authenticated) router.replace("/dashboard/");
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [router]);
 
   async function onSubmit(event: React.FormEvent) {

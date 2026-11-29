@@ -9,7 +9,6 @@ vi.mock("next/navigation", () => ({
 }));
 
 import ApiTokensPanel from "@/components/settings/ApiTokensPanel";
-import { setToken } from "@/lib/api/client";
 
 process.env.NEXT_PUBLIC_API_URL = "http://test.local/api";
 
@@ -43,6 +42,10 @@ let revokeAllCalls = 0;
 let revokeAllFailure = false;
 
 const server = setupServer(
+  // S5: the panel gate probes GET /api/me; a 200 models the pd_session cookie.
+  http.get("http://test.local/api/me", () =>
+    HttpResponse.json({ id: "u1", email: "you@example.com", display_name: "You" }),
+  ),
   http.get("http://test.local/api/tokens", () => HttpResponse.json(rows)),
   http.delete("http://test.local/api/tokens", () => {
     revokeAllCalls += 1;
@@ -63,7 +66,6 @@ beforeAll(() => server.listen());
 afterEach(() => {
   server.resetHandlers();
   document.title = "";
-  localStorage.clear();
   rows = [row("11111111-1111-1111-1111-111111111111", "cli"), row("22222222-2222-2222-2222-222222222222", "sync")];
   revokeAllCalls = 0;
   revokeAllFailure = false;
@@ -72,7 +74,6 @@ afterEach(() => {
 afterAll(() => server.close());
 
 function renderPanel() {
-  setToken("session-123");
   return render(h(ApiTokensPanel, null));
 }
 

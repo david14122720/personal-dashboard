@@ -5,10 +5,11 @@ import * as path from "node:path";
 /**
  * S4 productivity layout evidence harness (Track B).
  *
- * Deliberately NOT gated on `E2E_SMOKE_LIVE`: it seeds the bearer token via
- * `page.addInitScript` into `localStorage["dashboard-token"]` (mirroring
- * `loginViaApi` in `./helpers` without the network call) and stubs every
- * productivity read with a page.route API stub serving deterministic fixtures.
+ * Deliberately NOT gated on `E2E_SMOKE_LIVE`: it stubs every productivity read
+ * with a page.route API stub serving deterministic fixtures, including the
+ * `GET /api/me` session probe. S5 moved the session into the HttpOnly
+ * `pd_session` cookie, which JS cannot seed through `addInitScript`; the
+ * stubbed 200 from `/api/me` is what a live cookie would produce here.
  *
  * It does need a server serving the dashboard at `baseURL`: the stubs replace
  * the live API, not the page. So the test probes `baseURL` first and skips —
@@ -208,10 +209,6 @@ test("productivity layout evidence @390/768/1440", async ({ page, request }) => 
 
   for (const viewport of VIEWPORTS) {
     await page.setViewportSize({ width: viewport.width, height: viewport.height });
-    await page.addInitScript((token: string) => {
-      localStorage.setItem("dashboard-token", token);
-    }, "e2e-layout-token");
-
     await page.goto("/dashboard/productivity/");
     await expect(page.getByRole("heading", { name: "Productividad" })).toBeVisible({
       timeout: 15_000,

@@ -2,14 +2,22 @@
 
 import { useEffect } from "react";
 import { useRouter } from "next/navigation";
-import { getToken } from "@/lib/api/client";
+import { checkSession } from "@/lib/api/client";
 import { t } from "@/lib/i18n";
 
 export default function HomePage() {
   const router = useRouter();
 
   useEffect(() => {
-    router.replace(getToken() ? "/dashboard/" : "/login/");
+    // S5: the session is the HttpOnly `pd_session` cookie, so the only way to
+    // know whether one is live is `GET /me`; JS storage is never consulted.
+    let cancelled = false;
+    void checkSession().then((authenticated) => {
+      if (!cancelled) router.replace(authenticated ? "/dashboard/" : "/login/");
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [router]);
 
   return (

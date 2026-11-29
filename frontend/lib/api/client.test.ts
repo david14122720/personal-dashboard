@@ -4,16 +4,14 @@ import { setupServer } from "msw/node";
 import {
   ApiError,
   LOGOUT_TIMEOUT_MS,
-  TOKEN_KEY,
   apiGet,
   apiPatch,
-  clearToken,
+  checkSession,
   login,
   logout,
   resetAuthRedirectForTests,
   serverMessage,
   setLoginNavigator,
-  setToken,
   toApiError,
 } from "./client";
 
@@ -26,12 +24,23 @@ const seenPatchContentTypes: (string | null)[] = [];
 const seenLoginBodies: { email: string; password: string; remember_me?: boolean }[] = [];
 let loginCalls = 0;
 let logoutCalls = 0;
+let meCalls = 0;
 const seenLogoutAuth: (string | null)[] = [];
 
 const server = setupServer(
   http.get("http://test.local/api/secure", ({ request }) => {
     seenAuthHeaders.push(request.headers.get("Authorization"));
     return HttpResponse.json({ ok: true });
+  }),
+  http.get("http://test.local/api/me", ({ request }) => {
+    meCalls += 1;
+    seenAuthHeaders.push(request.headers.get("Authorization"));
+    return HttpResponse.json({
+      id: "11111111-1111-1111-1111-111111111111",
+      email: "you@example.com",
+      display_name: "You",
+      preferences: { currency_code: "COP", locale: "es-CO", timezone: "America/Bogota" },
+    });
   }),
   http.get("http://test.local/api/expired", () => {
     return HttpResponse.json(
@@ -48,7 +57,10 @@ const server = setupServer(
     };
     seenLoginBodies.push(body);
     if (body.email === "you@example.com" && body.password === "secret") {
-      return HttpResponse.json({ token: "tok-123", expires_at: "2026-09-08T00:00:00Z" });
+      // S5: the session token never reaches JS — only the cookie and this TTL.
+      return HttpResponse.json({ expires_at: "2026-09-08T00:00:00Z" }, {
+        headers: { "Set-Cookie": "pd_session=session-token; HttpOnly; SameSite=Strict; Path=/" },
+      });
     }
     return HttpResponse.json(
       { error: { code: "UNAUTHORIZED", message: "Invalid credentials" } },
@@ -77,7 +89,7 @@ const server = setupServer(
 beforeAll(() => server.listen());
 afterEach(() => {
   server.resetHandlers();
-  localStorage.clear();
+  window.history.replaceState(null, "", "/");
   seenAuthHeaders.length = 0;
   seenPatchAuth.length = 0;
   seenPatchBodies.length = 0;
@@ -85,6 +97,7 @@ afterEach(() => {
   seenLoginBodies.length = 0;
   loginCalls = 0;
   logoutCalls = 0;
+  meCalls = 0;
   seenLogoutAuth.length = 0;
   resetAuthRedirectForTests();
   vi.restoreAllMocks();
@@ -97,23 +110,47 @@ function mockRedirect() {
   return assign;
 }
 
-describe("Bearer injection", () => {
-  it("attaches Authorization: Bearer <token> when stored", async () => {
-    setToken("tok-123");
+describe("cookie-backed session (S5)", () => {
+  it("apiFetch never reads or writes localStorage and sends no Authorization header", async () => {
+    const getItem = vi.spyOn(Storage.prototype, "getItem");
+    const setItem = vi.spyOn(Storage.prototype, "setItem");
+    const removeItem = vi.spyOn(Storage.prototype, "removeItem");
+
     await apiGet<{ ok: boolean }>("/secure");
-    expect(seenAuthHeaders).toEqual(["Bearer tok-123"]);
+
+    // The browser carries the pd_session cookie; JS carries no credential.
+    // (MSW itself probes localStorage["debugLevel"], so only the session key
+    // is asserted absent instead of "no read at all".)
+    const readKeys = getItem.mock.calls.map(([key]) => key);
+    expect(readKeys).not.toContain("dashboard-token");
+    expect(seenAuthHeaders).toEqual([null]);
+    expect(setItem).not.toHaveBeenCalled();
+    expect(removeItem).not.toHaveBeenCalled();
   });
 
-  it("sends no Authorization header without a token", async () => {
-    clearToken();
+  it("ignores a legacy dashboard-token left in localStorage", async () => {
+    localStorage.setItem("dashboard-token", "stale-token");
+
     await apiGet<{ ok: boolean }>("/secure");
+
     expect(seenAuthHeaders).toEqual([null]);
+    localStorage.removeItem("dashboard-token");
+  });
+
+  it("relies on the default same-origin credentials", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+    await apiGet<{ ok: boolean }>("/secure");
+
+    const init = fetchSpy.mock.calls.at(-1)?.[1] as RequestInit | undefined;
+    // No explicit override: the browser default (`same-origin`) sends the
+    // HttpOnly cookie, and `include` would widen it to every origin.
+    expect(init?.credentials).toBeUndefined();
   });
 });
 
 describe("single-flight 401 redirect", () => {
-  it("redirects once and clears the token for concurrent 401s", async () => {
-    setToken("stale-token");
+  it("redirects once for concurrent 401s", async () => {
     const assign = mockRedirect();
 
     const results = await Promise.allSettled([
@@ -125,7 +162,6 @@ describe("single-flight 401 redirect", () => {
     expect(results.every((r) => r.status === "rejected")).toBe(true);
     expect(assign).toHaveBeenCalledTimes(1);
     expect(assign).toHaveBeenCalledWith("/login/");
-    expect(localStorage.getItem(TOKEN_KEY)).toBeNull();
   });
 
   it("rejects with an UNAUTHORIZED ApiError", async () => {
@@ -136,13 +172,30 @@ describe("single-flight 401 redirect", () => {
       code: "UNAUTHORIZED",
     });
   });
+
+  it("does not navigate when the 401 happens on the login page", async () => {
+    window.history.replaceState(null, "", "/login/");
+    const assign = mockRedirect();
+
+    await expect(apiGet("/expired")).rejects.toMatchObject({ status: 401 });
+
+    // Redirecting to /login/ from /login/ would reload the page forever.
+    expect(assign).not.toHaveBeenCalled();
+  });
 });
 
 describe("login auth flow", () => {
-  it("stores the token on success", async () => {
+  it("returns only expires_at and stores nothing", async () => {
+    const getItem = vi.spyOn(Storage.prototype, "getItem");
+    const setItem = vi.spyOn(Storage.prototype, "setItem");
+
     const data = await login("you@example.com", "secret");
-    expect(data.token).toBe("tok-123");
-    expect(localStorage.getItem(TOKEN_KEY)).toBe("tok-123");
+
+    expect(data).toEqual({ expires_at: "2026-09-08T00:00:00Z" });
+    expect(data).not.toHaveProperty("token");
+    const readKeys = getItem.mock.calls.map(([key]) => key);
+    expect(readKeys).not.toContain("dashboard-token");
+    expect(setItem).not.toHaveBeenCalled();
     expect(loginCalls).toBe(1);
   });
 
@@ -161,34 +214,32 @@ describe("login auth flow", () => {
   });
 
   it("throws UNAUTHORIZED and stores nothing on bad credentials", async () => {
+    const setItem = vi.spyOn(Storage.prototype, "setItem");
+
     await expect(login("you@example.com", "wrong")).rejects.toMatchObject({
       status: 401,
     });
-    expect(localStorage.getItem(TOKEN_KEY)).toBeNull();
+    expect(setItem).not.toHaveBeenCalled();
   });
 });
 
 describe("apiPatch (PR1 RED)", () => {
-  it("sends JSON + Bearer and parses the response", async () => {
-    setToken("tok-123");
+  it("sends JSON with no Authorization header and parses the response", async () => {
     const body = { dashboard_layout: { widgets: [] } };
     const data = await apiPatch<{ ok: boolean }>("/prefs", body);
     expect(data).toEqual({ ok: true });
-    expect(seenPatchAuth).toEqual(["Bearer tok-123"]);
+    expect(seenPatchAuth).toEqual([null]);
     expect(seenPatchContentTypes[0]).toContain("application/json");
     expect(seenPatchBodies).toEqual([body]);
   });
 
   it("single-flights 401 like apiGet", async () => {
-    setToken("stale-token");
     const assign = mockRedirect();
     await expect(apiPatch("/expired-patch", { a: 1 })).rejects.toMatchObject({ status: 401 });
     expect(assign).toHaveBeenCalledTimes(1);
-    expect(localStorage.getItem(TOKEN_KEY)).toBeNull();
   });
 
   it("throws 422 via toApiError on invalid layout", async () => {
-    setToken("tok-123");
     mockRedirect();
     await expect(apiPatch("/invalid-patch", { bad: true })).rejects.toMatchObject({
       status: 422,
@@ -197,31 +248,46 @@ describe("apiPatch (PR1 RED)", () => {
   });
 });
 
+describe("checkSession", () => {
+  it("resolves true when GET /me succeeds through the session cookie", async () => {
+    await expect(checkSession()).resolves.toBe(true);
+    expect(meCalls).toBe(1);
+    expect(seenAuthHeaders).toEqual([null]);
+  });
+
+  it("resolves false and redirects to /login/ on 401", async () => {
+    server.use(
+      http.get("http://test.local/api/me", () =>
+        HttpResponse.json({ code: "UNAUTHORIZED" }, { status: 401 }),
+      ),
+    );
+    const assign = mockRedirect();
+
+    await expect(checkSession()).resolves.toBe(false);
+    expect(assign).toHaveBeenCalledWith("/login/");
+  });
+});
+
 describe("logout revocation", () => {
-  it("awaits server revocation before navigating and clears the token", async () => {
-    setToken("tok-123");
+  it("posts to /logout with no Authorization header before navigating", async () => {
     const assign = mockRedirect();
     const result = await logout();
     expect(result).toEqual({ revoked: true });
     expect(logoutCalls).toBe(1);
-    expect(seenLogoutAuth).toEqual(["Bearer tok-123"]);
-    expect(localStorage.getItem(TOKEN_KEY)).toBeNull();
+    expect(seenLogoutAuth).toEqual([null]);
     expect(assign).toHaveBeenCalledWith("/login/");
   });
 
-  it("still clears the token and navigates when revocation fails", async () => {
-    setToken("tok-123");
+  it("still navigates when revocation fails", async () => {
     server.use(http.post("http://test.local/api/logout", () => HttpResponse.error()));
     const assign = mockRedirect();
     const result = await logout();
     expect(result).toEqual({ revoked: false });
-    expect(localStorage.getItem(TOKEN_KEY)).toBeNull();
     expect(assign).toHaveBeenCalledWith("/login/");
   });
 
-  it("bounds the revoke wait and still clears the local session", async () => {
+  it("bounds the revoke wait and still navigates", async () => {
     vi.useFakeTimers();
-    setToken("tok-123");
     const assign = mockRedirect();
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((_input, init) => {
       return new Promise<Response>((_resolve, reject) => {
@@ -239,7 +305,9 @@ describe("logout revocation", () => {
         "http://test.local/api/logout",
         expect.objectContaining({ method: "POST" }),
       );
-      expect(localStorage.getItem(TOKEN_KEY)).toBeNull();
+      const init = fetchSpy.mock.calls.at(-1)?.[1] as RequestInit | undefined;
+      const headers = new Headers(init?.headers);
+      expect(headers.has("Authorization")).toBe(false);
       expect(assign).toHaveBeenCalledWith("/login/");
     } finally {
       vi.useRealTimers();

@@ -2,7 +2,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
 import { createToken, listTokens, revokeAllTokens, revokeToken } from "./tokens";
-import { resetAuthRedirectForTests, setToken } from "./client";
+import { resetAuthRedirectForTests } from "./client";
 
 process.env.NEXT_PUBLIC_API_URL = "http://test.local/api";
 
@@ -76,7 +76,6 @@ const server = setupServer(
 beforeAll(() => server.listen());
 afterEach(() => {
   server.resetHandlers();
-  localStorage.clear();
   seenBodies.length = 0;
   seenDeletes.length = 0;
   revokeAllCalls = 0;
@@ -87,7 +86,6 @@ afterAll(() => server.close());
 
 describe("tokens api", () => {
   it("lists tokens with metadata but no raw secret", async () => {
-    setToken("session-123");
     const tokens = await listTokens();
     expect(tokens).toHaveLength(1);
     expect(tokens[0]).toMatchObject({ name: "cli", prefix: "pd_Ab12Cd" });
@@ -95,7 +93,6 @@ describe("tokens api", () => {
   });
 
   it("creates a token with expiry and returns the raw secret once", async () => {
-    setToken("session-123");
     const created = await createToken("cli", 30);
     expect(created.token).toBe("pd_rawSecretOnlyOnce");
     expect(created.prefix).toBe("pd_rawSec");
@@ -103,7 +100,6 @@ describe("tokens api", () => {
   });
 
   it("omits expires_in_days when the token never expires", async () => {
-    setToken("session-123");
     const created = await createToken("permanente");
     expect(created.expires_at).toBeNull();
     expect(seenBodies).toEqual([{ name: "permanente" }]);
@@ -111,18 +107,15 @@ describe("tokens api", () => {
   });
 
   it("surfaces duplicate names as a 409 ApiError", async () => {
-    setToken("session-123");
     await expect(createToken("duplicado")).rejects.toMatchObject({ status: 409 });
   });
 
   it("revokes a token by id", async () => {
-    setToken("session-123");
     await revokeToken("11111111-1111-1111-1111-111111111111");
     expect(seenDeletes).toEqual(["11111111-1111-1111-1111-111111111111"]);
   });
 
   it("revokes every token and reports the count", async () => {
-    setToken("session-123");
     await expect(revokeAllTokens()).resolves.toEqual({ revoked: 2 });
     // F-13: revoke-all targets the collection path, not an id, and stays
     // idempotent on the server.
@@ -131,7 +124,6 @@ describe("tokens api", () => {
   });
 
   it("surfaces a failed revoke-all as an ApiError", async () => {
-    setToken("session-123");
     revokeAllFailure = 500;
     await expect(revokeAllTokens()).rejects.toMatchObject({
       status: 500,

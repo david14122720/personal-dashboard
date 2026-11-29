@@ -1,12 +1,11 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { useRouter } from "next/navigation";
 import DeckCard, { DeckEmptyState } from "@/components/dashboard/DeckCard";
 import { VerifiedIcon } from "@/components/dashboard/icons";
 import { deck } from "@/components/ui/deckStyles";
 import { t } from "@/lib/i18n";
-import { getToken } from "@/lib/api/client";
+import { checkSession } from "@/lib/api/client";
 import {
   listSessions,
   revokeOtherSessions,
@@ -25,7 +24,6 @@ function formatDate(value: string): string {
 /** Sesiones tab: active sessions with their device, IP and expiry, plus the
  * control that closes every session but this one. */
 export default function SessionsPanel() {
-  const router = useRouter();
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState(false);
@@ -34,10 +32,10 @@ export default function SessionsPanel() {
   const [revoking, setRevoking] = useState(false);
 
   useEffect(() => {
-    if (!getToken()) {
-      router.replace("/login/");
-    }
-  }, [router]);
+    // S5: the session is the HttpOnly `pd_session` cookie; `GET /me` is the
+    // gate and a 401 redirects to /login/ centrally.
+    void checkSession();
+  }, []);
 
   const refresh = useCallback(async () => {
     setLoading(true);

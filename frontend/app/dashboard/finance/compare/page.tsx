@@ -2,7 +2,6 @@
 
 import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
 import AppShell from "@/components/layout/AppShell";
 import { SectionShell } from "@/components/finance/FinanceSections";
 import CategoryTrendChart, {
@@ -12,7 +11,7 @@ import CategoryTrendChart, {
 import TrendPeriodSelector from "@/components/finance/TrendPeriodSelector";
 import { deck } from "@/components/ui/deckStyles";
 import { t } from "@/lib/i18n";
-import { getToken } from "@/lib/api/client";
+import { checkSession } from "@/lib/api/client";
 import { useAccounts, usePreferences } from "@/lib/api/dashboard";
 import { useCategories, useMovementsRange } from "@/lib/api/finance";
 import { toCategoryOptions, toCategoryTrend, trendRange, type TrendPeriod } from "@/lib/finance/finance";
@@ -36,16 +35,15 @@ const selectClass = deck.filterField;
  * reached only through the chart button — there is intentionally no nav entry.
  */
 export default function ComparePage() {
-  const router = useRouter();
   const [first, setFirst] = useState("");
   const [second, setSecond] = useState("");
   const [period, setPeriod] = useState<TrendPeriod>("month");
 
   useEffect(() => {
-    if (!getToken()) {
-      router.replace("/login/");
-    }
-  }, [router]);
+    // S5: the browser session lives in the HttpOnly `pd_session` cookie;
+    // `GET /me` is the only gate, and a 401 redirects to /login/ centrally.
+    void checkSession();
+  }, []);
 
   const prefs = usePreferences();
   const categories = useCategories();

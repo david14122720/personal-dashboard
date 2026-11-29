@@ -1,12 +1,11 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { useRouter } from "next/navigation";
 import DeckCard, { DeckEmptyState } from "@/components/dashboard/DeckCard";
 import { VerifiedIcon } from "@/components/dashboard/icons";
 import { deck } from "@/components/ui/deckStyles";
 import { t } from "@/lib/i18n";
-import { getToken } from "@/lib/api/client";
+import { checkSession } from "@/lib/api/client";
 import { createToken, listTokens, revokeAllTokens, revokeToken, type ApiToken, type CreatedToken } from "@/lib/api/tokens";
 
 // F-13: the backend caps `expires_in_days` at 180, so the picker never offers a
@@ -30,7 +29,6 @@ function statusOf(token: ApiToken): "revoked" | "expired" | "active" {
 }
 
 export default function ApiTokensPanel() {
-  const router = useRouter();
   const [tokens, setTokens] = useState<ApiToken[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState(false);
@@ -46,10 +44,10 @@ export default function ApiTokensPanel() {
   const [revokedAll, setRevokedAll] = useState<number | null>(null);
 
   useEffect(() => {
-    if (!getToken()) {
-      router.replace("/login/");
-    }
-  }, [router]);
+    // S5: the session is the HttpOnly `pd_session` cookie; `GET /me` is the
+    // gate and a 401 redirects to /login/ centrally.
+    void checkSession();
+  }, []);
 
   const refresh = useCallback(async () => {
     setLoading(true);
