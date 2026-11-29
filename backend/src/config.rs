@@ -98,6 +98,17 @@ pub fn parse_trusted_proxies(raw: Option<&str>) -> Result<Vec<TrustedProxy>, Str
     raw.split(',').map(TrustedProxy::parse).collect()
 }
 
+/// Validate `SESSION_TTL_HOURS` (audit endurecimiento S2): required, and an
+/// integer in `1..=720`. Zero yields sessions that are dead on arrival; huge
+/// values risk overflow when computing the expiry timestamp.
+pub fn parse_session_ttl_hours(raw: Option<&str>) -> Result<u64, String> {
+    let raw = raw.ok_or_else(|| "SESSION_TTL_HOURS is required".to_string())?;
+    raw.parse::<u64>()
+        .ok()
+        .filter(|hours| (1..=720).contains(hours))
+        .ok_or_else(|| "SESSION_TTL_HOURS must be an integer between 1 and 720".to_string())
+}
+
 /// Read and validate `TRUSTED_PROXIES` from the process environment.
 pub fn trusted_proxies_from_env() -> Result<Vec<TrustedProxy>, String> {
     parse_trusted_proxies(env::var("TRUSTED_PROXIES").ok().as_deref())
@@ -124,10 +135,7 @@ impl Config {
             .parse::<u16>()
             .map_err(|_| "PORT must be a valid u16".to_string())?;
 
-        let session_ttl_hours = env::var("SESSION_TTL_HOURS")
-            .map_err(|_| "SESSION_TTL_HOURS is required".to_string())?
-            .parse::<u64>()
-            .map_err(|_| "SESSION_TTL_HOURS must be a positive integer".to_string())?;
+        let session_ttl_hours = parse_session_ttl_hours(env::var("SESSION_TTL_HOURS").ok().as_deref())?;
 
         let static_dir = env::var("STATIC_DIR").ok().filter(|v| !v.trim().is_empty());
 
@@ -210,5 +218,30 @@ mod tests {
     fn port_parsing_rejects_invalid() {
         assert!("abc".parse::<u16>().is_err());
         assert!("99999".parse::<u16>().is_err());
+    }
+
+    #[test]
+    fn session_ttl_accepts_the_inclusive_range() {
+        assert_eq!(parse_session_ttl_hours(Some("1")), Ok(1));
+        assert_eq!(parse_session_ttl_hours(Some("24")), Ok(24));
+        assert_eq!(parse_session_ttl_hours(Some("720")), Ok(720));
+    }
+
+    #[test]
+    fn session_ttl_rejects_zero_above_max_and_non_numeric() {
+        for bad in ["0", "721", "99999999999999999999", "abc", "-1", ""] {
+            let err = parse_session_ttl_hours(Some(bad))
+                .expect_err(&format!("{bad:?} must be rejected"));
+            assert!(
+                err.contains("SESSION_TTL_HOURS") && err.contains("1 and 720"),
+                "error must name the variable and the range, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn session_ttl_is_required() {
+        let err = parse_session_ttl_hours(None).expect_err("missing must fail");
+        assert!(err.contains("SESSION_TTL_HOURS is required"), "got: {err}");
     }
 }
