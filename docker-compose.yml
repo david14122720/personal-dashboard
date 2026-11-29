@@ -15,6 +15,12 @@ services:
       DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required (postgres://user:<password>@db:5432/personal_dashboard)}
       PORT: 3000
       SESSION_TTL_HOURS: 24
+    # Endurecimiento S4: no privilege escalation and no Linux capabilities.
+    # The dev backend listens on 3000 (unprivileged), so it needs none.
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     depends_on:
       db:
         condition: service_healthy

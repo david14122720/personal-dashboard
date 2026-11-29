@@ -25,6 +25,13 @@ mcp-dashboard/dist/
 .atl/
 odd/
 *.tsbuildinfo
+# Endurecimiento S3: env files, key material and secret stores at any depth.
+# Without the **/ prefix these patterns only match at the context root.
 .env
-.env.local
-.env.*.local
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/secrets/
