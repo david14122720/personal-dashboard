@@ -78,6 +78,35 @@ jobs:
       # against a deployed backend (see frontend/playwright.config.ts).
       - run: pnpm exec playwright test --list
 
+  # Endurecimiento S2: fail on high-severity advisories in production deps.
+  # Baseline (2026-11-29): 0 high in all three; one allowed `unmaintained`
+  # warning for chrono (RUSTSEC-2026-0543, no fixed version) stays visible.
+  dependency-audit:
+    runs-on: ubuntu-latest
+    steps:
+      # Pinned by full commit SHA (v7.0.1).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: Rust advisories (backend)
+        working-directory: backend
+        run: cargo audit
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: frontend/package.json
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - name: Frontend advisories (production deps)
+        working-directory: frontend
+        run: pnpm audit --prod --audit-level=high
+      - name: MCP advisories (production deps)
+        working-directory: mcp-dashboard
+        run: npm audit --omit=dev --audit-level=high
+
   # Secret hygiene (F-16): fail the build when a credential lands in a commit.
   secret-scan:
     runs-on: ubuntu-latest
