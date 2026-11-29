@@ -41,6 +41,8 @@ async fn api_fallback_handler() -> (StatusCode, Json<serde_json::Value>) {
 /// Production budget for a single `/api` request. Generous enough that an
 /// Argon2id login is never cut off (DD4 / SEC-003).
 const API_TIMEOUT: Duration = Duration::from_secs(15);
+/// Endurecimiento S5: request body cap for the `/api` subtree (2 MiB).
+const API_BODY_LIMIT_BYTES: usize = 2 * 1024 * 1024;
 
 /// Test-only slow handler used to prove the `/api` timeout (DD4).
 #[cfg(test)]
@@ -302,6 +304,10 @@ fn assemble(
         StatusCode::GATEWAY_TIMEOUT,
         api_timeout,
     ));
+    // Endurecimiento S5: make the request body cap explicit instead of relying
+    // on axum's implicit 2 MiB default. Same effective value, now visible and
+    // pinned by `api_request_body_over_2_mib_is_413`.
+    let api_routes = api_routes.layer(axum::extract::DefaultBodyLimit::max(API_BODY_LIMIT_BYTES));
     let api: Router<AppState> = Router::new()
         .route("/health", get(routes::health::health_handler))
         .route("/ready", get(routes::ready::ready_handler))
@@ -591,6 +597,26 @@ mod api_nest_tests {
         style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; \
         font-src 'self' data:; connect-src 'self'; object-src 'none'; \
         base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+
+    /// Endurecimiento S5: the `/api` subtree carries an explicit 2 MiB request
+    /// body cap. An oversized body is refused with 413 before the handler runs.
+    #[tokio::test]
+    async fn api_request_body_over_2_mib_is_413() {
+        let app = assemble(lazy_state(), None, api_routes(), Duration::from_secs(15));
+        let oversized = vec![b'a'; 2 * 1024 * 1024 + 1];
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/login")
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(oversized))
+                    .expect("request"),
+            )
+            .await
+            .expect("infallible");
+        assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
 
     /// SEC-006: the four app-owned headers must be present with exactly these
     /// values, and the app must not emit `Permissions-Policy` (edge-owned).
