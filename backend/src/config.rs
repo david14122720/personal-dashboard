@@ -114,6 +114,45 @@ pub fn trusted_proxies_from_env() -> Result<Vec<TrustedProxy>, String> {
     parse_trusted_proxies(env::var("TRUSTED_PROXIES").ok().as_deref())
 }
 
+/// Endurecimiento S3 (D5): default budget of the global per-IP `/api` rate
+/// limit, in requests per 60 s window. Generous on purpose: the limit exists
+/// to bound a runaway client or a scan, not to throttle normal use.
+pub const DEFAULT_API_RATE_LIMIT_PER_MINUTE: u32 = 600;
+/// Inclusive lower bound of `API_RATE_LIMIT_PER_MINUTE` (D5).
+pub const API_RATE_LIMIT_PER_MINUTE_MIN: u32 = 1;
+/// Inclusive upper bound of `API_RATE_LIMIT_PER_MINUTE` (D5).
+pub const API_RATE_LIMIT_PER_MINUTE_MAX: u32 = 100_000;
+
+/// Validate `API_RATE_LIMIT_PER_MINUTE` (endurecimiento S3, D5): optional
+/// (absent or blank means [`DEFAULT_API_RATE_LIMIT_PER_MINUTE`]), an integer in
+/// `1..=100_000`. Zero would refuse every `/api` request, and an absurdly high
+/// value would be indistinguishable from "no limit".
+pub fn parse_api_rate_limit_per_minute(raw: Option<&str>) -> Result<u32, String> {
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_API_RATE_LIMIT_PER_MINUTE);
+    };
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(DEFAULT_API_RATE_LIMIT_PER_MINUTE);
+    }
+    raw.parse::<u32>()
+        .ok()
+        .filter(|budget| {
+            (API_RATE_LIMIT_PER_MINUTE_MIN..=API_RATE_LIMIT_PER_MINUTE_MAX).contains(budget)
+        })
+        .ok_or_else(|| {
+            format!(
+                "API_RATE_LIMIT_PER_MINUTE must be an integer between \
+                 {API_RATE_LIMIT_PER_MINUTE_MIN} and {API_RATE_LIMIT_PER_MINUTE_MAX}"
+            )
+        })
+}
+
+/// Read and validate `API_RATE_LIMIT_PER_MINUTE` from the process environment.
+pub fn api_rate_limit_per_minute_from_env() -> Result<u32, String> {
+    parse_api_rate_limit_per_minute(env::var("API_RATE_LIMIT_PER_MINUTE").ok().as_deref())
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub database_url: String,
@@ -145,6 +184,12 @@ impl Config {
         // AppState shape untouched), so the login path re-reads this same
         // helper rather than receiving the value from `Config`.
         trusted_proxies_from_env().map_err(|e| format!("TRUSTED_PROXIES: {e}"))?;
+        // Endurecimiento S3 (D5): the global `/api` rate-limit budget is
+        // validated at startup, so a typo aborts the process instead of
+        // silently disabling the limit. Like `TRUSTED_PROXIES`, the value is
+        // re-read by the limiter itself (`ApiRateLimiter::from_env`, same
+        // single-source-of-truth pattern) rather than stored on `Config`.
+        api_rate_limit_per_minute_from_env()?;
         Ok(Self {
             database_url,
             port,
@@ -235,6 +280,36 @@ mod tests {
             assert!(
                 err.contains("SESSION_TTL_HOURS") && err.contains("1 and 720"),
                 "error must name the variable and the range, got: {err}"
+            );
+        }
+    }
+
+    // -- S3 RED (D5): API_RATE_LIMIT_PER_MINUTE --
+
+    #[test]
+    fn api_rate_limit_defaults_when_unset_or_blank() {
+        assert_eq!(parse_api_rate_limit_per_minute(None), Ok(600));
+        assert_eq!(parse_api_rate_limit_per_minute(Some("")), Ok(600));
+        assert_eq!(parse_api_rate_limit_per_minute(Some("   ")), Ok(600));
+    }
+
+    #[test]
+    fn api_rate_limit_accepts_the_inclusive_range() {
+        assert_eq!(parse_api_rate_limit_per_minute(Some("1")), Ok(1));
+        assert_eq!(parse_api_rate_limit_per_minute(Some("600")), Ok(600));
+        assert_eq!(parse_api_rate_limit_per_minute(Some(" 100000 ")), Ok(100_000));
+    }
+
+    #[test]
+    fn api_rate_limit_rejects_zero_above_max_and_non_numeric() {
+        for bad in ["0", "100001", "abc", "-1", "1.5", "99999999999999999999"] {
+            let err = parse_api_rate_limit_per_minute(Some(bad))
+                .expect_err(&format!("{bad:?} must be rejected"));
+            assert!(
+                err.contains("API_RATE_LIMIT_PER_MINUTE")
+                    && err.contains('1')
+                    && err.contains("100000"),
+                "error must name the variable and the 1..=100000 range, got: {err}"
             );
         }
     }

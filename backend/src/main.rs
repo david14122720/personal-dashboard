@@ -1,3 +1,4 @@
+mod api_rate_limit;
 mod auth;
 mod config;
 mod db;
@@ -286,14 +287,16 @@ const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; \
 /// Root router: health probes stay at `/`, the API nests under `/api`, and
 /// static assets (the exported frontend) serve same-origin with an SPA
 /// fallback to `index.html` so the client router owns non-API misses.
-/// Assemble the serving router. `api_routes` and `api_timeout` are parameters
-/// so tests can mount extra routes and inject a short budget (DD4): the
-/// production signature stays [`build_router`]-shaped.
+/// Assemble the serving router. `api_routes`, `api_timeout` and
+/// `api_rate_limit` are parameters so tests can mount extra routes, inject a
+/// short timeout (DD4) and a tiny rate-limit budget (S3): the production
+/// signature stays [`build_router`]-shaped.
 fn assemble(
     state: AppState,
     static_dir: Option<String>,
     api_routes: Router<AppState>,
     api_timeout: Duration,
+    api_rate_limit: api_rate_limit::ApiRateLimiter,
 ) -> Router {
     // SEC-003: the budget covers the whole `/api` subtree (including its JSON
     // 404 fallback) and nothing else: `/health`, `/ready` and `ServeDir` are
@@ -308,6 +311,15 @@ fn assemble(
     // on axum's implicit 2 MiB default. Same effective value, now visible and
     // pinned by `api_request_body_over_2_mib_is_413`.
     let api_routes = api_routes.layer(axum::extract::DefaultBodyLimit::max(API_BODY_LIMIT_BYTES));
+    // Endurecimiento S3 (D5): the global per-IP budget for the whole `/api`
+    // subtree — reads and the JSON 404 fallback included. Same placement rule
+    // as the timeout above: inside the nest, so `/health`, `/ready` and the
+    // static files never see it; and outermost of the three API layers, so a
+    // refused request never enters the body-limit or timeout machinery.
+    let api_routes = api_routes.layer(axum::middleware::from_fn_with_state(
+        api_rate_limit,
+        api_rate_limit::api_rate_limit_middleware,
+    ));
     let api: Router<AppState> = Router::new()
         .route("/health", get(routes::health::health_handler))
         .route("/ready", get(routes::ready::ready_handler))
@@ -391,7 +403,13 @@ fn assemble(
 /// static assets (the exported frontend) serve same-origin with an SPA
 /// fallback to `index.html` so the client router owns non-API misses.
 fn build_router(state: AppState, static_dir: Option<String>) -> Router {
-    assemble(state, static_dir, api_routes(), API_TIMEOUT)
+    assemble(
+        state,
+        static_dir,
+        api_routes(),
+        API_TIMEOUT,
+        api_rate_limit::ApiRateLimiter::from_env(),
+    )
 }
 
 /// Resolve the `--create-user` password without ever reading it from argv.
@@ -539,6 +557,227 @@ mod api_nest_tests {
         }
     }
 
+    /// S3: a tiny budget keeps the over-budget branch reachable without a
+    /// 600-request burst. The clock is the real one and the window is the
+    /// production 60 s; the reset path is pinned by
+    /// `api_rate_limit::tests::the_window_resets_after_sixty_seconds`.
+    fn api_limiter(budget: u32) -> api_rate_limit::ApiRateLimiter {
+        api_rate_limit::ApiRateLimiter::for_tests(
+            budget,
+            api_rate_limit::WINDOW,
+            Arc::new(std::time::Instant::now),
+        )
+    }
+
+    /// One GET built the way the `oneshot` harness sees it: no connect info
+    /// unless a test adds it, which is exactly the 127.0.0.1 fallback case.
+    fn api_request(uri: &str) -> Request<Body> {
+        Request::builder().uri(uri).body(Body::empty()).unwrap()
+    }
+
+    fn api_request_from(uri: &str, peer: SocketAddr) -> Request<Body> {
+        let mut req = api_request(uri);
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(peer));
+        req
+    }
+
+    // -- S3 (endurecimiento fase 2): global per-IP rate limit on /api --
+
+    #[tokio::test]
+    async fn api_rate_limit_over_budget_is_429_with_retry_after_and_json_body() {
+        let app = assemble(
+            lazy_state(),
+            None,
+            api_routes(),
+            Duration::from_secs(15),
+            api_limiter(2),
+        );
+        // Reads count: two GETs fit the budget.
+        for _ in 0..2 {
+            let res = app
+                .clone()
+                .oneshot(api_request("/api/__test__/fast"))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "a read within budget must pass");
+        }
+        let res = app
+            .clone()
+            .oneshot(api_request("/api/__test__/fast"))
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "the request past the budget must be 429"
+        );
+        let retry = res
+            .headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .expect("429 must carry Retry-After")
+            .to_str()
+            .expect("Retry-After must be ASCII")
+            .to_string();
+        assert!(
+            retry.parse::<u64>().expect("Retry-After is integer seconds") >= 1,
+            "Retry-After must be at least 1 s, got {retry:?}"
+        );
+        let body = axum::body::to_bytes(res.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value, serde_json::json!({ "error": "rate_limited" }));
+
+        // The JSON 404 fallback lives inside the limited subtree too.
+        let fallback = app
+            .clone()
+            .oneshot(api_request("/api/does-not-exist"))
+            .await
+            .unwrap();
+        assert_eq!(
+            fallback.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "the /api 404 fallback must be rate limited as well"
+        );
+    }
+
+    #[tokio::test]
+    async fn api_rate_limit_keeps_a_separate_budget_per_ip() {
+        let app = assemble(
+            lazy_state(),
+            None,
+            api_routes(),
+            Duration::from_secs(15),
+            api_limiter(1),
+        );
+        let first = SocketAddr::from(([10, 1, 0, 1], 40000));
+        let second = SocketAddr::from(([10, 1, 0, 2], 40000));
+
+        let ok = app
+            .clone()
+            .oneshot(api_request_from("/api/__test__/fast", first))
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        let blocked = app
+            .clone()
+            .oneshot(api_request_from("/api/__test__/fast", first))
+            .await
+            .unwrap();
+        assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+        let other = app
+            .clone()
+            .oneshot(api_request_from("/api/__test__/fast", second))
+            .await
+            .unwrap();
+        assert_eq!(
+            other.status(),
+            StatusCode::OK,
+            "a different IP must keep its own budget"
+        );
+    }
+
+    #[tokio::test]
+    async fn api_rate_limit_resolves_the_client_behind_a_trusted_proxy() {
+        let trusted = vec![
+            crate::config::TrustedProxy::parse("10.9.0.1").expect("test proxy literal"),
+        ];
+        let limiter = api_rate_limit::ApiRateLimiter::for_tests_with_trusted_proxies(
+            1,
+            api_rate_limit::WINDOW,
+            Arc::new(std::time::Instant::now),
+            trusted,
+        );
+        let app = assemble(
+            lazy_state(),
+            None,
+            api_routes(),
+            Duration::from_secs(15),
+            limiter,
+        );
+        let proxy = SocketAddr::from(([10, 9, 0, 1], 40000));
+        let proxied = |client: &'static str| {
+            let mut req = api_request_from("/api/__test__/fast", proxy);
+            req.headers_mut().insert(
+                "x-forwarded-for",
+                axum::http::HeaderValue::from_static(client),
+            );
+            req
+        };
+
+        let first = app
+            .clone()
+            .oneshot(proxied("203.0.113.9"))
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let repeated = app
+            .clone()
+            .oneshot(proxied("203.0.113.9"))
+            .await
+            .unwrap();
+        assert_eq!(repeated.status(), StatusCode::TOO_MANY_REQUESTS);
+        let neighbour = app
+            .clone()
+            .oneshot(proxied("203.0.113.10"))
+            .await
+            .unwrap();
+        assert_eq!(
+            neighbour.status(),
+            StatusCode::OK,
+            "the forwarded client, not the trusted proxy, owns the budget"
+        );
+    }
+
+    #[tokio::test]
+    async fn health_and_ready_stay_outside_the_api_rate_limit() {
+        let app = assemble(
+            lazy_state(),
+            None,
+            api_routes(),
+            Duration::from_secs(15),
+            api_limiter(1),
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(api_request("/api/__test__/fast"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(api_request("/api/__test__/fast"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "the /api budget must be exhausted before probing /health"
+        );
+        let health = app
+            .clone()
+            .oneshot(api_request("/health"))
+            .await
+            .unwrap();
+        assert_eq!(
+            health.status(),
+            StatusCode::OK,
+            "/health must never be rate limited"
+        );
+        let ready = app
+            .clone()
+            .oneshot(api_request("/ready"))
+            .await
+            .unwrap();
+        assert_ne!(
+            ready.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "/ready must never be rate limited"
+        );
+    }
+
     /// S4 (odd/tasks/hermes-purge.md): the Hermes module is gone, so every route
     /// it used to own must fall through to the `/api` JSON 404 instead of hitting
     /// a leftover handler, and the outer `/health` route must keep answering.
@@ -546,7 +785,13 @@ mod api_nest_tests {
     /// still leave the browser on a dead page.
     #[tokio::test]
     async fn purged_hermes_routes_answer_the_json_404() {
-        let app = assemble(lazy_state(), None, api_routes(), Duration::from_secs(15));
+        let app = assemble(
+            lazy_state(),
+            None,
+            api_routes(),
+            Duration::from_secs(15),
+            api_limiter(600),
+        );
         let purged = [
             (Method::POST, "/api/hermes/runs"),
             (Method::GET, "/api/hermes/runs/run-1"),
@@ -602,7 +847,13 @@ mod api_nest_tests {
     /// body cap. An oversized body is refused with 413 before the handler runs.
     #[tokio::test]
     async fn api_request_body_over_2_mib_is_413() {
-        let app = assemble(lazy_state(), None, api_routes(), Duration::from_secs(15));
+        let app = assemble(
+            lazy_state(),
+            None,
+            api_routes(),
+            Duration::from_secs(15),
+            api_limiter(600),
+        );
         let oversized = vec![b'a'; 2 * 1024 * 1024 + 1];
         let res = app
             .oneshot(
@@ -702,7 +953,13 @@ mod api_nest_tests {
         // The nested `/api` router gets a 20 ms budget; an exact outer route
         // (same mounting shape as `/health`) must run for 150 ms and still
         // answer 200. A route inside the budget would answer 504.
-        let app = assemble(lazy_state(), None, api_routes(), Duration::from_millis(20));
+        let app = assemble(
+            lazy_state(),
+            None,
+            api_routes(),
+            Duration::from_millis(20),
+            api_limiter(600),
+        );
         let started = std::time::Instant::now();
         let res = app
             .oneshot(
@@ -1161,6 +1418,7 @@ mod api_nest_tests {
             Some(dir.to_string_lossy().into_owned()),
             api_routes(),
             budget,
+            api_limiter(600),
         );
 
         // A slow `/api` request is in flight while probes and static serving
