@@ -1,6 +1,7 @@
 mod api_rate_limit;
 mod auth;
 mod config;
+mod csp;
 mod db;
 mod error;
 mod finance;
@@ -262,27 +263,19 @@ fn api_routes() -> Router<AppState> {
     router.fallback(api_fallback_handler)
 }
 
-/// SEC-006: the Content-Security-Policy for the exported SPA.
+/// SEC-006 / Endurecimiento S4 (D4): the Content-Security-Policy for the
+/// exported SPA is assembled by [`csp::content_security_policy`].
 ///
-/// `script-src 'unsafe-inline'` is unavoidable for a static export: every
-/// exported page carries inline bootstrap `<script>` blocks (three of them in
-/// the deployed `/dashboard/`) and there is no build-time nonce or hash to
-/// reference. The same reasoning applies to `style-src 'unsafe-inline'`, because
-/// React and recharts write inline `style` attributes at runtime. `'unsafe-eval'`
-/// is deliberately absent: no shipped chunk calls `eval` or `new Function`
-/// (checked against the deployed bundle). Everything else is same-origin, so a
-/// compromised third-party asset cannot pull in a remote script, frame the app,
-/// rewrite the document base or post a form outwards.
-const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; \
-     script-src 'self' 'unsafe-inline'; \
-     style-src 'self' 'unsafe-inline'; \
-     img-src 'self' data: blob:; \
-     font-src 'self' data:; \
-     connect-src 'self'; \
-     object-src 'none'; \
-     base-uri 'self'; \
-     form-action 'self'; \
-     frame-ancestors 'none'";
+/// `script-src 'unsafe-inline'` is gone: every inline `<script>` in the static
+/// export has a fixed body (theme/FOUC guard, Turbopack registry, `__next_f`
+/// pushes), so the startup scan of `STATIC_DIR` allow-lists each distinct body
+/// by SHA-256 hash. Without a static dir, `script-src` is just `'self'`.
+/// `style-src 'unsafe-inline'` is deliberately unchanged: React and recharts
+/// write inline `style` attributes at runtime. `'unsafe-eval'` stays absent: no
+/// shipped chunk calls `eval` or `new Function` (checked against the deployed
+/// bundle). Everything else is same-origin, so a compromised third-party asset
+/// cannot pull in a remote script, frame the app, rewrite the document base or
+/// post a form outwards.
 
 /// Root router: health probes stay at `/`, the API nests under `/api`, and
 /// static assets (the exported frontend) serve same-origin with an SPA
@@ -298,6 +291,20 @@ fn assemble(
     api_timeout: Duration,
     api_rate_limit: api_rate_limit::ApiRateLimiter,
 ) -> Router {
+    // SEC-006 / S4 (D4): hash the inline scripts of the static export once.
+    // The scan is error-tolerant: a missing or unreadable dir logs and yields
+    // an empty list, so the app still starts with `script-src 'self'`.
+    let script_hashes = static_dir
+        .as_deref()
+        .map(|dir| csp::script_hashes_from_dir(std::path::Path::new(dir)))
+        .unwrap_or_default();
+    if static_dir.is_some() {
+        tracing::info!(
+            hashes = script_hashes.len(),
+            "csp: inline-script hashes collected from the static dir"
+        );
+    }
+    let content_security_policy = csp::content_security_policy(&script_hashes);
     // SEC-003: the budget covers the whole `/api` subtree (including its JSON
     // 404 fallback) and nothing else: `/health`, `/ready` and `ServeDir` are
     // deliberately outside it, and the layer is never applied outermost.
@@ -373,7 +380,8 @@ fn assemble(
     ))
     .layer(SetResponseHeaderLayer::overriding(
         HeaderName::from_static("content-security-policy"),
-        HeaderValue::from_static(CONTENT_SECURITY_POLICY),
+        HeaderValue::try_from(content_security_policy.as_str())
+            .expect("the assembled CSP is a valid header value"),
     ))
     // PERF: negotiate gzip/brotli from the client's `Accept-Encoding` for every
     // compressible response — the exported frontend's JS/CSS/HTML, the SPA
@@ -835,10 +843,12 @@ mod api_nest_tests {
         assert_eq!(health.status(), StatusCode::OK);
     }
 
-    /// Literal copy of the policy, deliberately NOT the production constant:
-    /// editing `CONTENT_SECURITY_POLICY` (dropping a directive, widening a
-    /// source list) must fail here instead of agreeing with itself.
-    const EXPECTED_CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; \
+    /// Literal copy of the policy, deliberately NOT the production builder:
+    /// editing `csp::content_security_policy` (dropping a directive, widening a
+    /// source list) must fail here instead of agreeing with itself. This is the
+    /// no-static-dir shape: `script-src` is just `'self'` because there is
+    /// nothing to hash.
+    const EXPECTED_CSP: &str = "default-src 'self'; script-src 'self'; \
         style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; \
         font-src 'self' data:; connect-src 'self'; object-src 'none'; \
         base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
@@ -910,7 +920,7 @@ mod api_nest_tests {
         );
         for directive in [
             "default-src 'self'",
-            "script-src 'self' 'unsafe-inline'",
+            "script-src 'self'",
             "object-src 'none'",
             "base-uri 'self'",
             "frame-ancestors 'none'",
@@ -920,6 +930,20 @@ mod api_nest_tests {
                 "{context}: CSP must declare {directive}"
             );
         }
+        // Endurecimiento S4: `'unsafe-inline'` may only survive in style-src.
+        let script_src = csp
+            .split(';')
+            .map(str::trim)
+            .find(|directive| directive.starts_with("script-src "))
+            .unwrap_or_else(|| panic!("{context}: missing script-src directive"));
+        assert!(
+            !script_src.contains("'unsafe-inline'"),
+            "{context}: script-src must not allow 'unsafe-inline': {script_src}"
+        );
+        assert!(
+            !script_src.contains("'unsafe-eval'"),
+            "{context}: script-src must not allow eval"
+        );
         assert!(
             !csp.contains("unsafe-eval"),
             "{context}: CSP must not allow eval"
@@ -928,6 +952,52 @@ mod api_nest_tests {
             headers.get("permissions-policy").is_none(),
             "{context}: the app must not emit the edge-owned Permissions-Policy"
         );
+    }
+
+    /// Endurecimiento S4 (D4): with a static dir, the CSP emitted by the real
+    /// router carries the SHA-256 of each inline script body and no
+    /// `'unsafe-inline'` inside `script-src`; `style-src` keeps its value.
+    #[tokio::test]
+    async fn csp_header_lists_inline_script_hashes_and_drops_unsafe_inline() {
+        let dir = std::env::temp_dir().join(format!("csp-router-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("index.html"),
+            r#"<html><head><script>self.__next_f.push([1,"router-vector"])</script><script src="/x.js"></script></head><body>csp</body></html>"#,
+        )
+        .unwrap();
+
+        let app = build_router(lazy_state(), Some(dir.to_string_lossy().into_owned()));
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let csp = res
+            .headers()
+            .get("content-security-policy")
+            .expect("content-security-policy")
+            .to_str()
+            .unwrap();
+        let script_src = csp
+            .split(';')
+            .map(str::trim)
+            .find(|directive| directive.starts_with("script-src "))
+            .expect("script-src directive");
+        // Independent vector for `self.__next_f.push([1,"router-vector"])`.
+        assert_eq!(
+            script_src,
+            "script-src 'self' 'sha256-/Sl3v9ylOHtDLY2NtOB7v+ELPOox/L+7JGYoxBkeSFE='"
+        );
+        assert!(!csp.contains("script-src 'self' 'unsafe-inline'"));
+        assert!(csp.contains("style-src 'self' 'unsafe-inline'"));
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     // -- Task 0.13 RED: /api nest does not exist yet --
