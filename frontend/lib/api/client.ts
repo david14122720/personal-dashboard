@@ -85,8 +85,10 @@ function alreadyOnLoginPath(): boolean {
 
 export function handleUnauthorized(): void {
   if (redirectInFlight) return;
-  redirectInFlight = true;
+  // A 401 on the login route is the probe's expected answer: navigate nowhere
+  // and latch nothing, so a later real expiry in this tab still redirects.
   if (alreadyOnLoginPath()) return;
+  redirectInFlight = true;
   navigateToLogin(loginPath());
 }
 

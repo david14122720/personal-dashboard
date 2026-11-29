@@ -182,6 +182,21 @@ describe("single-flight 401 redirect", () => {
     // Redirecting to /login/ from /login/ would reload the page forever.
     expect(assign).not.toHaveBeenCalled();
   });
+
+  it("still redirects on a later 401 after a 401 on the login page", async () => {
+    // Regression (endurecimiento fase 2 review): the login-page 401 must not
+    // latch the redirect guard. After a client-side login the tab is on
+    // /dashboard/ and a real expiry must still send the user to /login/.
+    window.history.replaceState(null, "", "/login/");
+    mockRedirect();
+    await expect(apiGet("/expired")).rejects.toMatchObject({ status: 401 });
+
+    window.history.replaceState(null, "", "/dashboard/");
+    const assign = mockRedirect();
+    await expect(apiGet("/expired")).rejects.toMatchObject({ status: 401 });
+
+    expect(assign).toHaveBeenCalledWith("/login/");
+  });
 });
 
 describe("login auth flow", () => {
