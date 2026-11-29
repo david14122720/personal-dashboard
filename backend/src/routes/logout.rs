@@ -1,4 +1,8 @@
-use axum::{extract::State, http::HeaderMap, http::StatusCode, response::IntoResponse};
+use axum::{
+    extract::State,
+    http::{header, HeaderMap, StatusCode},
+    response::IntoResponse,
+};
 
 use crate::{auth::middleware, error::AppError, state::AppState};
 
@@ -37,7 +41,17 @@ pub async fn logout_handler(
             return Err(AppError::Auth);
         }
     }
-    Ok(StatusCode::NO_CONTENT)
+    // S5 (D3): the browser credential is the cookie, so logout clears it with
+    // the same attributes it was set with (Max-Age=0). The session row is
+    // already revoked above; clearing without a successful revoke would hide
+    // a live session behind a deleted cookie, so it is only done here.
+    let secure = crate::config::cookie_secure_from_env().map_err(|_| AppError::Internal)?;
+    let mut response_headers = HeaderMap::new();
+    response_headers.insert(
+        header::SET_COOKIE,
+        middleware::session_cookie_header("", 0, secure),
+    );
+    Ok((response_headers, StatusCode::NO_CONTENT))
 }
 
 #[cfg(test)]
@@ -148,6 +162,75 @@ mod tests {
             .expect("an active session must log out");
         assert_eq!(res.into_response().status(), StatusCode::NO_CONTENT);
         assert!(session_revoked(&pool, &raw).await);
+        cleanup(&pool, user_id).await;
+    }
+
+    // -- S5 (D3) RED: logout clears the session cookie --
+
+    fn set_cookie(res: &axum::http::Response<axum::body::Body>) -> String {
+        res.headers()
+            .get(axum::http::header::SET_COOKIE)
+            .expect("logout must clear the session cookie")
+            .to_str()
+            .expect("a Set-Cookie value is ASCII")
+            .to_string()
+    }
+
+    fn assert_cleared_cookie(cookie: &str) {
+        assert!(
+            cookie.starts_with("pd_session=;"),
+            "the cleared cookie must be the empty pd_session: {cookie}"
+        );
+        for attribute in ["; HttpOnly", "; SameSite=Strict", "; Path=/", "; Max-Age=0"] {
+            assert!(
+                cookie.contains(attribute),
+                "the cleared cookie must keep {attribute}: {cookie}"
+            );
+        }
+        assert!(
+            !cookie.contains("Secure"),
+            "Secure follows COOKIE_SECURE (default false): {cookie}"
+        );
+    }
+
+    #[tokio::test]
+    async fn logout_clears_the_session_cookie() {
+        let Some(pool) = test_pool() else {
+            eprintln!("SKIP logout_clears_the_session_cookie: no DATABASE_URL");
+            return;
+        };
+        let (user_id, raw) = seed_user_and_session(&pool, true).await;
+        let res = logout_handler(State(state(pool.clone())), headers(&raw))
+            .await
+            .expect("an active session must log out")
+            .into_response();
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        assert_cleared_cookie(&set_cookie(&res));
+        cleanup(&pool, user_id).await;
+    }
+
+    #[tokio::test]
+    async fn logout_accepts_the_session_cookie_and_clears_it() {
+        let Some(pool) = test_pool() else {
+            eprintln!("SKIP logout_accepts_the_session_cookie_and_clears_it: no DATABASE_URL");
+            return;
+        };
+        let (user_id, raw) = seed_user_and_session(&pool, true).await;
+        let mut cookie_headers = HeaderMap::new();
+        cookie_headers.insert(
+            axum::http::header::COOKIE,
+            format!("pd_session={raw}").parse().unwrap(),
+        );
+        let res = logout_handler(State(state(pool.clone())), cookie_headers)
+            .await
+            .expect("a cookie session must log out")
+            .into_response();
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        assert!(
+            session_revoked(&pool, &raw).await,
+            "logout must revoke the session the cookie carried"
+        );
+        assert_cleared_cookie(&set_cookie(&res));
         cleanup(&pool, user_id).await;
     }
 

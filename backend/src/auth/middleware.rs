@@ -1,18 +1,83 @@
-use axum::http::HeaderMap;
+use axum::http::{header, HeaderMap, HeaderValue};
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::{auth::tokens::hash_token, error::AppError};
 
-/// Extract Bearer token from `Authorization` header.
+/// Name of the browser session cookie (endurecimiento S5, D3).
+pub const SESSION_COOKIE_NAME: &str = "pd_session";
+
+/// Whether the request carries an `Authorization` header at all.
+///
+/// D2: the cookie is only consulted when this header is ABSENT. A present but
+/// malformed header therefore still wins (and yields 401), never a cookie
+/// rescue.
+pub fn has_authorization_header(headers: &HeaderMap) -> bool {
+    headers.contains_key(header::AUTHORIZATION)
+}
+
+/// Extract the raw token from the `Authorization: Bearer <token>` header.
 /// Returns `None` if missing or not `Bearer <token>` (case-sensitive prefix).
-pub fn extract_bearer(headers: &HeaderMap) -> Option<String> {
-    let value = headers.get(axum::http::header::AUTHORIZATION)?.to_str().ok()?;
+pub fn authorization_token(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
     let token = value.strip_prefix("Bearer ")?;
     if token.trim().is_empty() {
         return None;
     }
     Some(token.to_string())
+}
+
+/// Raw `pd_session` value from the `Cookie` header, or `None` when the cookie
+/// is absent, empty or malformed (callers map `None` to the same generic 401).
+pub fn extract_cookie_session(headers: &HeaderMap) -> Option<String> {
+    let cookie = headers.get(header::COOKIE)?.to_str().ok()?;
+    for pair in cookie.split(';') {
+        let Some((name, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if name.trim() != SESSION_COOKIE_NAME {
+            continue;
+        }
+        let value = value.trim();
+        return if value.is_empty() {
+            None
+        } else {
+            Some(value.to_string())
+        };
+    }
+    None
+}
+
+/// The credential the request presents (S5 / D2): the `Authorization` header
+/// when present, otherwise the `pd_session` cookie.
+///
+/// This is the single extraction seam. `routes/sessions.rs` and
+/// `routes/tokens.rs` keep calling it and therefore accept the cookie without
+/// any change of their own.
+pub fn extract_bearer(headers: &HeaderMap) -> Option<String> {
+    if has_authorization_header(headers) {
+        return authorization_token(headers);
+    }
+    extract_cookie_session(headers)
+}
+
+/// Render the `Set-Cookie` value that carries (or, with `max_age_seconds = 0`
+/// and an empty token, clears) the session.
+///
+/// D3 attributes: `HttpOnly; SameSite=Strict; Path=/`, `Max-Age` equal to the
+/// session TTL, and `Secure` only when `COOKIE_SECURE` is true.
+pub fn session_cookie_header(
+    raw_token: &str,
+    max_age_seconds: i64,
+    secure: bool,
+) -> HeaderValue {
+    let mut cookie = format!(
+        "{SESSION_COOKIE_NAME}={raw_token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age_seconds}"
+    );
+    if secure {
+        cookie.push_str("; Secure");
+    }
+    HeaderValue::from_str(&cookie).expect("the session cookie is a valid header value")
 }
 
 /// Hash a bearer token for DB lookup: `hex(SHA-256(token))`.
@@ -56,13 +121,12 @@ pub async fn resolve_token_user_id(
     raw_token: &str,
 ) -> Result<Uuid, AppError> {
     let hash = bearer_hash(raw_token);
-    let session_user: Option<(Uuid,)> = sqlx::query_as(SESSION_LOOKUP_SQL)
-        .bind(&hash)
-        .fetch_optional(pool)
-        .await
-        .map_err(|_| AppError::Internal)?;
-    if let Some((user_id,)) = session_user {
-        return Ok(user_id);
+    match resolve_session_token_user_id(pool, raw_token).await {
+        Ok(user_id) => return Ok(user_id),
+        // A session miss falls through to the personal API tokens; any other
+        // failure (database) is never disguised as a bad credential.
+        Err(AppError::Auth) => {}
+        Err(err) => return Err(err),
     }
     let api_user: Option<(Uuid,)> = sqlx::query_as(API_TOKEN_LOOKUP_SQL)
         .bind(&hash)
@@ -78,6 +142,22 @@ pub async fn resolve_token_user_id(
         .await
         .map_err(|_| AppError::Internal)?;
     Ok(user_id)
+}
+
+/// Resolve a SESSION credential only: unrevoked, unexpired and owned by an
+/// active user. Used for the cookie (D2: a cookie is never an API token) and by
+/// `require_session_user_id`.
+pub async fn resolve_session_token_user_id(
+    pool: &PgPool,
+    raw_token: &str,
+) -> Result<Uuid, AppError> {
+    let hash = bearer_hash(raw_token);
+    let row: Option<(Uuid,)> = sqlx::query_as(SESSION_LOOKUP_SQL)
+        .bind(&hash)
+        .fetch_optional(pool)
+        .await
+        .map_err(|_| AppError::Internal)?;
+    row.map(|(user_id,)| user_id).ok_or(AppError::Auth)
 }
 
 #[cfg(test)]
@@ -162,6 +242,64 @@ mod tests {
             API_TOKEN_LOOKUP_SQL.contains("t.expires_at > now()"),
             "the lookup must require a live expiry, got: {API_TOKEN_LOOKUP_SQL}"
         );
+    }
+
+    // -- Endurecimiento S5 (D2): the session cookie is a fallback credential --
+
+    fn headers_with_cookie(cookie: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(
+            axum::http::header::COOKIE,
+            HeaderValue::from_str(cookie).unwrap(),
+        );
+        h
+    }
+
+    #[test]
+    fn cookie_session_is_the_credential_when_authorization_is_absent() {
+        let h = headers_with_cookie("theme=dark; pd_session=abc123; other=1");
+        assert_eq!(
+            extract_bearer(&h).as_deref(),
+            Some("abc123"),
+            "the pd_session cookie must be read when no Authorization header is present"
+        );
+    }
+
+    #[test]
+    fn authorization_header_wins_over_the_cookie() {
+        let mut h = headers_with_cookie("pd_session=cookie-token");
+        h.insert(
+            axum::http::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer bearer-token"),
+        );
+        assert_eq!(extract_bearer(&h).as_deref(), Some("bearer-token"));
+    }
+
+    #[test]
+    fn a_present_but_malformed_authorization_never_falls_back_to_the_cookie() {
+        // D2: the cookie is only consulted when the Authorization header is
+        // ABSENT, never as a rescue for a malformed one.
+        for value in ["Basic abc", "Bearer ", "bearer abc"] {
+            let mut h = headers_with_cookie("pd_session=valid-looking");
+            h.insert(
+                axum::http::header::AUTHORIZATION,
+                HeaderValue::from_str(value).unwrap(),
+            );
+            assert!(
+                extract_bearer(&h).is_none(),
+                "{value:?} must not fall back to the cookie"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_and_malformed_cookies_yield_no_credential() {
+        for cookie in ["", "pd_session", "pd_session=", "other=abc123", "=abc"] {
+            assert!(
+                extract_bearer(&headers_with_cookie(cookie)).is_none(),
+                "cookie {cookie:?} must not yield a credential"
+            );
+        }
     }
 
     #[test]

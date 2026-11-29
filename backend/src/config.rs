@@ -153,6 +153,40 @@ pub fn api_rate_limit_per_minute_from_env() -> Result<u32, String> {
     parse_api_rate_limit_per_minute(env::var("API_RATE_LIMIT_PER_MINUTE").ok().as_deref())
 }
 
+/// Endurecimiento S5 (D3): the session cookie's `Secure` flag is driven by
+/// `COOKIE_SECURE`. The default is `false` because the LAN deployment currently
+/// runs over plain HTTP and a `Secure` cookie would never be stored.
+pub const COOKIE_SECURE_ENV: &str = "COOKIE_SECURE";
+
+/// Validate `COOKIE_SECURE` (D3): strict boolean, exactly `"true"` or
+/// `"false"`. Absent means `false`. Everything else — `"TRUE"`, `"1"`, an
+/// empty string, surrounding spaces — is a startup error that names the
+/// variable, so a typo can never silently leave the cookie non-Secure on HTTPS
+/// or break it on HTTP.
+pub fn parse_cookie_secure(raw: Option<&str>) -> Result<bool, String> {
+    match raw {
+        None => Ok(false),
+        Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        Some(other) => Err(format!(
+            "{COOKIE_SECURE_ENV} must be exactly \"true\" or \"false\", got {other:?}"
+        )),
+    }
+}
+
+/// Read and validate `COOKIE_SECURE` from the process environment.
+pub fn cookie_secure_from_env() -> Result<bool, String> {
+    parse_cookie_secure(env::var(COOKIE_SECURE_ENV).ok().as_deref())
+}
+
+/// Serializes the tests that read or mutate `COOKIE_SECURE` (the process
+/// environment is global, so the env-flipping tests must never interleave).
+#[cfg(test)]
+pub(crate) fn cookie_env_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub database_url: String,
@@ -190,6 +224,12 @@ impl Config {
         // re-read by the limiter itself (`ApiRateLimiter::from_env`, same
         // single-source-of-truth pattern) rather than stored on `Config`.
         api_rate_limit_per_minute_from_env()?;
+        // Endurecimiento S5 (D3): validate `COOKIE_SECURE` at startup too, so an
+        // invalid value aborts the process with the variable named. The login
+        // and logout handlers re-read it through the same helper (the
+        // single-source-of-truth pattern used by `TRUSTED_PROXIES`), because
+        // `AppState` deliberately does not grow a config field for it.
+        cookie_secure_from_env()?;
         Ok(Self {
             database_url,
             port,
@@ -311,6 +351,47 @@ mod tests {
                     && err.contains("100000"),
                 "error must name the variable and the 1..=100000 range, got: {err}"
             );
+        }
+    }
+
+    // -- S5 RED (D3): COOKIE_SECURE is a strict boolean --
+
+    #[test]
+    fn cookie_secure_defaults_to_false_and_accepts_only_the_exact_literals() {
+        assert_eq!(parse_cookie_secure(None), Ok(false));
+        assert_eq!(parse_cookie_secure(Some("false")), Ok(false));
+        assert_eq!(parse_cookie_secure(Some("true")), Ok(true));
+    }
+
+    #[test]
+    fn cookie_secure_rejects_every_other_value_naming_the_variable() {
+        for bad in ["", "TRUE", "True", "1", "0", "yes", " true ", "false "] {
+            let err = parse_cookie_secure(Some(bad))
+                .expect_err(&format!("{bad:?} must be rejected"));
+            assert!(
+                err.contains("COOKIE_SECURE"),
+                "the startup error must name the variable, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn cookie_secure_from_env_reads_the_process_environment() {
+        let _guard = cookie_env_test_lock();
+        let previous = env::var("COOKIE_SECURE").ok();
+        env::set_var("COOKIE_SECURE", "yes");
+        let err = cookie_secure_from_env().expect_err("an invalid value must abort startup");
+        assert!(
+            err.contains("COOKIE_SECURE"),
+            "the startup error must name the variable, got: {err}"
+        );
+        env::set_var("COOKIE_SECURE", "true");
+        assert_eq!(cookie_secure_from_env(), Ok(true));
+        env::remove_var("COOKIE_SECURE");
+        assert_eq!(cookie_secure_from_env(), Ok(false), "absent means false");
+        match previous {
+            Some(value) => env::set_var("COOKIE_SECURE", value),
+            None => env::remove_var("COOKIE_SECURE"),
         }
     }
 

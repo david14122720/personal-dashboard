@@ -4,44 +4,42 @@ use uuid::Uuid;
 
 use crate::{auth::middleware, error::AppError};
 
-/// Resolve the authenticated user id from the `Authorization: Bearer` token.
+/// Resolve the authenticated user id from the presenting credential: the
+/// `Authorization: Bearer` token when the header is present (session or
+/// personal API token), otherwise the `pd_session` cookie resolved as a
+/// SESSION only (endurecimiento S5, D2).
 ///
-/// Accepts both session tokens (`sessions`) and personal API tokens
-/// (`api_tokens`); sessions take priority and a matched API token gets its
-/// `last_used_at` touched (see `middleware::resolve_token_user_id`).
+/// Sessions take priority over API tokens in the header path; a matched API
+/// token gets its `last_used_at` touched (see
+/// `middleware::resolve_token_user_id`). The cookie path never accepts an API
+/// token: the browser cookie is minted by `/api/login` as a session and stays
+/// one.
 ///
-/// Returns `AppError::Auth` (401) when the header is missing/malformed or when
-/// no active, unexpired session or API token matches. Database failures map to
-/// `AppError::Internal` so infrastructure problems are never confused with
-/// bad credentials. Never leaks whether a token ever existed (unknown,
-/// expired, and revoked tokens all map to 401).
+/// Returns `AppError::Auth` (401) when the header/cookie is missing, malformed
+/// or does not resolve to an active, unexpired, unrevoked credential. Database
+/// failures map to `AppError::Internal` so infrastructure problems are never
+/// confused with bad credentials. Never leaks whether a token ever existed.
 pub async fn require_user_id(headers: &HeaderMap, pool: &PgPool) -> Result<Uuid, AppError> {
-    let token = middleware::extract_bearer(headers).ok_or(AppError::Auth)?;
-    middleware::resolve_token_user_id(pool, &token).await
+    if middleware::has_authorization_header(headers) {
+        let token = middleware::extract_bearer(headers).ok_or(AppError::Auth)?;
+        return middleware::resolve_token_user_id(pool, &token).await;
+    }
+    let token = middleware::extract_cookie_session(headers).ok_or(AppError::Auth)?;
+    middleware::resolve_session_token_user_id(pool, &token).await
 }
 
-/// Resolve the authenticated user id from a session `Authorization: Bearer`
-/// token ONLY. Personal API tokens (`api_tokens`) are rejected with 401:
-/// sessions create credentials, API tokens never mint new ones, so a leaked
-/// API token cannot be used to issue fresh credentials around a revocation.
-/// Same 401/500 mapping contract as [`require_user_id`].
+/// Resolve the authenticated user id from a SESSION credential ONLY: the
+/// session `Authorization: Bearer` token or the `pd_session` cookie. Personal
+/// API tokens (`api_tokens`) are rejected with 401: sessions create
+/// credentials, API tokens never mint new ones, so a leaked API token cannot be
+/// used to issue fresh credentials around a revocation. Same 401/500 mapping
+/// contract as [`require_user_id`].
 pub async fn require_session_user_id(
     headers: &HeaderMap,
     pool: &PgPool,
 ) -> Result<Uuid, AppError> {
     let token = middleware::extract_bearer(headers).ok_or(AppError::Auth)?;
-    let hash = middleware::bearer_hash(&token);
-    let row: Option<(Uuid,)> = sqlx::query_as(
-        "SELECT s.user_id FROM sessions s
-         JOIN users u ON u.id = s.user_id
-         WHERE s.token_hash = $1 AND s.revoked_at IS NULL AND s.expires_at > now()
-           AND u.is_active",
-    )
-    .bind(&hash)
-    .fetch_optional(pool)
-    .await
-    .map_err(|_| AppError::Internal)?;
-    row.map(|(user_id,)| user_id).ok_or(AppError::Auth)
+    middleware::resolve_session_token_user_id(pool, &token).await
 }
 
 #[cfg(test)]
@@ -298,6 +296,169 @@ mod tests {
             .await
             .expect("cleanup user");
         assert_unauthorized(err);
+    }
+
+    // -- Endurecimiento S5 (D2): cookie-authenticated sessions --
+
+    fn cookie_headers(raw: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(
+            axum::http::header::COOKIE,
+            HeaderValue::from_str(&format!("pd_session={raw}")).unwrap(),
+        );
+        h
+    }
+
+    async fn seed_session(pool: &PgPool, label: &str) -> (Uuid, String) {
+        let user_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO users (email, password_hash, display_name) VALUES ($1, $2, $3) RETURNING id",
+        )
+        .bind(format!("helper-cookie-{label}-{}@example.com", Uuid::new_v4()))
+        .bind("not-a-real-hash")
+        .bind("helper cookie test")
+        .fetch_one(pool)
+        .await
+        .expect("seed user");
+        let raw = crate::auth::tokens::generate_token();
+        sqlx::query(
+            "INSERT INTO sessions (user_id, token_hash, expires_at) VALUES ($1, $2, now() + interval '1 hour')",
+        )
+        .bind(user_id)
+        .bind(crate::auth::tokens::hash_token(&raw))
+        .execute(pool)
+        .await
+        .expect("seed session");
+        (user_id, raw)
+    }
+
+    #[tokio::test]
+    async fn cookie_only_session_resolves_the_user() {
+        let Some(pool) = test_pool() else {
+            eprintln!("SKIP cookie_only_session_resolves_the_user: no DATABASE_URL");
+            return;
+        };
+        let (user_id, raw) = seed_session(&pool, "resolve").await;
+        let got = require_user_id(&cookie_headers(&raw), &pool)
+            .await
+            .expect("a valid session cookie must authenticate");
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .expect("cleanup user");
+        assert_eq!(got, user_id);
+    }
+
+    #[tokio::test]
+    async fn cookie_only_session_resolves_for_require_session_user_id() {
+        let Some(pool) = test_pool() else {
+            eprintln!(
+                "SKIP cookie_only_session_resolves_for_require_session_user_id: no DATABASE_URL"
+            );
+            return;
+        };
+        let (user_id, raw) = seed_session(&pool, "session-only").await;
+        let got = require_session_user_id(&cookie_headers(&raw), &pool)
+            .await
+            .expect("the session-only helper must accept the cookie");
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .expect("cleanup user");
+        assert_eq!(got, user_id);
+    }
+
+    #[tokio::test]
+    async fn authorization_wins_over_the_cookie() {
+        let Some(pool) = test_pool() else {
+            eprintln!("SKIP authorization_wins_over_the_cookie: no DATABASE_URL");
+            return;
+        };
+        let (cookie_user, cookie_token) = seed_session(&pool, "cookie-user").await;
+        let (bearer_user, bearer_token) = seed_session(&pool, "bearer-user").await;
+        let mut headers = cookie_headers(&cookie_token);
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {bearer_token}")).unwrap(),
+        );
+        let got = require_user_id(&headers, &pool)
+            .await
+            .expect("the header credential must resolve");
+        sqlx::query("DELETE FROM users WHERE id = ANY($1)")
+            .bind(&[cookie_user, bearer_user][..])
+            .execute(&pool)
+            .await
+            .expect("cleanup users");
+        assert_eq!(got, bearer_user, "Authorization must beat the cookie");
+    }
+
+    #[tokio::test]
+    async fn unknown_authorization_does_not_fall_back_to_a_valid_cookie() {
+        let Some(pool) = test_pool() else {
+            eprintln!("SKIP unknown_authorization_does_not_fall_back_to_a_valid_cookie: no DATABASE_URL");
+            return;
+        };
+        let (user_id, raw) = seed_session(&pool, "no-fallback").await;
+        let mut headers = cookie_headers(&raw);
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer does-not-exist"),
+        );
+        let err = require_user_id(&headers, &pool)
+            .await
+            .expect_err("an unknown bearer token must not fall back to the cookie");
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .expect("cleanup user");
+        assert_unauthorized(err);
+    }
+
+    #[tokio::test]
+    async fn an_api_token_in_the_cookie_is_not_a_session() {
+        let Some(pool) = test_pool() else {
+            eprintln!("SKIP an_api_token_in_the_cookie_is_not_a_session: no DATABASE_URL");
+            return;
+        };
+        let (user_id, _) = seed_session(&pool, "api-cookie").await;
+        let raw = crate::auth::tokens::generate_token();
+        sqlx::query(
+            "INSERT INTO api_tokens (user_id, name, token_hash, prefix, expires_at) VALUES ($1,'cookie api token',$2,'pd_ckie', now() + interval '30 days')",
+        )
+        .bind(user_id)
+        .bind(crate::auth::tokens::hash_token(&raw))
+        .execute(&pool)
+        .await
+        .expect("seed api token");
+        let err = require_user_id(&cookie_headers(&raw), &pool)
+            .await
+            .expect_err("the cookie is a session credential only");
+        let err_session = require_session_user_id(&cookie_headers(&raw), &pool)
+            .await
+            .expect_err("the session-only helper must reject it too");
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .expect("cleanup user");
+        assert_unauthorized(err);
+        assert_unauthorized(err_session);
+    }
+
+    #[tokio::test]
+    async fn malformed_cookie_is_401_without_touching_the_database() {
+        let pool = lazy_pool();
+        for cookie in ["pd_session", "pd_session=", "other=abc"] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                axum::http::header::COOKIE,
+                HeaderValue::from_str(cookie).unwrap(),
+            );
+            let err = require_user_id(&headers, &pool).await.unwrap_err();
+            assert_unauthorized(err);
+        }
     }
 
     #[tokio::test]

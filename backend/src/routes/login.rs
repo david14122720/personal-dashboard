@@ -12,7 +12,7 @@ use chrono::{Duration, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    auth::{password::verify_password, rate_limit::LoginRateLimiter, tokens},
+    auth::{middleware, password::verify_password, rate_limit::LoginRateLimiter, tokens},
     config::TrustedProxy,
     error::AppError,
     state::AppState,
@@ -41,7 +41,8 @@ pub struct LoginRequest {
 
 #[derive(Debug, Serialize)]
 pub struct LoginResponse {
-    pub token: String,
+    /// The session token itself is NOT part of the body any more
+    /// (endurecimiento S5 / L4): it travels only in the `pd_session` cookie.
     pub expires_at: chrono::DateTime<Utc>,
 }
 
@@ -218,12 +219,22 @@ pub async fn login_handler(
     // and documented on the limiter's threshold constants.
     state.rate_limiter.record_success(&account);
 
-    // A7: the response carries a freshly minted session token, so it must
+    // A7: the response sets a freshly minted session cookie, so it must
     // never be cached. Set here, on this handler only: a global header layer
     // would blanket-stamp every read route and static asset.
+    //
+    // S5 (D3): the token leaves the body and travels in the httpOnly cookie
+    // with the same TTL as the server-side session; `Secure` follows
+    // `COOKIE_SECURE` (validated at startup, default false because the LAN runs
+    // on HTTP).
+    let secure = crate::config::cookie_secure_from_env().map_err(|_| AppError::Internal)?;
     let mut response_headers = HeaderMap::new();
     response_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok((response_headers, Json(LoginResponse { token, expires_at })))
+    response_headers.insert(
+        header::SET_COOKIE,
+        middleware::session_cookie_header(&token, ttl_hours * 3600, secure),
+    );
+    Ok((response_headers, Json(LoginResponse { expires_at })))
 }
 
 #[cfg(test)]
@@ -508,7 +519,7 @@ mod tests {
         };
 
         let before = Utc::now();
-        let (_, Json(body)) = login_handler(
+        let (headers, Json(body)) = login_handler(
             State(state),
             PeerAddr(None),
             HeaderMap::new(),
@@ -534,7 +545,9 @@ mod tests {
         // the same expiry.
         let stored: chrono::DateTime<Utc> =
             sqlx::query_scalar("SELECT expires_at FROM sessions WHERE token_hash = $1")
-                .bind(crate::auth::tokens::hash_token(&body.token))
+                .bind(crate::auth::tokens::hash_token(&cookie_token(&set_cookie(
+                    &headers,
+                ))))
                 .fetch_one(&pool)
                 .await
                 .expect("read the session row");
@@ -572,7 +585,7 @@ mod tests {
         };
 
         let before = Utc::now();
-        let (_, Json(body)) = login_handler(
+        let (headers, Json(body)) = login_handler(
             State(state),
             PeerAddr(None),
             HeaderMap::new(),
@@ -595,7 +608,9 @@ mod tests {
 
         let stored: chrono::DateTime<Utc> =
             sqlx::query_scalar("SELECT expires_at FROM sessions WHERE token_hash = $1")
-                .bind(crate::auth::tokens::hash_token(&body.token))
+                .bind(crate::auth::tokens::hash_token(&cookie_token(&set_cookie(
+                    &headers,
+                ))))
                 .fetch_one(&pool)
                 .await
                 .expect("read the session row");
@@ -929,7 +944,7 @@ mod tests {
         cleanup_user(&pool, inactive_id).await;
     }
 
-    // -- A7: the one-shot session token must not be cached --
+    // -- A7: the one-shot session cookie must not be cached --
 
     #[tokio::test]
     async fn login_response_sets_cache_control_no_store() {
@@ -1079,6 +1094,183 @@ mod tests {
             limiter.count_ip(ip_addr),
             3,
             "a successful login must not consume the IP budget"
+        );
+        cleanup_user(&pool, user_id).await;
+    }
+
+    // -- S5 (D3) RED: the session travels in an httpOnly cookie --
+
+    /// Serializes tests that read or mutate `COOKIE_SECURE`.
+    fn cookie_env_lock() -> std::sync::MutexGuard<'static, ()> {
+        crate::config::cookie_env_test_lock()
+    }
+
+    /// Sets `COOKIE_SECURE` for the duration of a test and restores the
+    /// previous value on drop (never leaks the flag into other tests).
+    struct CookieSecureEnv(Option<String>);
+
+    impl CookieSecureEnv {
+        fn set(value: &str) -> Self {
+            let previous = std::env::var("COOKIE_SECURE").ok();
+            std::env::set_var("COOKIE_SECURE", value);
+            Self(previous)
+        }
+    }
+
+    impl Drop for CookieSecureEnv {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(value) => std::env::set_var("COOKIE_SECURE", value),
+                None => std::env::remove_var("COOKIE_SECURE"),
+            }
+        }
+    }
+
+    fn set_cookie(headers: &HeaderMap) -> String {
+        headers
+            .get(axum::http::header::SET_COOKIE)
+            .expect("the login response must set the session cookie")
+            .to_str()
+            .expect("a Set-Cookie value is ASCII")
+            .to_string()
+    }
+
+    fn cookie_token(cookie: &str) -> String {
+        cookie
+            .strip_prefix("pd_session=")
+            .and_then(|rest| rest.split(';').next())
+            .expect("the session cookie must be named pd_session")
+            .to_string()
+    }
+
+    fn login_state(pool: &sqlx::PgPool, ttl_hours: u64) -> AppState {
+        AppState {
+            pool: pool.clone(),
+            session_ttl_hours: ttl_hours,
+            rate_limiter: Arc::new(LoginRateLimiter::with_trusted_proxies(Vec::new())),
+        }
+    }
+
+    #[tokio::test]
+    async fn login_sets_the_http_only_same_site_strict_session_cookie() {
+        let Some(pool) = test_pool() else {
+            eprintln!(
+                "SKIP login_sets_the_http_only_same_site_strict_session_cookie: no DATABASE_URL"
+            );
+            return;
+        };
+        // The default flag is what this test pins; the env-flipping test below
+        // takes the same lock, so the two can never interleave.
+        let _guard = cookie_env_lock();
+        let ttl_hours = configured_ttl_hours();
+        let (email, password, user_id) = seed_login_user(&pool, "cookie-default").await;
+        let (headers, Json(body)) = login_handler(
+            State(login_state(&pool, ttl_hours)),
+            PeerAddr(None),
+            HeaderMap::new(),
+            Json(LoginRequest {
+                email,
+                password,
+                remember_me: false,
+            }),
+        )
+        .await
+        .expect("login succeeds");
+
+        let cookie = set_cookie(&headers);
+        assert!(
+            cookie.starts_with("pd_session="),
+            "the session cookie must be named pd_session: {cookie}"
+        );
+        assert!(
+            !cookie_token(&cookie).is_empty(),
+            "the cookie must carry the session token: {cookie}"
+        );
+        for attribute in ["; HttpOnly", "; SameSite=Strict", "; Path=/"] {
+            assert!(
+                cookie.contains(attribute),
+                "the session cookie must keep {attribute}: {cookie}"
+            );
+        }
+        assert!(
+            cookie.contains(&format!("; Max-Age={}", ttl_hours * 3600)),
+            "Max-Age must match the {}h session TTL: {cookie}",
+            ttl_hours
+        );
+        assert!(
+            !cookie.contains("Secure"),
+            "Secure must stay off while COOKIE_SECURE is unset: {cookie}"
+        );
+
+        // L4 contract change: the token leaves the JSON body, expires_at stays.
+        let json = serde_json::to_value(&body).expect("LoginResponse serializes");
+        assert!(
+            json.get("token").is_none(),
+            "the login body must not carry the session token: {json}"
+        );
+        assert!(
+            json.get("expires_at").is_some(),
+            "the login body must keep expires_at: {json}"
+        );
+
+        cleanup_user(&pool, user_id).await;
+        assert_user_fully_deleted(&pool, user_id).await;
+    }
+
+    #[tokio::test]
+    async fn remember_me_login_cookie_lasts_72_hours() {
+        let Some(pool) = test_pool() else {
+            eprintln!("SKIP remember_me_login_cookie_lasts_72_hours: no DATABASE_URL");
+            return;
+        };
+        let _guard = cookie_env_lock();
+        let (email, password, user_id) = seed_login_user(&pool, "cookie-remember").await;
+        let (headers, _) = login_handler(
+            State(login_state(&pool, configured_ttl_hours())),
+            PeerAddr(None),
+            HeaderMap::new(),
+            Json(LoginRequest {
+                email,
+                password,
+                remember_me: true,
+            }),
+        )
+        .await
+        .expect("login succeeds");
+        let cookie = set_cookie(&headers);
+        assert!(
+            cookie.contains(&format!("; Max-Age={}", REMEMBER_ME_TTL_HOURS * 3600)),
+            "a checked Recordarme must keep the cookie for {}h: {cookie}",
+            REMEMBER_ME_TTL_HOURS
+        );
+        cleanup_user(&pool, user_id).await;
+    }
+
+    #[tokio::test]
+    async fn cookie_secure_env_marks_the_session_cookie_secure() {
+        let Some(pool) = test_pool() else {
+            eprintln!("SKIP cookie_secure_env_marks_the_session_cookie_secure: no DATABASE_URL");
+            return;
+        };
+        let _guard = cookie_env_lock();
+        let _env = CookieSecureEnv::set("true");
+        let (email, password, user_id) = seed_login_user(&pool, "cookie-secure").await;
+        let (headers, _) = login_handler(
+            State(login_state(&pool, 24)),
+            PeerAddr(None),
+            HeaderMap::new(),
+            Json(LoginRequest {
+                email,
+                password,
+                remember_me: false,
+            }),
+        )
+        .await
+        .expect("login succeeds");
+        let cookie = set_cookie(&headers);
+        assert!(
+            cookie.contains("; Secure"),
+            "COOKIE_SECURE=true must mark the cookie Secure: {cookie}"
         );
         cleanup_user(&pool, user_id).await;
     }

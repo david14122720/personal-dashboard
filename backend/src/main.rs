@@ -318,6 +318,14 @@ fn assemble(
     // on axum's implicit 2 MiB default. Same effective value, now visible and
     // pinned by `api_request_body_over_2_mib_is_413`.
     let api_routes = api_routes.layer(axum::extract::DefaultBodyLimit::max(API_BODY_LIMIT_BYTES));
+    // Endurecimiento S5 (D1): CSRF for cookie-authenticated unsafe methods.
+    // Placement decision (documented in `auth::csrf`): one layer over the whole
+    // `/api` subtree, innermost of the API layers so a forged request is
+    // refused before the body limit, timeout or handler machinery, and never
+    // outside the nest where `/health`, `/ready` and the static files live.
+    let api_routes = api_routes.layer(axum::middleware::from_fn(
+        auth::csrf::csrf_middleware,
+    ));
     // Endurecimiento S3 (D5): the global per-IP budget for the whole `/api`
     // subtree — reads and the JSON 404 fallback included. Same placement rule
     // as the timeout above: inside the nest, so `/health`, `/ready` and the
@@ -1767,6 +1775,307 @@ mod api_nest_tests {
             .unwrap();
         assert!(String::from_utf8(bytes.to_vec()).unwrap().contains("spa-shell"));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // -- S5 (D1) RED: CSRF for cookie-authenticated unsafe requests --
+
+    /// Router with the production `/api` layer stack and no DATABASE_URL: the
+    /// credential never resolves, so a CSRF block is distinguishable from the
+    /// handler's own answer (401/422/500) without any database access.
+    fn csrf_app() -> Router {
+        assemble(
+            lazy_state(),
+            None,
+            api_routes(),
+            Duration::from_secs(15),
+            api_limiter(600),
+        )
+    }
+
+    fn login_request(method: Method) -> axum::http::request::Builder {
+        Request::builder()
+            .method(method)
+            .uri("/api/login")
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .header(axum::http::header::HOST, "dashboard.example")
+            .header(axum::http::header::COOKIE, "pd_session=some-session-token")
+    }
+
+    fn empty_login_body() -> Body {
+        Body::from(r#"{"email":"","password":""}"#)
+    }
+
+    async fn body_json(res: axum::http::Response<Body>) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(res.into_body(), 64 * 1024)
+            .await
+            .expect("read body");
+        serde_json::from_slice(&bytes).expect("JSON body")
+    }
+
+    #[tokio::test]
+    async fn csrf_blocks_a_cookie_authenticated_post_from_a_foreign_origin() {
+        let app = csrf_app();
+        let res = app
+            .oneshot(
+                login_request(Method::POST)
+                    .header(axum::http::header::ORIGIN, "http://evil.example")
+                    .body(empty_login_body())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::FORBIDDEN,
+            "a cookie-authenticated POST from a foreign origin must be 403"
+        );
+        let value = body_json(res).await;
+        assert_eq!(
+            value["error"]["code"], "CSRF_FORBIDDEN",
+            "the CSRF rejection needs a JSON error body: {value}"
+        );
+    }
+
+    #[tokio::test]
+    async fn csrf_blocks_cookie_authenticated_patch_and_delete_too() {
+        for (method, uri) in [
+            (Method::PATCH, "/api/me/preferences"),
+            (Method::DELETE, "/api/sessions"),
+            (Method::PUT, "/api/me/preferences"),
+        ] {
+            let app = csrf_app();
+            let res = app
+                .oneshot(
+                    Request::builder()
+                        .method(method.clone())
+                        .uri(uri)
+                        .header(axum::http::header::HOST, "dashboard.example")
+                        .header(axum::http::header::COOKIE, "pd_session=some-session-token")
+                        .header(axum::http::header::ORIGIN, "https://evil.example")
+                        .body(Body::from("{}"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::FORBIDDEN,
+                "{method} {uri} from a foreign origin must be 403"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn csrf_allows_a_same_origin_cookie_post() {
+        let app = csrf_app();
+        let res = app
+            .oneshot(
+                login_request(Method::POST)
+                    .header(axum::http::header::ORIGIN, "http://dashboard.example")
+                    .body(empty_login_body())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        // The CSRF gate passes; the handler then rejects the empty credentials
+        // before any database work.
+        assert_eq!(
+            res.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "a same-origin cookie POST must reach the handler"
+        );
+    }
+
+    #[tokio::test]
+    async fn csrf_allows_sec_fetch_site_same_origin_without_an_origin_header() {
+        let app = csrf_app();
+        let res = app
+            .oneshot(
+                login_request(Method::POST)
+                    .header("sec-fetch-site", "same-origin")
+                    .body(empty_login_body())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Sec-Fetch-Site: same-origin must satisfy the CSRF gate"
+        );
+    }
+
+    #[tokio::test]
+    async fn csrf_blocks_a_cookie_request_with_neither_origin_nor_sec_fetch_site() {
+        let app = csrf_app();
+        let res = app
+            .oneshot(login_request(Method::POST).body(empty_login_body()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::FORBIDDEN,
+            "fail closed: no origin evidence must be rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn csrf_never_blocks_get_requests() {
+        let app = csrf_app();
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/sessions")
+                    .header(axum::http::header::HOST, "dashboard.example")
+                    .header(axum::http::header::COOKIE, "pd_session=some-session-token")
+                    .header(axum::http::header::ORIGIN, "http://evil.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(
+            res.status(),
+            StatusCode::FORBIDDEN,
+            "GET is never blocked by the CSRF check"
+        );
+    }
+
+    #[tokio::test]
+    async fn csrf_leaves_bearer_requests_alone() {
+        // D1: the check is about cookie authentication. An Authorization header
+        // (MCP/API tokens included) skips it entirely, while the same request
+        // with only the cookie is rejected.
+        let app = csrf_app();
+        let res = app
+            .oneshot(
+                login_request(Method::POST)
+                    .header(axum::http::header::AUTHORIZATION, "Bearer pd_api_token")
+                    .header(axum::http::header::ORIGIN, "http://evil.example")
+                    .body(empty_login_body())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "a bearer request must not be subject to the CSRF check"
+        );
+        let app = csrf_app();
+        let res = app
+            .oneshot(
+                login_request(Method::POST)
+                    .header(axum::http::header::ORIGIN, "http://evil.example")
+                    .body(empty_login_body())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::FORBIDDEN,
+            "the same request authenticated by cookie alone is rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn csrf_ignores_requests_without_a_session_cookie() {
+        // Login itself is public: a POST with a foreign Origin but no cookie
+        // carries no ambient credential, so it is not a CSRF attempt.
+        let app = csrf_app();
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/login")
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .header(axum::http::header::ORIGIN, "http://evil.example")
+                    .body(empty_login_body())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn csrf_allows_a_same_origin_with_an_explicit_https_scheme() {
+        let app = csrf_app();
+        let res = app
+            .oneshot(
+                login_request(Method::POST)
+                    .header("x-forwarded-proto", "https")
+                    .header(axum::http::header::ORIGIN, "https://dashboard.example")
+                    .body(empty_login_body())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn the_session_cookie_authenticates_a_session_only_endpoint() {
+        // Real database, real router: the browser credential is the cookie and
+        // `/api/sessions` (session-only) must answer 200 with `current: true`.
+        let Some(url) = std::env::var("DATABASE_URL").ok() else {
+            eprintln!("SKIP the_session_cookie_authenticates_a_session_only_endpoint: no DATABASE_URL");
+            return;
+        };
+        let pool = sqlx::PgPool::connect_lazy(&url).expect("lazy pool from DATABASE_URL");
+        let user_id: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO users (email, password_hash, display_name) VALUES ($1,$2,$3) RETURNING id",
+        )
+        .bind(format!("router-cookie-{}@example.com", uuid::Uuid::new_v4()))
+        .bind("not-a-real-hash")
+        .bind("router cookie test")
+        .fetch_one(&pool)
+        .await
+        .expect("seed user");
+        let raw = auth::tokens::generate_token();
+        sqlx::query(
+            "INSERT INTO sessions (user_id, token_hash, expires_at) VALUES ($1,$2, now() + interval '1 hour')",
+        )
+        .bind(user_id)
+        .bind(auth::tokens::hash_token(&raw))
+        .execute(&pool)
+        .await
+        .expect("seed session");
+
+        let app = assemble(
+            AppState {
+                pool: pool.clone(),
+                session_ttl_hours: 24,
+                rate_limiter: Arc::new(auth::rate_limit::LoginRateLimiter::new()),
+            },
+            None,
+            api_routes(),
+            Duration::from_secs(15),
+            api_limiter(600),
+        );
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/sessions")
+                    .header(axum::http::header::COOKIE, format!("pd_session={raw}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = res.status();
+        let value = body_json(res).await;
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .expect("cleanup user");
+        assert_eq!(status, StatusCode::OK, "body: {value}");
+        assert_eq!(
+            value[0]["current"], true,
+            "the cookie session must be the current one: {value}"
+        );
     }
 }
 
