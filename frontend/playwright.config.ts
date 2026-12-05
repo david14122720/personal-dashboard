@@ -19,12 +19,18 @@ import { playwrightOutputDir } from "./lib/e2e-evidence";
  * deliberate: smoke tests must never fake-pass, and must never fail for
  * missing live infrastructure.
  *
- * S6: traces persist request headers and bodies, which include the HttpOnly
- * `pd_session` cookie, so they must never be retained by default and must
- * never land inside the checkout. `retries` is 0, so `on-first-retry` records
- * nothing on a normal run; if retries are ever enabled the trace goes to
- * `outputDir`, which `playwrightOutputDir()` resolves outside the repository
- * (default: `os.tmpdir()/personal-dashboard-playwright/test-results`).
+ * S6/S12: traces persist request headers and bodies, which include the
+ * HttpOnly `pd_session` cookie and the `/api/auth/login` password, so tracing
+ * is off outright and never lands inside the checkout.
+ *
+ * `retries` is 0, but tracing must not depend on that: `trace: "on-first-retry"`
+ * becomes active the moment a CLI/env override enables retries, and the trace
+ * would be written to `outputDir` - which `playwrightOutputDir()` resolves
+ * outside the repository (default:
+ * `os.tmpdir()/personal-dashboard-playwright/test-results`). With
+ * `trace: "off"` no retry override can record cookies or credentials.
+ * `lib/e2e-evidence.test.ts` asserts this value so a config edit cannot
+ * silently re-enable tracing.
  */
 export default defineConfig({
   testDir: "./e2e",
@@ -39,6 +45,6 @@ export default defineConfig({
   retries: 0,
   use: {
     baseURL: process.env.E2E_BASE_URL ?? "http://localhost:3000",
-    trace: "on-first-retry",
+    trace: "off",
   },
 });

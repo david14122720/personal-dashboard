@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import playwrightConfig from "../playwright.config";
 import {
   EVIDENCE_DIR_ENV,
   PLAYWRIGHT_OUTPUT_DIR_ENV,
@@ -164,6 +165,22 @@ describe("writeEvidenceFile", () => {
     const options = { env: { [EVIDENCE_DIR_ENV]: dir } };
 
     expect(() => writeEvidenceFile("../escape.json", "{}", options)).toThrow(/plain file name/);
+  });
+});
+
+/**
+ * S12 (review finding L2): the smoke suite logs in for real, so a trace records
+ * the HttpOnly `pd_session` cookie in request headers and the login password in
+ * the `/api/auth/login` request body. `retries: 0` alone does not prevent that:
+ * `trace: "on-first-retry"` becomes active the moment a CLI or env override
+ * enables retries, and the trace lands in `outputDir`. Tracing must therefore be
+ * off outright, not conditional on the retry count.
+ */
+describe("playwright config", () => {
+  it("disables traces so a retry can never persist cookies or credentials", () => {
+    const use = playwrightConfig.use as { trace?: unknown } | undefined;
+
+    expect(use?.trace).toBe("off");
   });
 });
 

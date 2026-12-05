@@ -42,18 +42,73 @@ export function serverMessage(err: unknown, fallback: string): string {
  * S3c: only a root-relative prefix is honoured. The shipped CSP pins
  * `connect-src 'self'` and the backend's CSRF defence requires same-origin
  * requests, so an absolute `NEXT_PUBLIC_API_URL` can only produce requests the
- * browser blocks (or sends to an origin that has no session cookie). Anything
- * that is not root-relative (`/api`), including protocol-relative `//host` and
- * a bare `/`, falls back to the same-origin `/api` prefix. */
+ * browser blocks (or sends to an origin that has no session cookie).
+ *
+ * S12 (review finding L1): `startsWith("/")` alone is not enough, because the
+ * WHATWG parser can normalize an accepted-looking value into an off-origin
+ * target — `\` is a path separator for special schemes (`/\evil.com` parses as
+ * `//evil.com`) and tab/CR/LF are stripped from the input before parsing, so
+ * `/<TAB>/evil.com` also parses as `//evil.com`. Every such shape, every
+ * protocol-relative value, any absolute URL (even a same-origin one), and any
+ * value carrying control or whitespace characters falls back to the
+ * same-origin `/api` prefix. */
 export function apiBaseUrl(): string {
   const configured = process.env.NEXT_PUBLIC_API_URL;
-  if (!configured || !configured.startsWith("/") || configured.startsWith("//")) {
+  if (!configured || !isSameOriginPathPrefix(configured)) {
     return "/api";
   }
   // A trailing slash would make the request path `//login`, which some proxies
   // treat as protocol-relative.
   const trimmed = configured.replace(/\/+$/, "");
   return trimmed === "" ? "/api" : trimmed;
+}
+
+/** Fixed origin used only to resolve a candidate base path. A valid base is a
+ * root-relative path, so it must resolve to exactly this origin; the sentinel
+ * is a bare `https` origin with no port, so `URL.origin` serializes it
+ * verbatim. */
+const API_BASE_SENTINEL = "https://same-origin.invalid";
+
+/** `true` when `value` carries a character that a URL parser drops or
+ * reinterprets: ASCII tab/CR/LF are removed from the input before parsing,
+ * other C0 controls and DEL/C1 controls are invalid in a path, ASCII space is
+ * not part of a configured prefix, and a backslash is a path separator for
+ * special schemes. */
+function hasUnsafeBaseChar(value: string): boolean {
+  for (const char of value) {
+    const code = char.codePointAt(0) ?? 0;
+    if (code <= 0x20 || (code >= 0x7f && code <= 0x9f) || char === "\\") return true;
+  }
+  return false;
+}
+
+/** `true` when `value` is a same-origin root-relative path prefix: exactly one
+ * leading `/`, no character the parser strips or reinterprets, and a parse
+ * against `API_BASE_SENTINEL` that keeps the sentinel origin and leaves a
+ * plain path (no query, no fragment, no `//`-leading normalized pathname that
+ * would serialize protocol-relative when used as a prefix). */
+function isSameOriginPathPrefix(value: string): boolean {
+  // `//` is protocol-relative: it names another origin, not a local path.
+  if (!value.startsWith("/") || value.startsWith("//")) return false;
+  if (hasUnsafeBaseChar(value)) return false;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(value, API_BASE_SENTINEL);
+  } catch {
+    return false;
+  }
+  // Control-character and backslash forms above are already rejected; this
+  // catches whatever the parser normalizes off-origin before the explicit
+  // checks see it, and keeps the guard meaningful if those checks are ever
+  // relaxed.
+  if (parsed.origin !== API_BASE_SENTINEL) return false;
+  // A query or fragment would be appended before the request path, and a
+  // pathname starting with `//` (e.g. from `/api/../..//host`) is exactly the
+  // protocol-relative shape this gate exists to reject.
+  if (parsed.search !== "" || parsed.hash !== "") return false;
+  if (parsed.pathname.startsWith("//")) return false;
+  return true;
 }
 
 /** Single-flight guard: concurrent 401s trigger exactly one redirect. */

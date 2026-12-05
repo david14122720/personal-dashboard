@@ -465,6 +465,48 @@ describe("apiBaseUrl same-origin gate (S3c)", () => {
     expect(apiBaseUrl()).toBe("/api");
   });
 
+  it("keeps a multi-segment relative prefix while trimming its trailing slash", () => {
+    vi.stubEnv("NEXT_PUBLIC_API_URL", "/v1/api/");
+    expect(apiBaseUrl()).toBe("/v1/api");
+  });
+
+  it("rejects an absolute same-origin URL: S3c only allows relative bases", () => {
+    // Even a same-origin absolute URL is out of contract: the shipped configs
+    // use a relative prefix and CSP `connect-src 'self'` expects one.
+    vi.stubEnv("NEXT_PUBLIC_API_URL", `${window.location.origin}/api`);
+    expect(apiBaseUrl()).toBe("/api");
+  });
+
+  // S12 / review finding L1: a value that starts with `/` can still leave the
+  // origin once the WHATWG parser normalizes it. For special schemes a
+  // backslash is a path separator (`/\evil.com` parses as `//evil.com`), tab,
+  // CR and LF are stripped outright (`/<TAB>/evil.com` also parses as
+  // `//evil.com`), and a dot-segment path can serialize as a `//host`
+  // pathname. A query or fragment would swallow the request path. Every shape
+  // below must fall back to the same-origin `/api` prefix.
+  it.each([
+    String.raw`/\evil.com`,
+    String.raw`/\\evil.com`,
+    String.raw`/\api\..\..\evil.com`,
+    "/\t/evil.com",
+    "/\n/evil.com",
+    "/\r/evil.com",
+    "/\t\n\r/evil.com",
+    "/\u0001/evil.com",
+    "/\u007f/evil.com",
+    "/\u0085/evil.com",
+    "/ /evil.com",
+    "/api/../..//evil.com",
+    "/..//evil.com",
+    "/api?next=//evil.com",
+    "/api#//evil.com",
+  ])("falls back to /api for the parser-normalized value %j (S12)", (value) => {
+    vi.stubEnv("NEXT_PUBLIC_API_URL", value);
+    expect(apiBaseUrl()).toBe("/api");
+    // The fallback itself must never become a protocol-relative prefix.
+    expect(apiBaseUrl().startsWith("//")).toBe(false);
+  });
+
   it("resolves the request against the document origin, not the rejected value", async () => {
     vi.stubEnv("NEXT_PUBLIC_API_URL", "https://api.example.com/v1");
     server.use(
