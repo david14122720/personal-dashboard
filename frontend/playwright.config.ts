@@ -1,4 +1,5 @@
 import { defineConfig } from "@playwright/test";
+import { playwrightOutputDir } from "./lib/e2e-evidence";
 
 /**
  * Smoke suite for the P6 dashboard.
@@ -17,10 +18,18 @@ import { defineConfig } from "@playwright/test";
  * skipped) instead of failing against a backend that is not there. This is
  * deliberate: smoke tests must never fake-pass, and must never fail for
  * missing live infrastructure.
+ *
+ * S6: traces persist request headers and bodies, which include the HttpOnly
+ * `pd_session` cookie, so they must never be retained by default and must
+ * never land inside the checkout. `retries` is 0, so `on-first-retry` records
+ * nothing on a normal run; if retries are ever enabled the trace goes to
+ * `outputDir`, which `playwrightOutputDir()` resolves outside the repository
+ * (default: `os.tmpdir()/personal-dashboard-playwright/test-results`).
  */
 export default defineConfig({
   testDir: "./e2e",
   timeout: 30_000,
+  outputDir: playwrightOutputDir(),
   fullyParallel: false,
   // The live smoke drives one shared user whose dashboard layout is persisted
   // server-side, so two spec files running concurrently can race on the same
@@ -30,6 +39,6 @@ export default defineConfig({
   retries: 0,
   use: {
     baseURL: process.env.E2E_BASE_URL ?? "http://localhost:3000",
-    trace: "retain-on-failure",
+    trace: "on-first-retry",
   },
 });

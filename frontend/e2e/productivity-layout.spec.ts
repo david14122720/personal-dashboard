@@ -1,6 +1,9 @@
 import { test, expect } from "@playwright/test";
-import * as fs from "node:fs";
-import * as path from "node:path";
+import {
+  evidenceDir,
+  sessionTokenLeaks,
+  writeEvidenceFile,
+} from "../lib/e2e-evidence";
 
 /**
  * S4 productivity layout evidence harness (Track B).
@@ -23,16 +26,18 @@ import * as path from "node:path";
  * - the `xl` column spans per section row
  * - the hit-area boxes of Editar/Eliminar/Nuevo (+ toggles)
  *
- * Output goes to `openspec/changes/2026-09-23-simplify-finance-productivity/evidence/`
- * using `LAYOUT_EVIDENCE_PHASE=before|after` for filenames:
+ * Output goes OUTSIDE the repository (S6): `evidenceDir()` defaults to
+ * `os.tmpdir()/personal-dashboard-e2e-evidence` and rejects an
+ * `E2E_EVIDENCE_DIR` override inside the checkout. Every file is written
+ * through `writeEvidenceFile()`, which redacts the HttpOnly `pd_session`
+ * cookie and refuses a payload that still contains it; the final assertion
+ * re-scans the directory so a stray writer cannot leak silently.
+ * `LAYOUT_EVIDENCE_PHASE=before|after` keeps building the filenames:
  * `{width}-{phase}.png` screenshots + `metrics-{phase}.json`.
  */
 
 const PHASE = process.env.LAYOUT_EVIDENCE_PHASE ?? "after";
-const EVIDENCE_DIR = path.resolve(
-  __dirname,
-  "../../openspec/changes/2026-09-23-simplify-finance-productivity/evidence",
-);
+const EVIDENCE_DIR = evidenceDir();
 
 const VIEWPORTS = [
   { name: "390", width: 390, height: 844 },
@@ -176,8 +181,6 @@ test("productivity layout evidence @390/768/1440", async ({ page, request }) => 
     .catch(() => false);
   test.skip(!reachable, "Start a dashboard server at baseURL to record layout evidence.");
 
-  fs.mkdirSync(EVIDENCE_DIR, { recursive: true });
-
   await page.route("**/api/**", async (route) => {
     const url = route.request().url();
     const finish = (body: unknown): Promise<void> =>
@@ -315,10 +318,8 @@ test("productivity layout evidence @390/768/1440", async ({ page, request }) => 
         ? [orderedSpans[0] + orderedSpans[1], orderedSpans[2] + orderedSpans[3]]
         : [];
 
-    await page.screenshot({
-      path: path.join(EVIDENCE_DIR, `${viewport.name}-${PHASE}.png`),
-      fullPage: true,
-    });
+    const screenshot = await page.screenshot({ fullPage: true });
+    writeEvidenceFile(`${viewport.name}-${PHASE}.png`, screenshot);
 
     metrics.push({
       viewport: viewport.name,
@@ -365,10 +366,16 @@ test("productivity layout evidence @390/768/1440", async ({ page, request }) => 
     }
   }
 
-  fs.writeFileSync(
-    path.join(EVIDENCE_DIR, `metrics-${PHASE}.json`),
+  writeEvidenceFile(
+    `metrics-${PHASE}.json`,
     JSON.stringify({ phase: PHASE, pass: failures.length === 0, failures, viewports: metrics }, null, 2),
   );
+
+  // S6: no written evidence file may carry the session cookie.
+  expect(
+    sessionTokenLeaks(EVIDENCE_DIR),
+    `Evidence under ${EVIDENCE_DIR} still contains pd_session`,
+  ).toEqual([]);
 
   expect(failures, `layout defects:\n${failures.join("\n")}`).toEqual([]);
 });
