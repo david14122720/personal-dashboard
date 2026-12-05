@@ -68,6 +68,26 @@ async fn test_outer_slow_handler() -> &'static str {
     "outer-slow"
 }
 
+/// Test-only authenticated READ used by the S7 cache-policy assertions.
+///
+/// It applies the real credential seam (`auth::middleware::extract_bearer`,
+/// the same cookie/`Authorization` extraction every handler starts from) but
+/// skips the database lookup, so the 200 path of an authenticated read is
+/// observable in the DB-free harness. An anonymous request is refused with
+/// 401, exactly like the real read handlers.
+#[cfg(test)]
+async fn test_authed_read_handler(headers: axum::http::HeaderMap) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if crate::auth::middleware::extract_bearer(&headers).is_none() {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "unauthorized"})),
+        )
+            .into_response();
+    }
+    (StatusCode::OK, Json(json!({"ok": true}))).into_response()
+}
+
 /// All API routes, mounted under `/api` by [`build_router`].
 /// Slice S1 removed the `/transfers` routes (`routes::transfers` deleted);
 /// transfers are now recorded as two manual balance edits.
@@ -259,7 +279,8 @@ fn api_routes() -> Router<AppState> {
     #[cfg(test)]
     let router = router
         .route("/__test__/slow", get(test_slow_handler))
-        .route("/__test__/fast", get(test_fast_handler));
+        .route("/__test__/fast", get(test_fast_handler))
+        .route("/__test__/authed_read", get(test_authed_read_handler));
     router.fallback(api_fallback_handler)
 }
 
@@ -334,6 +355,17 @@ fn assemble(
     let api_routes = api_routes.layer(axum::middleware::from_fn_with_state(
         api_rate_limit,
         api_rate_limit::api_rate_limit_middleware,
+    ));
+    // Round 3 (S7): every `/api` response produced for a request that
+    // presented a credential is `private, no-store` (plus `Vary: Cookie`).
+    // Applied last, i.e. OUTERMOST of the API layers, so the errors the layers
+    // above can generate (429, 504, 413) are stamped too; and still inside the
+    // nest, so `/health`, `/ready` and the static export never see it. The
+    // security-header layers below run further out but only override their own
+    // header names, and compression appends `accept-encoding` to `Vary`
+    // afterwards. See `routes::private_cache_control_middleware`.
+    let api_routes = api_routes.layer(axum::middleware::from_fn(
+        routes::private_cache_control_middleware,
     ));
     let api: Router<AppState> = Router::new()
         .route("/health", get(routes::health::health_handler))
@@ -428,11 +460,39 @@ fn build_router(state: AppState, static_dir: Option<String>) -> Router {
     )
 }
 
+/// Minimum password length for `--create-user`, counted in characters (round
+/// 3, S8). A one-shot provisioning CLI is the only place a password is chosen
+/// by an operator rather than by the app, so the floor lives here.
+pub const CREATE_USER_PASSWORD_MIN_CHARS: usize = 12;
+
+/// The single rejection message for an unacceptable `--create-user` password.
+///
+/// Round 3 (S8) spec: blank/whitespace-only and too-short are rejected with
+/// the same text, so one string describes the one rule. It replaces the old
+/// `a password is required: …` message rather than adding a second one.
+pub const CREATE_USER_PASSWORD_REQUIRED: &str = "a password of at least 12 characters is required: set PERSONAL_DASHBOARD_NEW_USER_PASSWORD or pipe it on stdin";
+
+/// Enforce the `--create-user` password rule on an already line-ending-stripped
+/// value: blank/whitespace-only is refused, and so is anything shorter than
+/// [`CREATE_USER_PASSWORD_MIN_CHARS`] characters.
+///
+/// Measured exactly on the value that will be hashed: surrounding spaces are
+/// neither trimmed away nor allowed to stand in for a password on their own,
+/// and a multi-byte character counts as the one character it is.
+fn validate_create_user_password(value: String) -> Result<String, &'static str> {
+    if value.trim().is_empty() || value.chars().count() < CREATE_USER_PASSWORD_MIN_CHARS {
+        return Err(CREATE_USER_PASSWORD_REQUIRED);
+    }
+    Ok(value)
+}
+
 /// Resolve the `--create-user` password without ever reading it from argv.
 ///
 /// Environment first (unattended provisioning), then one line of stdin (the
-/// interactive path). An empty or missing value is a usage error, never an
-/// empty password.
+/// interactive path), unchanged (F-07). A blank or missing value falls through
+/// to the next source; a value that is present but unacceptable is a usage
+/// error, never a silent fallback — so a too-short environment value cannot be
+/// repaired by piping a good password on stdin.
 fn resolve_create_user_password(
     env_value: Option<String>,
     stdin_value: Option<String>,
@@ -443,14 +503,14 @@ fn resolve_create_user_password(
         // "   ". Only the line ending is stripped from the value itself.
         .filter(|value| !value.trim().is_empty());
     if let Some(value) = from_env {
-        return Ok(value);
+        return validate_create_user_password(value);
     }
     let from_stdin = stdin_value
         .map(|value| value.trim_end_matches(['\n', '\r']).to_string())
         .filter(|value| !value.trim().is_empty());
-    from_stdin.ok_or(
-        "a password is required: set PERSONAL_DASHBOARD_NEW_USER_PASSWORD or pipe it on stdin",
-    )
+    from_stdin
+        .ok_or(CREATE_USER_PASSWORD_REQUIRED)
+        .and_then(validate_create_user_password)
 }
 
 /// Secure default when `RUST_LOG` is absent or blank: the historical ERROR
@@ -1566,19 +1626,178 @@ mod api_nest_tests {
         );
     }
 
+    // -- S7 (round 3): cache policy of credential-derived responses --
+
+    /// The exact policy S7 requires, written as a literal on purpose: the
+    /// assertion must pin the value, not mirror an implementation constant.
+    const PRIVATE_NO_STORE: &str = "private, no-store";
+
+    /// `Cookie` header naming the session the way `auth::middleware` accepts
+    /// it in the current cookie mode (Secure `__Host-pd_session` by default,
+    /// `pd_session` under the explicit `COOKIE_SECURE=false` LAN opt-out).
+    fn session_cookie() -> String {
+        let secure = crate::config::cookie_secure_from_env().unwrap_or(true);
+        format!(
+            "{}={}",
+            crate::auth::middleware::session_cookie_name(secure),
+            "s7-test-session-token"
+        )
+    }
+
+    fn cache_control(res: &axum::response::Response) -> Option<String> {
+        res.headers()
+            .get(axum::http::header::CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+    }
+
+    /// `Vary` tokens as a client sees them: the header is a list, and the
+    /// compression layer appends `accept-encoding` next to ours.
+    fn vary_tokens(res: &axum::response::Response) -> Vec<String> {
+        res.headers()
+            .get_all(axum::http::header::VARY)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(','))
+            .map(|token| token.trim().to_ascii_lowercase())
+            .collect()
+    }
+
+    fn credentialed_request(uri: &str) -> Request<Body> {
+        let mut req = api_request(uri);
+        req.headers_mut().insert(
+            axum::http::header::COOKIE,
+            axum::http::HeaderValue::from_str(&session_cookie())
+                .expect("the test cookie is header-safe"),
+        );
+        req
+    }
+
     #[tokio::test]
-    async fn read_routes_are_not_blanket_stamped_with_no_store() {
-        // A7: `Cache-Control: no-store` belongs to POST /api/login and
-        // POST /api/tokens only; a read route (and its 401) must not carry it.
-        for uri in ["/api/movements", "/api/me", "/api/sessions"] {
+    async fn authenticated_api_reads_are_stamped_private_no_store() {
+        // S7: a `/api` response produced for a request that presented a
+        // credential can carry that user's data, so no cache may store it.
+        // The 200 path is observed through `/api/__test__/authed_read`, which
+        // applies the real credential seam without the database lookup.
+        let app = build_router(lazy_state(), None);
+        let res = app
+            .oneshot(credentialed_request("/api/__test__/authed_read"))
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::OK,
+            "the credentialed read must reach the handler"
+        );
+        assert_eq!(
+            cache_control(&res).as_deref(),
+            Some(PRIVATE_NO_STORE),
+            "an authenticated /api read must not be cacheable by any cache"
+        );
+        assert!(
+            vary_tokens(&res).iter().any(|token| token == "cookie"),
+            "the credentialed response must declare its variance on Cookie, got {:?}",
+            vary_tokens(&res)
+        );
+        assert_eq!(
+            res.headers()
+                .get_all(axum::http::header::CACHE_CONTROL)
+                .iter()
+                .count(),
+            1,
+            "the policy must be emitted exactly once"
+        );
+
+        // The other accepted credential shape — the personal API token / MCP
+        // / CLI header — must be stamped by the same layer.
+        let app = build_router(lazy_state(), None);
+        let mut bearer = api_request("/api/__test__/authed_read");
+        bearer.headers_mut().insert(
+            axum::http::header::AUTHORIZATION,
+            axum::http::HeaderValue::from_static("Bearer pd_s7_test_token"),
+        );
+        let res = app.oneshot(bearer).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            cache_control(&res).as_deref(),
+            Some(PRIVATE_NO_STORE),
+            "a bearer-authenticated /api read must not be cacheable either"
+        );
+        assert!(
+            vary_tokens(&res).iter().all(|token| token != "cookie"),
+            "a bearer request consulted no cookie, so it must not claim Cookie variance"
+        );
+
+        // The policy is a property of the nest, not of this handler: one
+        // `from_fn` layer sits over every `/api` route, so the test route above
+        // is the 200 case of the same code path the real reads take. A real
+        // read with a credential walks the database in this harness (and would
+        // have to be DB-gated), which is why the 200 evidence comes from here
+        // while the anonymous 401 path is pinned in the test below.
+    }
+
+    #[tokio::test]
+    async fn public_endpoints_and_anonymous_api_reads_are_never_stamped() {
+        // S7: the policy belongs to the `/api` nest only. `/health`, `/ready`
+        // and the static export keep their own cache behaviour even when the
+        // request carries the session cookie (a browser loads the SPA shell
+        // with its cookies attached).
+        let dir = std::env::temp_dir().join(format!("s7-public-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("index.html"), "<html>spa-shell</html>").unwrap();
+
+        let app = build_router(lazy_state(), Some(dir.to_string_lossy().into_owned()));
+        let health = app
+            .clone()
+            .oneshot(credentialed_request("/health"))
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+        assert_eq!(
+            cache_control(&health),
+            None,
+            "/health must never be stamped with the private API policy"
+        );
+        let ready = app
+            .clone()
+            .oneshot(credentialed_request("/ready"))
+            .await
+            .unwrap();
+        assert_eq!(
+            ready.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the lazy pool keeps /ready at its own status"
+        );
+        assert_eq!(
+            cache_control(&ready),
+            None,
+            "/ready must never be stamped with the private API policy"
+        );
+        let shell = app
+            .clone()
+            .oneshot(credentialed_request("/"))
+            .await
+            .unwrap();
+        assert_eq!(shell.status(), StatusCode::OK);
+        assert_eq!(
+            cache_control(&shell),
+            None,
+            "the static SPA shell must stay cacheable by the CDN"
+        );
+
+        // Anonymous API traffic keeps whatever its handler chose: no blanket
+        // stamping of responses that were never derived from a credential.
+        for uri in ["/api/me", "/api/movements", "/api/does-not-exist"] {
             let app = build_router(lazy_state(), None);
-            let res = app
-                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
-                .await
-                .unwrap();
+            let res = app.oneshot(api_request(uri)).await.unwrap();
+            assert_eq!(
+                cache_control(&res),
+                None,
+                "{uri} without a credential must not be blanket-stamped"
+            );
             assert!(
-                res.headers().get("cache-control").is_none(),
-                "{uri} must not be blanket-stamped with cache-control"
+                vary_tokens(&res).iter().all(|token| token != "cookie"),
+                "{uri} without a credential must not claim Cookie variance"
             );
         }
     }
@@ -2297,31 +2516,89 @@ mod api_nest_tests {
 mod create_user_password_tests {
     use super::resolve_create_user_password;
 
+    /// S8 (round 3): one rule, one message. Blank/whitespace-only and
+    /// too-short are the same rejection text (the spec lists this exact
+    /// string for both cases), so the operator never has to reconcile two
+    /// descriptions of one rule.
+    const REQUIRED: &str = "a password of at least 12 characters is required: set PERSONAL_DASHBOARD_NEW_USER_PASSWORD or pipe it on stdin";
+
     #[test]
     fn prefers_the_environment_and_trims_the_newline() {
         assert_eq!(
-            resolve_create_user_password(Some("s3cret\n".to_string()), Some("otra".to_string()))
-                .unwrap(),
-            "s3cret"
+            resolve_create_user_password(
+                Some("s3cret-env-password\n".to_string()),
+                Some("otra-que-no-importa".to_string())
+            )
+            .unwrap(),
+            "s3cret-env-password"
+        );
+        // Precedence is unchanged: a too-short environment value is a
+        // rejection, never a silent fallback to a valid stdin line.
+        assert_eq!(
+            resolve_create_user_password(
+                Some("short\n".to_string()),
+                Some("stdin-value-ok".to_string())
+            ),
+            Err(REQUIRED)
         );
     }
 
     #[test]
     fn falls_back_to_stdin() {
         assert_eq!(
-            resolve_create_user_password(None, Some("desde-stdin\r\n".to_string())).unwrap(),
-            "desde-stdin"
+            resolve_create_user_password(None, Some("desde-stdin-ok\r\n".to_string())).unwrap(),
+            "desde-stdin-ok"
         );
         assert_eq!(
-            resolve_create_user_password(Some("   ".to_string()), Some("x".to_string())).unwrap(),
-            "x"
+            resolve_create_user_password(Some("   ".to_string()), Some("x".to_string())),
+            Err(REQUIRED),
+            "a blank environment value still falls through to stdin"
         );
     }
 
     #[test]
-    fn refuses_an_empty_password() {
-        assert!(resolve_create_user_password(None, None).is_err());
-        assert!(resolve_create_user_password(Some(String::new()), Some("\n".to_string())).is_err());
+    fn refuses_a_password_shorter_than_twelve_characters() {
+        assert_eq!(
+            resolve_create_user_password(Some("once chars".to_string()), None),
+            Err(REQUIRED),
+            "10 characters must be rejected"
+        );
+        assert_eq!(
+            resolve_create_user_password(None, Some("eleven char\n".to_string())),
+            Err(REQUIRED),
+            "11 characters must be rejected"
+        );
+    }
+
+    #[test]
+    fn refuses_a_blank_or_whitespace_only_password() {
+        assert_eq!(resolve_create_user_password(None, None), Err(REQUIRED));
+        assert_eq!(
+            resolve_create_user_password(Some(String::new()), Some("\n".to_string())),
+            Err(REQUIRED)
+        );
+        assert_eq!(
+            resolve_create_user_password(Some("            ".to_string()), None),
+            Err(REQUIRED),
+            "twelve spaces are long enough but still not a password"
+        );
+        assert_eq!(
+            resolve_create_user_password(Some("   ".to_string()), Some("short".to_string())),
+            Err(REQUIRED),
+            "whitespace-only must be refused, not trimmed into a one-char password"
+        );
+    }
+
+    #[test]
+    fn accepts_a_password_of_exactly_twelve_characters() {
+        assert_eq!(
+            resolve_create_user_password(Some("doce chars!!".to_string()), None).unwrap(),
+            "doce chars!!"
+        );
+        assert_eq!(
+            resolve_create_user_password(None, Some("doce chars!!\r\n".to_string())).unwrap(),
+            "doce chars!!"
+        );
     }
 }
 
