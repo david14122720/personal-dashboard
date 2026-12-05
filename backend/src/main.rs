@@ -770,6 +770,172 @@ mod api_nest_tests {
     }
 
     #[tokio::test]
+    async fn api_rate_limit_resolves_the_client_ip_header_behind_a_trusted_proxy() {
+        let trusted = vec![
+            crate::config::TrustedProxy::parse("10.9.0.1").expect("test proxy literal"),
+        ];
+        let limiter = api_rate_limit::ApiRateLimiter::for_tests_with_trusted_proxies(
+            1,
+            api_rate_limit::WINDOW,
+            Arc::new(std::time::Instant::now),
+            trusted,
+        );
+        let app = assemble(
+            lazy_state(),
+            None,
+            api_routes(),
+            Duration::from_secs(15),
+            limiter,
+        );
+        let proxy = SocketAddr::from(([10, 9, 0, 1], 40000));
+        let proxied = |client: &'static str, spoofed_xff: &'static str| {
+            let mut req = api_request_from("/api/__test__/fast", proxy);
+            req.headers_mut().insert(
+                "cf-connecting-ip",
+                axum::http::HeaderValue::from_static(client),
+            );
+            req.headers_mut().insert(
+                "x-forwarded-for",
+                axum::http::HeaderValue::from_static(spoofed_xff),
+            );
+            req
+        };
+
+        let first = app
+            .clone()
+            .oneshot(proxied("203.0.113.9", "192.0.2.200"))
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let repeated = app
+            .clone()
+            .oneshot(proxied("203.0.113.9", "192.0.2.201"))
+            .await
+            .unwrap();
+        assert_eq!(
+            repeated.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "the Cloudflare visitor, not the edge, owns the budget"
+        );
+        let neighbour = app
+            .clone()
+            .oneshot(proxied("203.0.113.10", "192.0.2.200"))
+            .await
+            .unwrap();
+        assert_eq!(
+            neighbour.status(),
+            StatusCode::OK,
+            "a different visitor must keep its own budget, and the header must win over XFF"
+        );
+    }
+
+    #[tokio::test]
+    async fn api_rate_limit_ignores_a_forged_client_ip_header_from_an_untrusted_peer() {
+        let trusted = vec![
+            crate::config::TrustedProxy::parse("10.9.0.1").expect("test proxy literal"),
+        ];
+        let limiter = api_rate_limit::ApiRateLimiter::for_tests_with_trusted_proxies(
+            1,
+            api_rate_limit::WINDOW,
+            Arc::new(std::time::Instant::now),
+            trusted,
+        );
+        let app = assemble(
+            lazy_state(),
+            None,
+            api_routes(),
+            Duration::from_secs(15),
+            limiter,
+        );
+        let client = SocketAddr::from(([198, 51, 100, 4], 50000));
+        let forged = |header: &'static str| {
+            let mut req = api_request_from("/api/__test__/fast", client);
+            req.headers_mut()
+                .insert("cf-connecting-ip", axum::http::HeaderValue::from_static(header));
+            req
+        };
+
+        assert_eq!(
+            app.clone()
+                .oneshot(forged("203.0.113.7"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(forged("203.0.113.8"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "rotating a forged header from an untrusted peer must not mint a new bucket"
+        );
+    }
+
+    #[tokio::test]
+    async fn api_rate_limit_reads_the_configured_client_ip_header() {
+        let trusted = vec![
+            crate::config::TrustedProxy::parse("10.9.0.1").expect("test proxy literal"),
+        ];
+        let limiter = api_rate_limit::ApiRateLimiter::for_tests_with_proxy_policy(
+            1,
+            api_rate_limit::WINDOW,
+            Arc::new(std::time::Instant::now),
+            trusted,
+            "x-client-ip",
+        );
+        let app = assemble(
+            lazy_state(),
+            None,
+            api_routes(),
+            Duration::from_secs(15),
+            limiter,
+        );
+        let proxy = SocketAddr::from(([10, 9, 0, 1], 40000));
+        let proxied = |client_ip: &'static str, cloudflare: &'static str| {
+            let mut req = api_request_from("/api/__test__/fast", proxy);
+            req.headers_mut().insert(
+                "x-client-ip",
+                axum::http::HeaderValue::from_static(client_ip),
+            );
+            req.headers_mut().insert(
+                "cf-connecting-ip",
+                axum::http::HeaderValue::from_static(cloudflare),
+            );
+            req
+        };
+
+        assert_eq!(
+            app.clone()
+                .oneshot(proxied("203.0.113.9", "198.18.0.1"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(proxied("203.0.113.9", "198.18.0.2"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "the configured header owns the bucket; cloudflare's must be ignored"
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(proxied("203.0.113.10", "198.18.0.1"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK,
+            "a new configured-header address keeps its own budget"
+        );
+    }
+
+    #[tokio::test]
     async fn health_and_ready_stay_outside_the_api_rate_limit() {
         let app = assemble(
             lazy_state(),

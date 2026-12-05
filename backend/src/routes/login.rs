@@ -86,22 +86,38 @@ where
 /// (DD2): never a header-derived value.
 pub const LOCAL_PEER_FALLBACK: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
 
-/// Single key-derivation path (DD2): the peer socket address; the
-/// right-most `X-Forwarded-For` element that parses as an IP and is not in
-/// the trusted set, walking right to left, only when that peer is trusted;
-/// otherwise the peer. The right-most element must parse: an unparseable
-/// right-most element falls back to the peer instead of falling through to
-/// an older, client-controlled element. `X-Real-Ip` is never consulted.
+/// Single key-derivation path (DD2, round 3 S2): the resolved client address
+/// shared by the login rate limiter, the `/api` rate limiter and the
+/// `sessions.ip_address` bound at login.
+///
+/// Order, fail-closed at every step:
+/// 1. No socket peer -> [`LOCAL_PEER_FALLBACK`], never a header value.
+/// 2. Untrusted peer -> its socket address. Both headers are ignored entirely,
+///    so a forged header can never rotate a rate-limit bucket.
+/// 3. Trusted peer and exactly one parseable `client_ip_header` value -> that
+///    address (the Cloudflare visitor, not the edge). Two conflicting values
+///    are ambiguous and count as unusable.
+/// 4. Otherwise the right-most `X-Forwarded-For` element that parses as an IP
+///    and is not in the trusted set, walking right to left. The right-most
+///    element must parse: an unparseable right-most element falls back to the
+///    peer instead of falling through to an older, client-controlled element.
+/// 5. Otherwise the peer address. `X-Real-Ip` is never consulted.
 pub fn rate_limit_key(
     peer: Option<SocketAddr>,
     headers: &HeaderMap,
     trusted: &[TrustedProxy],
+    client_ip_header: &str,
 ) -> IpAddr {
     let Some(peer_ip) = peer.map(|addr| addr.ip()) else {
         return LOCAL_PEER_FALLBACK;
     };
     if !trusted.iter().any(|proxy| proxy.contains(peer_ip)) {
         return peer_ip;
+    }
+    // Only a trusted peer reaches this point, so the header is not spoofable
+    // by the client: Cloudflare overwrites it at the edge.
+    if let Some(client_ip) = forwarded_client_ip(headers, client_ip_header) {
+        return client_ip;
     }
     let Some(value) = headers
         .get("x-forwarded-for")
@@ -124,6 +140,19 @@ pub fn rate_limit_key(
         }
     }
     peer_ip
+}
+
+/// The forwarded client address from the configured header, when it is
+/// unambiguous and parses as an IP. More than one value for the same header
+/// means the chain is broken, so the caller falls back to the XFF walk instead
+/// of picking one arbitrarily.
+fn forwarded_client_ip(headers: &HeaderMap, client_ip_header: &str) -> Option<IpAddr> {
+    let mut values = headers.get_all(client_ip_header).iter();
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    value.to_str().ok()?.trim().parse().ok()
 }
 
 /// Decide whether the login attempt is authenticated (A3).
@@ -157,7 +186,12 @@ pub async fn login_handler(
         return Err(AppError::Validation("invalid input".into()));
     }
 
-    let ip = rate_limit_key(peer.0, &headers, state.rate_limiter.trusted_proxies());
+    let ip = rate_limit_key(
+        peer.0,
+        &headers,
+        state.rate_limiter.trusted_proxies(),
+        state.rate_limiter.client_ip_header(),
+    );
     let account = LoginRateLimiter::normalize_account(&email);
 
     // S2 (L4): one atomic admission decision before any DB or Argon2 work. It
@@ -348,7 +382,7 @@ mod tests {
     fn rate_limit_key_ignores_headers_for_an_untrusted_peer() {
         let headers = xff("203.0.113.9");
         assert_eq!(
-            rate_limit_key(Some(peer("198.51.100.4")), &headers, &[]),
+            rate_limit_key(Some(peer("198.51.100.4")), &headers, &[], CF_HEADER),
             ip("198.51.100.4"),
             "an untrusted peer must be keyed by its socket address"
         );
@@ -357,7 +391,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert("x-real-ip", "203.0.113.9".parse().unwrap());
         assert_eq!(
-            rate_limit_key(Some(peer("198.51.100.4")), &headers, &[]),
+            rate_limit_key(Some(peer("198.51.100.4")), &headers, &[], CF_HEADER),
             ip("198.51.100.4")
         );
     }
@@ -367,7 +401,7 @@ mod tests {
         let trusted = trusted(&["198.51.100.4"]);
         let headers = xff("203.0.113.9, 10.0.0.1");
         assert_eq!(
-            rate_limit_key(Some(peer("198.51.100.4")), &headers, &trusted),
+            rate_limit_key(Some(peer("198.51.100.4")), &headers, &trusted, CF_HEADER),
             ip("10.0.0.1"),
             "a trusted peer must be keyed by the right-most untrusted XFF element"
         );
@@ -378,7 +412,7 @@ mod tests {
         let trusted = trusted(&["192.0.2.1", "192.0.2.2"]);
         let headers = xff("203.0.113.5, 192.0.2.1, 192.0.2.2");
         assert_eq!(
-            rate_limit_key(Some(peer("192.0.2.1")), &headers, &trusted),
+            rate_limit_key(Some(peer("192.0.2.1")), &headers, &trusted, CF_HEADER),
             ip("203.0.113.5"),
             "every trusted hop on the right must be skipped"
         );
@@ -391,7 +425,7 @@ mod tests {
         let trusted = trusted(&["192.0.2.10"]);
         let headers = xff("10.0.0.99, 192.0.2.7");
         assert_eq!(
-            rate_limit_key(Some(peer("192.0.2.10")), &headers, &trusted),
+            rate_limit_key(Some(peer("192.0.2.10")), &headers, &trusted, CF_HEADER),
             ip("192.0.2.7")
         );
     }
@@ -401,7 +435,7 @@ mod tests {
         let trusted = trusted(&["192.0.2.1", "198.51.100.4"]);
         let headers = xff("192.0.2.1, 192.0.2.1");
         assert_eq!(
-            rate_limit_key(Some(peer("198.51.100.4")), &headers, &trusted),
+            rate_limit_key(Some(peer("198.51.100.4")), &headers, &trusted, CF_HEADER),
             ip("198.51.100.4"),
             "a fully trusted chain must key the proxy socket itself"
         );
@@ -413,7 +447,7 @@ mod tests {
         for value in ["garbage", "garbage, still-garbage", "300.0.0.1"] {
             let headers = xff(value);
             assert_eq!(
-                rate_limit_key(Some(peer("198.51.100.4")), &headers, &trusted),
+                rate_limit_key(Some(peer("198.51.100.4")), &headers, &trusted, CF_HEADER),
                 ip("198.51.100.4"),
                 "malformed XFF {value:?} must fall back to the peer"
             );
@@ -422,13 +456,18 @@ mod tests {
         // become the key: walk right, fail closed.
         let headers = xff("203.0.113.9, garbage");
         assert_eq!(
-            rate_limit_key(Some(peer("198.51.100.4")), &headers, &trusted),
+            rate_limit_key(Some(peer("198.51.100.4")), &headers, &trusted, CF_HEADER),
             ip("198.51.100.4"),
             "an unparseable right-most element must fall back to the peer"
         );
         // An absent XFF header falls back to the peer too.
         assert_eq!(
-            rate_limit_key(Some(peer("198.51.100.4")), &HeaderMap::new(), &trusted),
+            rate_limit_key(
+                Some(peer("198.51.100.4")),
+                &HeaderMap::new(),
+                &trusted,
+                CF_HEADER,
+            ),
             ip("198.51.100.4")
         );
     }
@@ -440,8 +479,230 @@ mod tests {
         // no header value may become the key.
         let trusted = trusted(&["127.0.0.1"]);
         let headers = xff("203.0.113.9");
-        assert_eq!(rate_limit_key(None, &headers, &[]), LOCAL_PEER_FALLBACK);
-        assert_eq!(rate_limit_key(None, &headers, &trusted), LOCAL_PEER_FALLBACK);
+        assert_eq!(rate_limit_key(None, &headers, &[], CF_HEADER), LOCAL_PEER_FALLBACK);
+        assert_eq!(
+            rate_limit_key(None, &headers, &trusted, CF_HEADER),
+            LOCAL_PEER_FALLBACK
+        );
+    }
+
+    // -- S2 (round 3): client-IP header gated by TRUSTED_PROXIES --
+
+    const CF_HEADER: &str = "cf-connecting-ip";
+
+    fn client_ip_header(name: &'static str, value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(name, value.parse().unwrap());
+        headers
+    }
+
+    #[test]
+    fn rate_limit_key_honours_the_client_ip_header_from_a_trusted_peer() {
+        let trusted = trusted(&["10.9.0.1"]);
+        assert_eq!(
+            rate_limit_key(
+                Some(peer("10.9.0.1")),
+                &client_ip_header(CF_HEADER, "203.0.113.7"),
+                &trusted,
+                CF_HEADER,
+            ),
+            ip("203.0.113.7"),
+            "behind Cloudflare the visitor address, not the edge, is the key"
+        );
+
+        // A parseable header wins over the XFF walk, even when the walk would
+        // also resolve an address (Cloudflare appends the real client there).
+        let mut headers = client_ip_header(CF_HEADER, "203.0.113.7");
+        headers.extend(xff("10.0.0.99, 192.0.2.7"));
+        assert_eq!(
+            rate_limit_key(Some(peer("10.9.0.1")), &headers, &trusted, CF_HEADER),
+            ip("203.0.113.7"),
+            "the explicit client-IP header must be preferred over XFF"
+        );
+    }
+
+    #[test]
+    fn rate_limit_key_ignores_a_forged_client_ip_header_from_an_untrusted_peer() {
+        let trusted = trusted(&["10.9.0.1"]);
+        let peer_addr = Some(peer("198.51.100.4"));
+        for forged in ["203.0.113.7", "203.0.113.8"] {
+            assert_eq!(
+                rate_limit_key(
+                    peer_addr,
+                    &client_ip_header(CF_HEADER, forged),
+                    &trusted,
+                    CF_HEADER,
+                ),
+                ip("198.51.100.4"),
+                "an untrusted peer must be keyed by its socket address, never by the header"
+            );
+        }
+
+        // XFF stays ignored for an untrusted peer as well: neither header may
+        // rotate the bucket.
+        let mut headers = client_ip_header(CF_HEADER, "203.0.113.7");
+        headers.extend(xff("203.0.113.9, 10.0.0.1"));
+        assert_eq!(
+            rate_limit_key(peer_addr, &headers, &trusted, CF_HEADER),
+            ip("198.51.100.4")
+        );
+    }
+
+    #[test]
+    fn rate_limit_key_falls_back_to_the_xff_walk_without_a_usable_client_ip_header() {
+        let trusted = trusted(&["198.51.100.4"]);
+        let peer_addr = Some(peer("198.51.100.4"));
+
+        // Absent header -> the existing right-most-untrusted walk.
+        assert_eq!(
+            rate_limit_key(peer_addr, &xff("203.0.113.9, 10.0.0.1"), &trusted, CF_HEADER),
+            ip("10.0.0.1")
+        );
+
+        // Blank / unparseable / comma-joined header values must not shadow the
+        // walk: they are not a usable address.
+        for bad in ["garbage", "", "   ", "203.0.113.9, 10.0.0.1", "300.0.0.1"] {
+            let mut headers = client_ip_header(CF_HEADER, bad);
+            headers.extend(xff("203.0.113.9, 10.0.0.1"));
+            assert_eq!(
+                rate_limit_key(peer_addr, &headers, &trusted, CF_HEADER),
+                ip("10.0.0.1"),
+                "unusable client-IP header {bad:?} must fall back to the XFF walk"
+            );
+        }
+
+        // No usable header and no XFF -> the peer, never a constant bucket.
+        assert_eq!(
+            rate_limit_key(peer_addr, &client_ip_header(CF_HEADER, "garbage"), &trusted, CF_HEADER),
+            ip("198.51.100.4")
+        );
+        assert_eq!(
+            rate_limit_key(peer_addr, &HeaderMap::new(), &trusted, CF_HEADER),
+            ip("198.51.100.4")
+        );
+    }
+
+    #[test]
+    fn rate_limit_key_only_reads_the_configured_client_ip_header() {
+        let trusted = trusted(&["10.9.0.1"]);
+        let mut headers = client_ip_header("x-client-ip", "203.0.113.7");
+        headers.insert(CF_HEADER, "203.0.113.99".parse().unwrap());
+        assert_eq!(
+            rate_limit_key(Some(peer("10.9.0.1")), &headers, &trusted, "x-client-ip"),
+            ip("203.0.113.7"),
+            "an operator-configured header name must be the one that is read"
+        );
+        assert_eq!(
+            rate_limit_key(Some(peer("10.9.0.1")), &headers, &trusted, "x-other-ip"),
+            ip("10.9.0.1"),
+            "the default Cloudflare header must not be read when another name is configured"
+        );
+    }
+
+    #[test]
+    fn rate_limit_key_ignores_an_ambiguous_duplicate_client_ip_header() {
+        let trusted = trusted(&["198.51.100.4"]);
+        let peer_addr = Some(peer("198.51.100.4"));
+        let mut headers = HeaderMap::new();
+        headers.append(CF_HEADER, "203.0.113.7".parse().unwrap());
+        headers.append(CF_HEADER, "203.0.113.8".parse().unwrap());
+        headers.extend(xff("203.0.113.9"));
+        assert_eq!(
+            rate_limit_key(peer_addr, &headers, &trusted, CF_HEADER),
+            ip("203.0.113.9"),
+            "two conflicting header values are ambiguous and must fall back to the walk"
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.append(CF_HEADER, "203.0.113.7".parse().unwrap());
+        headers.append(CF_HEADER, "203.0.113.8".parse().unwrap());
+        assert_eq!(
+            rate_limit_key(peer_addr, &headers, &trusted, CF_HEADER),
+            ip("198.51.100.4"),
+            "an ambiguous header must never pick one of the values"
+        );
+    }
+
+    #[tokio::test]
+    async fn login_limiter_uses_the_client_ip_header_from_a_trusted_peer_only() {
+        let limiter = Arc::new(LoginRateLimiter::with_trusted_proxies(trusted(&[
+            "10.9.0.1",
+        ])));
+        block_ip(&limiter, ip("203.0.113.7"), 10);
+        let state = test_state(limiter);
+
+        // Trusted edge + header -> the visitor's bucket is consulted.
+        let res = login_handler(
+            State(state.clone()),
+            PeerAddr(Some(peer("10.9.0.1"))),
+            client_ip_header(CF_HEADER, "203.0.113.7"),
+            Json(login_body()),
+        )
+        .await;
+        assert!(
+            matches!(res, Err(AppError::RateLimited(_))),
+            "a trusted peer must be gated by the client-IP header bucket: {res:?}"
+        );
+
+        // Untrusted peer + the same forged header -> that bucket is not
+        // consulted (the request reaches the DB and fails there, not 429).
+        let res = login_handler(
+            State(state),
+            PeerAddr(Some(peer("198.51.100.4"))),
+            client_ip_header(CF_HEADER, "203.0.113.7"),
+            Json(login_body()),
+        )
+        .await;
+        assert!(
+            matches!(res, Err(AppError::Internal)),
+            "an untrusted peer must not be gated by a forged header: {res:?}"
+        );
+    }
+
+    /// S2 (round 3): behind a trusted proxy the resolved visitor address — not
+    /// the Cloudflare edge — is what `sessions.ip_address` records.
+    #[tokio::test]
+    async fn login_persists_the_client_ip_header_address_behind_a_trusted_proxy() {
+        let Some(pool) = test_pool() else {
+            eprintln!(
+                "SKIP login_persists_the_client_ip_header_address_behind_a_trusted_proxy: no DATABASE_URL"
+            );
+            return;
+        };
+        let ttl_hours = configured_ttl_hours();
+        let (email, password, user_id) = seed_login_user(&pool, "cf-ip").await;
+        let state = AppState {
+            pool: pool.clone(),
+            session_ttl_hours: ttl_hours,
+            rate_limiter: Arc::new(LoginRateLimiter::with_trusted_proxies(trusted(&[
+                "198.51.100.4",
+            ]))),
+        };
+        let (response_headers, _) = login_handler(
+            State(state),
+            PeerAddr(Some(peer("198.51.100.4"))),
+            client_ip_header(CF_HEADER, "203.0.113.77"),
+            Json(LoginRequest {
+                email,
+                password,
+                remember_me: false,
+            }),
+        )
+        .await
+        .expect("login must succeed");
+        let raw = cookie_token(&set_cookie(&response_headers));
+        let stored_ip: Option<String> =
+            sqlx::query_scalar("SELECT host(ip_address) FROM sessions WHERE token_hash = $1")
+                .bind(crate::auth::tokens::hash_token(&raw))
+                .fetch_one(&pool)
+                .await
+                .expect("read the stored ip_address");
+        assert_eq!(
+            stored_ip.as_deref(),
+            Some("203.0.113.77"),
+            "S2: the session must record the resolved visitor address, not the edge"
+        );
+        cleanup_user(&pool, user_id).await;
     }
 
     #[tokio::test]

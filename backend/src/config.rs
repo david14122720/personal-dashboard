@@ -1,7 +1,10 @@
 use std::{env, net::IpAddr};
 
 /// One entry of the `TRUSTED_PROXIES` allow-list (DD3): an exact address or a
-/// CIDR block whose `X-Forwarded-For` header the login path may honour.
+/// CIDR block whose forwarded client address (`CLIENT_IP_HEADER`, default
+/// `cf-connecting-ip`, or the right-most untrusted `X-Forwarded-For` element)
+/// the login and `/api` paths may honour. From any other peer both headers are
+/// ignored entirely.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustedProxy {
     addr: IpAddr,
@@ -114,6 +117,70 @@ pub fn trusted_proxies_from_env() -> Result<Vec<TrustedProxy>, String> {
     parse_trusted_proxies(env::var("TRUSTED_PROXIES").ok().as_deref())
 }
 
+/// Round 3 (S2): the request header carrying the real client address when the
+/// service sits behind Cloudflare (or another configured proxy). It is honoured
+/// only from a peer listed in `TRUSTED_PROXIES`; from an untrusted peer the
+/// header is ignored entirely, so it can never rotate a rate-limit bucket.
+pub const DEFAULT_CLIENT_IP_HEADER: &str = "cf-connecting-ip";
+/// Environment variable overriding [`DEFAULT_CLIENT_IP_HEADER`].
+pub const CLIENT_IP_HEADER_ENV: &str = "CLIENT_IP_HEADER";
+
+/// Validate `CLIENT_IP_HEADER` (round 3, S2): optional (absent or blank means
+/// [`DEFAULT_CLIENT_IP_HEADER`]), a lowercase-normalized HTTP field name built
+/// only from RFC 9110 `tchar`s. A blank or malformed name would silently
+/// disable the forwarded-address path, so it is a startup error that names the
+/// variable instead.
+pub fn parse_client_ip_header(raw: Option<&str>) -> Result<String, String> {
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_CLIENT_IP_HEADER.to_string());
+    };
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(DEFAULT_CLIENT_IP_HEADER.to_string());
+    }
+    if !raw.chars().all(is_http_token_char) {
+        return Err(format!(
+            "{CLIENT_IP_HEADER_ENV} must be a valid HTTP header name \
+             (RFC 9110 token characters), got {raw:?}"
+        ));
+    }
+    Ok(raw.to_ascii_lowercase())
+}
+
+/// RFC 9110 `tchar`: the only characters an HTTP field name may contain.
+fn is_http_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(
+            c,
+            '!' | '#'
+                | '$'
+                | '%'
+                | '&'
+                | '\''
+                | '*'
+                | '+'
+                | '-'
+                | '.'
+                | '^'
+                | '_'
+                | '`'
+                | '|'
+                | '~'
+        )
+}
+
+/// Read and validate `CLIENT_IP_HEADER` from the process environment.
+pub fn client_ip_header_from_env() -> Result<String, String> {
+    parse_client_ip_header(env::var(CLIENT_IP_HEADER_ENV).ok().as_deref())
+}
+
+/// Serializes the tests that read or mutate `CLIENT_IP_HEADER`.
+#[cfg(test)]
+pub(crate) fn client_ip_env_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Endurecimiento S3 (D5): default budget of the global per-IP `/api` rate
 /// limit, in requests per 60 s window. Generous on purpose: the limit exists
 /// to bound a runaway client or a scan, not to throttle normal use.
@@ -218,6 +285,11 @@ impl Config {
         // AppState shape untouched), so the login path re-reads this same
         // helper rather than receiving the value from `Config`.
         trusted_proxies_from_env().map_err(|e| format!("TRUSTED_PROXIES: {e}"))?;
+        // Round 3 (S2): validate the forwarded client-IP header name at
+        // startup too, so a malformed value aborts the process with the
+        // variable named instead of silently disabling the header path. Both
+        // limiters re-read it through the same helper (single source of truth).
+        client_ip_header_from_env()?;
         // Endurecimiento S3 (D5): the global `/api` rate-limit budget is
         // validated at startup, so a typo aborts the process instead of
         // silently disabling the limit. Like `TRUSTED_PROXIES`, the value is
@@ -288,6 +360,70 @@ mod tests {
                 parse_trusted_proxies(Some(bad)).is_err(),
                 "{bad:?} must be rejected"
             );
+        }
+    }
+
+    // -- S2 (round 3): CLIENT_IP_HEADER parse/validate --
+
+    #[test]
+    fn client_ip_header_defaults_to_cloudflare_and_is_lowercase_normalized() {
+        let default = Ok(DEFAULT_CLIENT_IP_HEADER.to_string());
+        assert_eq!(parse_client_ip_header(None), default);
+        assert_eq!(parse_client_ip_header(Some("")), default);
+        assert_eq!(parse_client_ip_header(Some("   ")), default);
+        assert_eq!(parse_client_ip_header(Some("CF-Connecting-IP")), default);
+        assert_eq!(
+            parse_client_ip_header(Some(" X-Real-Ip ")),
+            Ok("x-real-ip".to_string()),
+            "a configured name must be usable by HeaderMap lookup (lowercase)"
+        );
+    }
+
+    #[test]
+    fn client_ip_header_rejects_malformed_names_naming_the_variable() {
+        for bad in [
+            "cf connecting ip",
+            "cf:connecting-ip",
+            "cf\tconnecting",
+            "ünicode",
+            "a,b",
+            "ip()",
+            "cf-connecting-ip,",
+        ] {
+            let err = parse_client_ip_header(Some(bad))
+                .expect_err(&format!("{bad:?} must be rejected"));
+            assert!(
+                err.contains(CLIENT_IP_HEADER_ENV),
+                "the startup error must name the variable, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn client_ip_header_from_env_reads_the_process_environment() {
+        let _guard = client_ip_env_test_lock();
+        let previous = env::var(CLIENT_IP_HEADER_ENV).ok();
+
+        env::set_var(CLIENT_IP_HEADER_ENV, "X-Client-IP");
+        assert_eq!(client_ip_header_from_env(), Ok("x-client-ip".to_string()));
+
+        env::set_var(CLIENT_IP_HEADER_ENV, "bad header");
+        let err = client_ip_header_from_env().expect_err("an invalid value must abort startup");
+        assert!(
+            err.contains(CLIENT_IP_HEADER_ENV),
+            "the startup error must name the variable, got: {err}"
+        );
+
+        env::remove_var(CLIENT_IP_HEADER_ENV);
+        assert_eq!(
+            client_ip_header_from_env(),
+            Ok(DEFAULT_CLIENT_IP_HEADER.to_string()),
+            "absent means the Cloudflare header"
+        );
+
+        match previous {
+            Some(value) => env::set_var(CLIENT_IP_HEADER_ENV, value),
+            None => env::remove_var(CLIENT_IP_HEADER_ENV),
         }
     }
 

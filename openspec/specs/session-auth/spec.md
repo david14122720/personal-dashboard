@@ -8,7 +8,7 @@ Opaque session-token auth grounded in migration 0001: `users(email CITEXT UNIQUE
 
 ### Requirement: Login — Opaque Token Issuance
 
-The system MUST authenticate via `POST /login` with `{ email, password }`, verify `password_hash` with Argon2id, check `is_active`, enforce rate limit 10 requests / 15 min per peer address, generate a 256-bit random token (≥ 32 bytes, base64url), store only `SHA-256(token)` in `sessions.token_hash`, and return the raw token once. It MUST NOT log passwords or raw tokens.
+The system MUST authenticate via `POST /login` with `{ email, password }`, verify `password_hash` with Argon2id, check `is_active`, enforce rate limit 10 requests / 15 min per resolved client address (see *Client IP Resolution*), generate a 256-bit random token (≥ 32 bytes, base64url), store only `SHA-256(token)` in `sessions.token_hash`, and return the raw token once. It MUST NOT log passwords or raw tokens.
 (Previously: the rate limit was keyed by a client-supplied `X-Forwarded-For` / `X-Real-Ip` header with a `127.0.0.1` fallback, so a spoofed header bought unlimited attempts.)
 
 Every attempt MUST also pass the atomic admission control described in *Distributed Login Attempt Mitigation* before any database read or Argon2 work, and a successful login MUST persist the sanitized device metadata described in *Session Device Metadata*.
@@ -33,9 +33,9 @@ Every attempt MUST also pass the atomic admission control described in *Distribu
 
 #### Scenario: Rate limit exceeded
 
-- GIVEN 10 `POST /login` from the same peer address within 15 min
+- GIVEN 10 `POST /login` from the same resolved client address within 15 min
 - WHEN the 11th request arrives
-- THEN status 429 with `Retry-After` header; the counter is keyed by the peer socket address and survives only in-process (no Redis)
+- THEN status 429 with `Retry-After` header; the counter is keyed by the resolved client address and survives only in-process (no Redis)
 
 #### Scenario: CITEXT email case-insensitive
 
@@ -43,27 +43,57 @@ Every attempt MUST also pass the atomic admission control described in *Distribu
 - WHEN `POST /login` with `email='test@example.com'`
 - THEN lookup succeeds (uses `WHERE email = $1` on CITEXT)
 
-### Requirement: Rate-Limit Key Derivation with Empty-by-Default Trusted Proxies
+### Requirement: Client IP Resolution with Empty-by-Default Trusted Proxies
 
-The rate-limit key MUST be the peer socket address taken from `ConnectInfo<SocketAddr>`. `X-Forwarded-For` and `X-Real-Ip` MUST be ignored unless the peer is in a configured trusted-proxy set, and that set MUST be empty by default. When `ConnectInfo` is absent (for example in the `oneshot` harness), the key MUST fall back to a fixed non-spoofable local default and never to a header-derived value. The opt-in and its consequence (all clients behind a proxy share one bucket) MUST be documented.
+The client IP MUST come from exactly one derivation path, shared by the login rate limiter, the `/api` rate limiter and the `sessions.ip_address` written on login. No caller may re-derive it independently, so the three consumers cannot drift. Resolution MUST follow this order, failing closed at every step:
 
-#### Scenario: Spoofed XFF buys nothing
+1. When `ConnectInfo<SocketAddr>` is absent (for example in the `oneshot` harness), the key MUST be the fixed non-spoofable local default (`127.0.0.1`) and never a header-derived value.
+2. When the peer is **not** in a configured trusted-proxy set, the key MUST be the peer socket address. `X-Forwarded-For`, `X-Real-Ip` and the client-IP header MUST be ignored entirely, so a forged header can never rotate a rate-limit bucket.
+3. When the peer **is** trusted and exactly one value of the configured client-IP header parses as an IP, that address MUST be the key. Two conflicting values for the same header are ambiguous and MUST be treated as unusable.
+4. Otherwise (header absent, blank, unparseable or ambiguous) the key MUST be the right-most `X-Forwarded-For` element that parses as an IP and is not itself in the trusted set, walking right to left. The right-most element MUST parse: an unparseable right-most element fails closed to the peer instead of falling through to an older, client-controlled element. `X-Real-Ip` MUST never be consulted.
+5. Otherwise the peer address MUST be the key.
 
-- GIVEN two different peers each sending different `X-Forwarded-For` values
-- WHEN each exhausts the login limit
-- THEN each gets an independent bucket keyed by its own peer address and rotating the header never creates a new bucket
+The client-IP header name MUST be configurable through `CLIENT_IP_HEADER`, defaulting to `cf-connecting-ip` (the Cloudflare header). It MUST be validated like the other startup settings: non-empty and built only from RFC 9110 field-name characters, normalized to lowercase, so a typo aborts startup instead of silently disabling the header path. Absent or blank means the default.
 
-#### Scenario: Trusted proxy opt-in
+The trusted-proxy set MUST be configured through `TRUSTED_PROXIES` (exact IPs or CIDRs) and MUST be empty by default. The opt-in and its consequence (all clients behind an unlisted proxy share one bucket keyed by the proxy's socket address) MUST be documented.
 
-- GIVEN an operator-configured trusted-proxy set containing the peer
-- WHEN a login request carries `X-Forwarded-For`
-- THEN the first XFF element is used as the key
+#### Scenario: Spoofed headers buy nothing from an untrusted peer
+
+- GIVEN a peer outside `TRUSTED_PROXIES` sending different `X-Forwarded-For` and `cf-connecting-ip` values
+- WHEN each attempt exhausts the login limit
+- THEN each request is keyed by the peer's own socket address, so rotating either header never creates a new bucket
+
+#### Scenario: Trusted proxy resolves the Cloudflare visitor
+
+- GIVEN an operator-configured trusted-proxy set containing the peer (the Cloudflare edge)
+- WHEN a login request carries `cf-connecting-ip: 203.0.113.7`
+- THEN the key is `203.0.113.7`, not the edge address
+
+#### Scenario: Configured header wins over XFF
+
+- GIVEN a trusted peer carrying both a parseable client-IP header value and a spoofed `X-Forwarded-For`
+- WHEN the key is derived
+- THEN the client-IP header address is the key
+
+#### Scenario: Missing or unusable header falls back to the XFF walk
+
+- GIVEN a trusted peer with no client-IP header, or with a blank, unparseable or duplicated one
+- WHEN the request carries an `X-Forwarded-For` chain
+- THEN the right-most untrusted XFF element is the key
+- AND when no XFF element is usable either, the peer address is the key
 
 #### Scenario: Malformed XFF falls back to the peer
 
 - GIVEN a malformed `X-Forwarded-For` value
 - WHEN the request is processed
 - THEN the peer address is used and requests never share a constant bucket
+
+#### Scenario: Both limiters and the session row share the resolved IP
+
+- GIVEN a trusted peer and a `cf-connecting-ip` visitor address
+- WHEN a login is rate-limited, a `/api` request is counted, and a login succeeds
+- THEN the login limiter and the `/api` limiter key their buckets by that visitor address
+- AND `sessions.ip_address` stores the same visitor address, never the edge address
 
 #### Scenario: ConnectInfo absent in tests
 
@@ -114,7 +144,7 @@ The limiter maps MUST remove keys whose window is empty, MUST cap the number of 
 
 - GIVEN a login request with `User-Agent: Mozilla/5.0 ...`
 - WHEN the credentials are correct
-- THEN the created `sessions` row carries that `user_agent` and the peer `ip_address`
+- THEN the created `sessions` row carries that `user_agent` and the resolved client `ip_address` (see *Client IP Resolution*)
 - AND `GET /api/sessions` returns the same string for that session
 
 #### Scenario: Hostile User-Agent is bounded
@@ -199,7 +229,7 @@ The system MUST emit structured security events on the `security` tracing target
 - `token.revoked`: `user_id`, `token_id`
 - `tokens.revoked_all`: `user_id`, `revoked` (tokens closed)
 
-Only the login events carry a peer address; logout, session and token events do not. `account_ref` is an unsalted truncated SHA-256 of the normalized e-mail: pseudonymization for correlation, NOT anonymization (a low-entropy address stays dictionary-attackable), and it never replaces the raw address in the same line. Events MUST NOT include passwords, raw session or API tokens, token hashes, `Authorization`/`Cookie` headers, request bodies, or unbounded client text. Rejections that identify no owner MUST NOT emit user-attributed events.
+Only the login events carry a client IP address (the resolved client address, not the raw socket peer when a trusted proxy supplies it); logout, session and token events do not. `account_ref` is an unsalted truncated SHA-256 of the normalized e-mail: pseudonymization for correlation, NOT anonymization (a low-entropy address stays dictionary-attackable), and it never replaces the raw address in the same line. Events MUST NOT include passwords, raw session or API tokens, token hashes, `Authorization`/`Cookie` headers, request bodies, or unbounded client text. Rejections that identify no owner MUST NOT emit user-attributed events.
 
 Log availability MUST be accurate: events are written to the process `tracing` log only and are NOT durable — there is no database write, no shipping and no retention here, so a restart/redeploy loses anything the sink has not already shipped. Without a non-blank `RUST_LOG`, the default filter MUST be `error,security=info`, so the `security` target is never silently dropped; any non-blank `RUST_LOG` MUST be honored exactly. `backend/migrations/0017_mcp_audit_log.sql` exists in the repository, but its own header marks it pending owner decision (not applied to production) and it is an MCP tool-audit table, not auth security events, so it is not a durable store for this log even if it were applied.
 

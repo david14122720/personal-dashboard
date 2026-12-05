@@ -12,8 +12,11 @@
 //! The client key comes from the very same derivation the login limiter uses
 //! ([`crate::routes::login::rate_limit_key`]), including its
 //! `LOCAL_PEER_FALLBACK` for a request without connect info (the `oneshot`
-//! harness): `X-Forwarded-For` is honoured only behind a `TRUSTED_PROXIES`
-//! entry and a missing peer address is keyed as `127.0.0.1`.
+//! harness). The forwarded client address is read from the configured
+//! `CLIENT_IP_HEADER` (default `cf-connecting-ip`) or, failing that, from the
+//! right-most untrusted `X-Forwarded-For` element; both are honoured only
+//! behind a `TRUSTED_PROXIES` entry and a missing peer address is keyed as
+//! `127.0.0.1`.
 //!
 //! D6: the state is in-process, which assumes a single replica. The map is
 //! bounded exactly like `auth::rate_limit`'s login buckets: expired windows
@@ -39,7 +42,10 @@ use axum::{
 use serde_json::json;
 
 use crate::{
-    config::{api_rate_limit_per_minute_from_env, TrustedProxy, DEFAULT_API_RATE_LIMIT_PER_MINUTE},
+    config::{
+        api_rate_limit_per_minute_from_env, client_ip_header_from_env, TrustedProxy,
+        DEFAULT_API_RATE_LIMIT_PER_MINUTE, DEFAULT_CLIENT_IP_HEADER,
+    },
     routes::login::rate_limit_key,
 };
 
@@ -68,6 +74,8 @@ struct Inner {
     window: Duration,
     max_keys: usize,
     trusted_proxies: Vec<TrustedProxy>,
+    /// Request header carrying the forwarded client address (round 3, S2).
+    client_ip_header: String,
     clock: Clock,
 }
 
@@ -89,6 +97,8 @@ impl ApiRateLimiter {
             WINDOW,
             MAX_KEYS,
             crate::config::trusted_proxies_from_env().unwrap_or_default(),
+            client_ip_header_from_env()
+                .unwrap_or_else(|_| DEFAULT_CLIENT_IP_HEADER.to_string()),
             Arc::new(Instant::now),
         )
     }
@@ -108,6 +118,7 @@ impl ApiRateLimiter {
         window: Duration,
         max_keys: usize,
         trusted_proxies: Vec<TrustedProxy>,
+        client_ip_header: String,
         clock: Clock,
     ) -> Self {
         Self {
@@ -117,15 +128,22 @@ impl ApiRateLimiter {
                 window,
                 max_keys,
                 trusted_proxies,
+                client_ip_header,
                 clock,
             }),
         }
     }
 
-    /// Trusted proxies whose `X-Forwarded-For` may be honoured when deriving
-    /// the per-IP key (empty means trust nobody).
+    /// Trusted proxies whose forwarded client address may be honoured when
+    /// deriving the per-IP key (empty means trust nobody).
     pub fn trusted_proxies(&self) -> &[TrustedProxy] {
         &self.inner.trusted_proxies
+    }
+
+    /// Header carrying the forwarded client address. It is only read when the
+    /// socket peer is trusted; default `cf-connecting-ip`.
+    pub fn client_ip_header(&self) -> &str {
+        &self.inner.client_ip_header
     }
 
     /// Count one request for `ip`. `Ok(())` while the budget lasts; `Err(retry)`
@@ -165,13 +183,27 @@ impl ApiRateLimiter {
     /// Test-only constructor: explicit budget, window and clock.
     #[cfg(test)]
     pub(crate) fn for_tests(budget: u32, window: Duration, clock: Clock) -> Self {
-        Self::with_parts(budget, window, MAX_KEYS, Vec::new(), clock)
+        Self::with_parts(
+            budget,
+            window,
+            MAX_KEYS,
+            Vec::new(),
+            DEFAULT_CLIENT_IP_HEADER.to_string(),
+            clock,
+        )
     }
 
     /// Test-only constructor with a custom key cap.
     #[cfg(test)]
     fn for_tests_with_cap(budget: u32, window: Duration, max_keys: usize, clock: Clock) -> Self {
-        Self::with_parts(budget, window, max_keys, Vec::new(), clock)
+        Self::with_parts(
+            budget,
+            window,
+            max_keys,
+            Vec::new(),
+            DEFAULT_CLIENT_IP_HEADER.to_string(),
+            clock,
+        )
     }
 
     /// Test-only constructor with an explicit trusted-proxy set (the middleware
@@ -183,7 +215,34 @@ impl ApiRateLimiter {
         clock: Clock,
         trusted: Vec<TrustedProxy>,
     ) -> Self {
-        Self::with_parts(budget, window, MAX_KEYS, trusted, clock)
+        Self::with_parts(
+            budget,
+            window,
+            MAX_KEYS,
+            trusted,
+            DEFAULT_CLIENT_IP_HEADER.to_string(),
+            clock,
+        )
+    }
+
+    /// Test-only constructor with an explicit trusted-proxy set and client-IP
+    /// header name (S2: the configured name must be the one that is read).
+    #[cfg(test)]
+    pub(crate) fn for_tests_with_proxy_policy(
+        budget: u32,
+        window: Duration,
+        clock: Clock,
+        trusted: Vec<TrustedProxy>,
+        client_ip_header: &str,
+    ) -> Self {
+        Self::with_parts(
+            budget,
+            window,
+            MAX_KEYS,
+            trusted,
+            client_ip_header.to_string(),
+            clock,
+        )
     }
 
     /// Test-only snapshot of the tracked keys.
@@ -213,7 +272,12 @@ pub async fn api_rate_limit_middleware(
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|info| info.0);
-    let ip = rate_limit_key(peer, req.headers(), limiter.trusted_proxies());
+    let ip = rate_limit_key(
+        peer,
+        req.headers(),
+        limiter.trusted_proxies(),
+        limiter.client_ip_header(),
+    );
     match limiter.check(ip) {
         Ok(()) => next.run(req).await,
         Err(retry) => {

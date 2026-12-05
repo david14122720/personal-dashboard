@@ -6,7 +6,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::config::{trusted_proxies_from_env, TrustedProxy};
+use crate::config::{
+    client_ip_header_from_env, trusted_proxies_from_env, TrustedProxy,
+    DEFAULT_CLIENT_IP_HEADER,
+};
 use uuid::Uuid;
 
 /// Failure budget per client IP: 10 failures / `WINDOW`.
@@ -125,6 +128,9 @@ pub struct LoginRateLimiter {
     account_pace: Duration,
     account_pace_max: Duration,
     trusted_proxies: Vec<TrustedProxy>,
+    /// Request header carrying the forwarded client address (round 3, S2).
+    /// Read only from a trusted peer; see `routes::login::rate_limit_key`.
+    client_ip_header: String,
 }
 
 /// The maps share one mutex: every request either inspects or
@@ -186,6 +192,8 @@ impl LoginRateLimiter {
             MAX_TOKEN_MINTS,
             TOKEN_MINT_WINDOW,
             trusted_proxies_from_env().unwrap_or_default(),
+            client_ip_header_from_env()
+                .unwrap_or_else(|_| DEFAULT_CLIENT_IP_HEADER.to_string()),
         )
     }
 
@@ -200,6 +208,7 @@ impl LoginRateLimiter {
         max_token_mints: usize,
         token_mint_window: Duration,
         trusted_proxies: Vec<TrustedProxy>,
+        client_ip_header: String,
     ) -> Self {
         Self {
             inner: Mutex::new(LimiterState::default()),
@@ -212,13 +221,20 @@ impl LoginRateLimiter {
             account_pace,
             account_pace_max,
             trusted_proxies,
+            client_ip_header,
         }
     }
 
-    /// Trusted proxies whose `X-Forwarded-For` may be honoured when deriving
-    /// the login rate-limit key (empty means trust nobody).
+    /// Trusted proxies whose forwarded client address may be honoured when
+    /// deriving the login rate-limit key (empty means trust nobody).
     pub fn trusted_proxies(&self) -> &[TrustedProxy] {
         &self.trusted_proxies
+    }
+
+    /// Header carrying the forwarded client address. It is only read when the
+    /// socket peer is trusted; default `cf-connecting-ip`.
+    pub fn client_ip_header(&self) -> &str {
+        &self.client_ip_header
     }
 
     /// Test helper with custom window.
@@ -232,6 +248,7 @@ impl LoginRateLimiter {
             MAX_TOKEN_MINTS,
             TOKEN_MINT_WINDOW,
             Vec::new(),
+            DEFAULT_CLIENT_IP_HEADER.to_string(),
         )
     }
 
@@ -246,6 +263,7 @@ impl LoginRateLimiter {
             MAX_TOKEN_MINTS,
             TOKEN_MINT_WINDOW,
             Vec::new(),
+            DEFAULT_CLIENT_IP_HEADER.to_string(),
         )
     }
 
@@ -265,6 +283,7 @@ impl LoginRateLimiter {
             max_token_mints,
             token_mint_window,
             Vec::new(),
+            DEFAULT_CLIENT_IP_HEADER.to_string(),
         )
     }
 
@@ -280,6 +299,7 @@ impl LoginRateLimiter {
             MAX_TOKEN_MINTS,
             TOKEN_MINT_WINDOW,
             trusted,
+            DEFAULT_CLIENT_IP_HEADER.to_string(),
         )
     }
 
@@ -300,6 +320,7 @@ impl LoginRateLimiter {
             MAX_TOKEN_MINTS,
             TOKEN_MINT_WINDOW,
             trusted,
+            DEFAULT_CLIENT_IP_HEADER.to_string(),
         )
     }
 
