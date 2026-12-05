@@ -230,17 +230,29 @@ export async function logout(): Promise<LogoutResult> {
   return { revoked };
 }
 
+/** How long the session probe (`GET /me`) may take before it is treated as a
+ * failure. A hung request must not park the dashboard placeholder forever, so
+ * the probe aborts itself and resolves false once this bound elapses. */
+export const SESSION_PROBE_TIMEOUT_MS = 8000;
+
 /** Cookie-backed session probe (S5). `GET /me` succeeds only when the
  * `pd_session` cookie resolves to a live session; a 401 already triggers the
  * single-flight login redirect inside `apiFetch`, so callers only need the
  * boolean. A transient failure (network/5xx) resolves false without
- * redirecting. */
+ * redirecting, and so does a probe that outlives `SESSION_PROBE_TIMEOUT_MS`
+ * (S9): the request is aborted and the caller sees a failed probe instead of a
+ * request that never answers. Each call owns its controller, so one timeout
+ * never aborts a later probe. */
 export async function checkSession(): Promise<boolean> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), SESSION_PROBE_TIMEOUT_MS);
   try {
-    await apiGet<unknown>("/me");
+    await apiGet<unknown>("/me", { signal: controller.signal });
     return true;
   } catch {
     return false;
+  } finally {
+    clearTimeout(timer);
   }
 }
 

@@ -320,6 +320,78 @@ describe("checkSession", () => {
     await expect(checkSession()).resolves.toBe(false);
     expect(assign).toHaveBeenCalledWith("/login/");
   });
+
+  // S9: an unbounded probe parked the dashboard placeholder forever whenever
+  // `/me` never answered. The bound is a fake-timer contract, so the test
+  // advances time itself and never waits on the wall clock.
+  it("bounds the probe: a hung /me resolves false once the bound elapses", async () => {
+    vi.useFakeTimers();
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((_input, init) => {
+      return new Promise<Response>((_resolve, reject) => {
+        const signal = init?.signal;
+        const abort = () => reject(new DOMException("Aborted", "AbortError"));
+        if (signal?.aborted) abort();
+        else signal?.addEventListener("abort", abort);
+      });
+    });
+    try {
+      let settled: boolean | undefined;
+      const probe = checkSession().then((value) => {
+        settled = value;
+        return value;
+      });
+
+      // Just under the shortest sane bound the probe is still pending, and it
+      // asked for exactly one `GET /me` — no retry storm while it waits.
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(settled).toBeUndefined();
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+      // Crossing the bound aborts the hung request and settles the probe as a
+      // failure, so the gate can render instead of holding the placeholder.
+      await vi.advanceTimersByTimeAsync(5_002);
+      await expect(probe).resolves.toBe(false);
+
+      expect(fetchSpy).toHaveBeenCalledWith("/api/me", expect.objectContaining({ method: "GET" }));
+      const init = fetchSpy.mock.calls.at(-1)?.[1] as RequestInit | undefined;
+      expect(init?.signal).toBeInstanceOf(AbortSignal);
+      expect(init?.signal?.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the probe bound inside the sane 5-10 s window", async () => {
+    const mod = (await import("./client")) as unknown as {
+      SESSION_PROBE_TIMEOUT_MS?: number;
+    };
+    expect(mod.SESSION_PROBE_TIMEOUT_MS).toBeGreaterThanOrEqual(5_000);
+    expect(mod.SESSION_PROBE_TIMEOUT_MS).toBeLessThanOrEqual(10_000);
+  });
+
+  it("bounds each probe independently: a later probe still succeeds after a timeout", async () => {
+    vi.useFakeTimers();
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((_input, init) => {
+      return new Promise<Response>((_resolve, reject) => {
+        const signal = init?.signal;
+        const abort = () => reject(new DOMException("Aborted", "AbortError"));
+        if (signal?.aborted) abort();
+        else signal?.addEventListener("abort", abort);
+      });
+    });
+    try {
+      const timedOut = checkSession();
+      await vi.advanceTimersByTimeAsync(10_001);
+      await expect(timedOut).resolves.toBe(false);
+    } finally {
+      fetchSpy.mockRestore();
+      vi.useRealTimers();
+    }
+
+    // A module-level controller would leave every later probe aborted forever.
+    await expect(checkSession()).resolves.toBe(true);
+    expect(meCalls).toBe(1);
+  });
 });
 
 describe("logout revocation", () => {

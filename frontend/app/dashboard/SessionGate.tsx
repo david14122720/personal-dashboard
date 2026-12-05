@@ -20,10 +20,13 @@ export default function SessionGate({ children }: { children: React.ReactNode })
 
   useEffect(() => {
     let active = true;
-    // `checkSession` never rejects: it resolves false on 401/network errors.
-    void checkSession().then(() => {
+    // `checkSession` bounds itself and resolves false on 401/network errors; it
+    // is not supposed to reject. Settling on both outcomes keeps the gate from
+    // parking the placeholder forever if it ever does.
+    const settle = () => {
       if (active) setSessionResolved(true);
-    });
+    };
+    void checkSession().then(settle, settle);
     return () => {
       active = false;
     };

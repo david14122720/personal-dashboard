@@ -6,8 +6,11 @@ test.skip(!liveSmoke, "Set E2E_SMOKE_LIVE=1 with a live backend to run smoke spe
 for (const route of [
   "/dashboard/",
   "/dashboard/finance/",
-  "/dashboard/productivity/",
+  "/dashboard/finance/compare/",
   "/dashboard/habitos/",
+  "/dashboard/productivity/",
+  "/dashboard/progreso/",
+  "/dashboard/reportes/",
   "/dashboard/ajustes/",
   "/dashboard/ajustes/tokens/",
   "/dashboard/ajustes/sesiones/",

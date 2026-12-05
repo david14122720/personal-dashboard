@@ -1,20 +1,17 @@
 "use client";
 
-import { useEffect } from "react";
 import AppShell from "@/components/layout/AppShell";
 import HabitsDashboard from "@/components/habits/HabitsDashboard";
-import { checkSession } from "@/lib/api/client";
+import SessionGate from "../SessionGate";
 
 export default function HabitosPage() {
-  useEffect(() => {
-    // S5: the browser session lives in the HttpOnly `pd_session` cookie;
-    // `GET /me` is the only gate, and a 401 redirects to /login/ centrally.
-    void checkSession();
-  }, []);
-
+  // S9: same `pd_session` gate as /dashboard/ — the shell and the habit grid
+  // mount only after `GET /me` answers.
   return (
-    <AppShell>
-      <HabitsDashboard />
-    </AppShell>
+    <SessionGate>
+      <AppShell>
+        <HabitsDashboard />
+      </AppShell>
+    </SessionGate>
   );
 }

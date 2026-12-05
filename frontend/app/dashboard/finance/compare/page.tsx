@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import Link from "next/link";
 import AppShell from "@/components/layout/AppShell";
 import { SectionShell } from "@/components/finance/FinanceSections";
@@ -11,7 +11,7 @@ import CategoryTrendChart, {
 import TrendPeriodSelector from "@/components/finance/TrendPeriodSelector";
 import { deck } from "@/components/ui/deckStyles";
 import { t } from "@/lib/i18n";
-import { checkSession } from "@/lib/api/client";
+import SessionGate from "../../SessionGate";
 import { useAccounts, usePreferences } from "@/lib/api/dashboard";
 import { useCategories, useMovementsRange } from "@/lib/api/finance";
 import { toCategoryOptions, toCategoryTrend, trendRange, type TrendPeriod } from "@/lib/finance/finance";
@@ -33,17 +33,16 @@ const selectClass = deck.filterField;
  * `toCategoryTrend`). Category A is solid and category B is dashed, so line
  * style — not only color — separates the two categories. A Finance sub-route
  * reached only through the chart button — there is intentionally no nav entry.
+ *
+ * S9: the shell is gated on the `pd_session` probe like /dashboard/, so an
+ * anonymous visit never paints the deck. The reads stay in this component (not
+ * in a child of the gate) so the category pickers load while the probe is in
+ * flight — same timing as before the gate, only the paint waits.
  */
 export default function ComparePage() {
   const [first, setFirst] = useState("");
   const [second, setSecond] = useState("");
   const [period, setPeriod] = useState<TrendPeriod>("month");
-
-  useEffect(() => {
-    // S5: the browser session lives in the HttpOnly `pd_session` cookie;
-    // `GET /me` is the only gate, and a 401 redirects to /login/ centrally.
-    void checkSession();
-  }, []);
 
   const prefs = usePreferences();
   const categories = useCategories();
@@ -120,74 +119,76 @@ export default function ComparePage() {
   const showHint = first !== "" && first === second;
 
   return (
-    <AppShell>
-      <div className="mx-auto flex w-full max-w-3xl flex-col gap-6">
-        <header>
-          <h1 className="font-display text-2xl font-semibold tracking-wide">{t("compare.title")}</h1>
-          <p className="mt-1 text-sm text-instrument/70">{t("compare.hint")}</p>
-        </header>
-        <SectionShell title={t("compare.title")} span="">
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <label className="flex flex-col gap-1 text-xs text-instrument/60">
-              {t("compare.selectA")}
-              <select
-                aria-label={t("compare.selectA")}
-                className={selectClass}
-                value={first}
-                onChange={(e) => setFirst(e.target.value)}
-              >
-                <option value="">{t("finance.selectCategory")}</option>
-                {options.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="flex flex-col gap-1 text-xs text-instrument/60">
-              {t("compare.selectB")}
-              <select
-                aria-label={t("compare.selectB")}
-                className={selectClass}
-                value={second}
-                onChange={(e) => setSecond(e.target.value)}
-              >
-                <option value="">{t("finance.selectCategory")}</option>
-                {options.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name}
-                  </option>
-                ))}
-              </select>
-            </label>
+    <SessionGate>
+      <AppShell>
+        <div className="mx-auto flex w-full max-w-3xl flex-col gap-6">
+          <header>
+            <h1 className="font-display text-2xl font-semibold tracking-wide">{t("compare.title")}</h1>
+            <p className="mt-1 text-sm text-instrument/70">{t("compare.hint")}</p>
+          </header>
+          <SectionShell title={t("compare.title")} span="">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <label className="flex flex-col gap-1 text-xs text-instrument/60">
+                {t("compare.selectA")}
+                <select
+                  aria-label={t("compare.selectA")}
+                  className={selectClass}
+                  value={first}
+                  onChange={(e) => setFirst(e.target.value)}
+                >
+                  <option value="">{t("finance.selectCategory")}</option>
+                  {options.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="flex flex-col gap-1 text-xs text-instrument/60">
+                {t("compare.selectB")}
+                <select
+                  aria-label={t("compare.selectB")}
+                  className={selectClass}
+                  value={second}
+                  onChange={(e) => setSecond(e.target.value)}
+                >
+                  <option value="">{t("finance.selectCategory")}</option>
+                  {options.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            <div className="mt-4">
+              <TrendPeriodSelector value={period} onChange={setPeriod} />
+            </div>
+            <div className="mt-4">
+              {showHint ? (
+                <p className="text-xs text-signal">{t("compare.sameHint")}</p>
+              ) : first && second ? (
+                <CategoryTrendChart
+                  data={rows}
+                  series={series}
+                  locale={locale}
+                  currency={currency}
+                />
+              ) : (
+                <p className="text-xs text-instrument/60">{t("finance.chartEmptyHint")}</p>
+              )}
+            </div>
+          </SectionShell>
+          <div>
+            <Link
+              href="/dashboard/finance/"
+              className={deck.headerAction}
+            >
+              {t("compare.backToFinance")}
+            </Link>
           </div>
-          <div className="mt-4">
-            <TrendPeriodSelector value={period} onChange={setPeriod} />
-          </div>
-          <div className="mt-4">
-            {showHint ? (
-              <p className="text-xs text-signal">{t("compare.sameHint")}</p>
-            ) : first && second ? (
-              <CategoryTrendChart
-                data={rows}
-                series={series}
-                locale={locale}
-                currency={currency}
-              />
-            ) : (
-              <p className="text-xs text-instrument/60">{t("finance.chartEmptyHint")}</p>
-            )}
-          </div>
-        </SectionShell>
-        <div>
-          <Link
-            href="/dashboard/finance/"
-            className={deck.headerAction}
-          >
-            {t("compare.backToFinance")}
-          </Link>
         </div>
-      </div>
-    </AppShell>
+      </AppShell>
+    </SessionGate>
   );
 }
