@@ -3,9 +3,12 @@
  * `YYYY-MM-DD` dates — no fetch, no React, no clock reads. Callers pass the
  * user's local "today" explicitly.
  *
- * Date handling mirrors `habitStats.ts`: UTC-midnight parse + `getUTCDay`
- * (0=Sun..6=Sat, the backend `EXTRACT(DOW)` convention).
+ * Date handling mirrors `habitStats.ts`: UTC parse + `getUTCDay`
+ * (0=Sun..6=Sat, the backend `EXTRACT(DOW)` convention), shared through
+ * `dateHelpers.dowOf`.
  */
+
+import { dowOf } from "@/lib/productivity/dateHelpers";
 
 export interface DashHabit {
   id: string;
@@ -66,7 +69,6 @@ const XP_PER_LEVEL = 500;
 
 const ymd = (ms: number): string => new Date(ms).toISOString().slice(0, 10);
 const toMs = (date: string): number => Date.parse(`${date}T00:00:00Z`);
-const dow = (ms: number): number => new Date(ms).getUTCDay();
 const isDone = (status: string): boolean => status === "done";
 const round1 = (value: number): number => Math.round(value * 10) / 10;
 const pctOf = (done: number, expected: number): number =>
@@ -77,7 +79,7 @@ const pairKey = (habitId: string, date: string): string => `${habitId}|${date}`;
 function maskMatches(habit: DashHabit, date: string): boolean {
   const mask = habit.daysOfWeek;
   if (!mask || mask.length === 0) return true;
-  return mask.includes(dow(toMs(date)));
+  return mask.includes(dowOf(date));
 }
 
 function donePairsOf(logs: DashLog[]): Set<string> {
@@ -107,6 +109,51 @@ export function isExpected(habit: DashHabit, date: string, todayYmd: string): bo
   if (habit.startDate && date < habit.startDate) return false;
   if (habit.endDate && date > habit.endDate) return false;
   return maskMatches(habit, date);
+}
+
+/**
+ * Minimal `GET /habits/today` surface the day-status helper needs: the habit
+ * identity and its weekday mask (empty mask = every day).
+ */
+export interface HabitDayRow {
+  habit_id: string;
+  days_of_week?: number[] | null;
+}
+
+/** Minimal `GET /habits/logs` surface the day-status helper needs. */
+export interface HabitDayLog {
+  habit_id: string;
+  log_date: string;
+  status: string;
+}
+
+/** Empty mask = every day; otherwise only the masked weekdays. */
+function scheduledOnDay(row: HabitDayRow, day: string): boolean {
+  const mask = row.days_of_week ?? [];
+  return mask.length === 0 || mask.includes(dowOf(day));
+}
+
+/**
+ * Real state of a `GET /habits/today` row on the Bogotá business day.
+ *
+ * The endpoint anchors `today_status` to the database's UTC `CURRENT_DATE`
+ * (`backend/src/routes/habits.rs`): between 19:00 and midnight Bogotá that is
+ * already the next day, so every habit reads `pending` on a day whose real log
+ * says `done`. The day's own log is the authority and only a missing log falls
+ * back to the schedule (`pending` when the Bogotá day expects the habit,
+ * `skipped` when it does not) — never a fake `done`.
+ *
+ * Shared by the «Hoy» widget and the Progreso screen, which used to keep one
+ * identical copy each.
+ */
+export function habitStatusOnBogotaDay(
+  row: HabitDayRow,
+  day: string,
+  logs: HabitDayLog[],
+): string {
+  const log = logs.find((entry) => entry.habit_id === row.habit_id && entry.log_date === day);
+  if (log) return log.status;
+  return scheduledOnDay(row, day) ? "pending" : "skipped";
 }
 
 /** Expected days of `monthKey` for `habit`: current month capped at `todayYmd`, `[]` for future months. */
@@ -249,7 +296,7 @@ export function weekdayConsistency(
   const expected = [0, 0, 0, 0, 0, 0, 0];
   for (const habit of activeHabits(habits, monthKey, todayYmd)) {
     for (const date of expectedDates(habit, monthKey, todayYmd)) {
-      const index = (dow(toMs(date)) + 6) % 7;
+      const index = (dowOf(date) + 6) % 7;
       expected[index] += 1;
       if (donePairs.has(pairKey(habit.id, date))) done[index] += 1;
     }

@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import DashboardHome from "@/components/containers/DashboardHome";
-import { statusOnBogotaDay } from "@/components/dashboard/widgets/TodayHabits";
+import { habitStatusOnBogotaDay } from "@/lib/productivity/habitDashboard";
 import { formatMovementDate, todayInBogota } from "@/lib/finance/finance";
 // S-H: pending-debts retired, goal-progress metas-only.
 // 2026-10-03 consolidation: net-worth strip KPI and active-subs widget retired, 4-widget default.
@@ -285,7 +285,7 @@ describe("Hoy card: UTC/Bogotá boundary (T8d)", () => {
   /** 00:09 UTC on the 12th = 19:09 on the 11th in America/Bogota. */
   const bogotaBoundary = new Date("2026-10-12T00:09:00Z");
 
-  it("statusOnBogotaDay: the day's log wins; only a missing log falls back to the schedule", () => {
+  it("habitStatusOnBogotaDay: the day's log wins; only a missing log falls back to the schedule", () => {
     const row = {
       habit_id: "h1",
       name: "Correr",
@@ -295,13 +295,13 @@ describe("Hoy card: UTC/Bogotá boundary (T8d)", () => {
       today_status: "pending",
     };
     expect(
-      statusOnBogotaDay(row, "2026-10-11", [
+      habitStatusOnBogotaDay(row, "2026-10-11", [
         { habit_id: "h1", log_date: "2026-10-11", status: "done" },
       ]),
     ).toBe("done");
-    expect(statusOnBogotaDay(row, "2026-10-11", [])).toBe("pending");
+    expect(habitStatusOnBogotaDay(row, "2026-10-11", [])).toBe("pending");
     // 2026-10-12 is a Monday; a Sunday-only mask does not expect it.
-    expect(statusOnBogotaDay({ ...row, days_of_week: [0] }, "2026-10-12", [])).toBe("skipped");
+    expect(habitStatusOnBogotaDay({ ...row, days_of_week: [0] }, "2026-10-12", [])).toBe("skipped");
   });
 
   it("renders the real 5 de 5 registrados when the API says pending and the Bogotá log says done", async () => {

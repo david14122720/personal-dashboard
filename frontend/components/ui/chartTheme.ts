@@ -50,9 +50,6 @@ export const chartDeckFrameClass = [
   "[&_.recharts-line:first-of-type_.recharts-line-curve]:drop-shadow-[0_0_8px_rgba(56,189,248,0.5)]",
 ].join(" ");
 
-/** Multi-series palette for habit evolution/compare (max 4, token-driven, no hex). */
-export const EVOLUTION_SERIES_TOKENS = ["--color-flow", "--color-signal", "--color-alert", "--color-violet"] as const;
-
 /** Category pie palette (token-driven, no hex). Deterministic order so the
  * legend is stable; cycles when a period has more categories than tokens. */
 export const CATEGORY_PIE_TOKENS = [

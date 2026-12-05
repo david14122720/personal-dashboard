@@ -7,6 +7,7 @@ import {
   currentStreakDays,
   expectedDates,
   findMilestone,
+  habitStatusOnBogotaDay,
   isExpected,
   levelForXp,
   longestStreak,
@@ -19,6 +20,8 @@ import {
   xpForLogs,
   type DashHabit,
   type DashLog,
+  type HabitDayLog,
+  type HabitDayRow,
 } from "@/lib/productivity/habitDashboard";
 
 const TODAY = "2026-09-24"; // Thursday
@@ -335,5 +338,41 @@ describe("habitDashboard empty inputs", () => {
     const week = weekdayConsistency([habit({ id: "h", startDate: "2026-09-01" })], noLogs, "2026-09", TODAY);
     expect(week.values.every(Number.isFinite)).toBe(true);
     expect(Number.isFinite(week.avg)).toBe(true);
+  });
+});
+
+describe("habitDashboard day status on the Bogotá business day", () => {
+  const DAY = "2026-10-11"; // Sunday
+  const everyDay: HabitDayRow = { habit_id: "h1", days_of_week: [] };
+  const log = (over: Partial<HabitDayLog>): HabitDayLog => ({
+    habit_id: "h1",
+    log_date: DAY,
+    status: "done",
+    ...over,
+  });
+
+  it("el log del día manda, incluso cuando la máscara no espera ese día", () => {
+    expect(habitStatusOnBogotaDay(everyDay, DAY, [log({})])).toBe("done");
+    expect(
+      habitStatusOnBogotaDay({ habit_id: "h1", days_of_week: [1] }, DAY, [log({})]),
+    ).toBe("done");
+    expect(habitStatusOnBogotaDay(everyDay, DAY, [log({ status: "skipped" })])).toBe("skipped");
+  });
+
+  it("ignora el log de otro hábito o de otro día y cae al calendario", () => {
+    expect(habitStatusOnBogotaDay(everyDay, DAY, [log({ habit_id: "h2" })])).toBe("pending");
+    expect(habitStatusOnBogotaDay(everyDay, DAY, [log({ log_date: "2026-10-10" })])).toBe("pending");
+  });
+
+  it("sin log: máscara vacía o nula espera todos los días (pending)", () => {
+    expect(habitStatusOnBogotaDay(everyDay, DAY, [])).toBe("pending");
+    expect(habitStatusOnBogotaDay({ habit_id: "h1", days_of_week: null }, DAY, [])).toBe("pending");
+  });
+
+  it("sin log: la máscara decide según el DOW del día (convención 0 = domingo)", () => {
+    const sundays: HabitDayRow = { habit_id: "h1", days_of_week: [0] };
+    expect(habitStatusOnBogotaDay(sundays, DAY, [])).toBe("pending");
+    expect(habitStatusOnBogotaDay(sundays, "2026-10-12", [])).toBe("skipped");
+    expect(habitStatusOnBogotaDay({ habit_id: "h1", days_of_week: [1, 3] }, "2026-10-12", [])).toBe("pending");
   });
 });

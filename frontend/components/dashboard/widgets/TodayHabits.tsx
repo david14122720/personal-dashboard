@@ -7,10 +7,11 @@ import { SectionError, SectionSkeleton } from "@/components/dashboard/SectionSta
 import { VerifiedIcon } from "@/components/dashboard/icons";
 import { deck } from "@/components/ui/deckStyles";
 import { apiGet } from "@/lib/api/client";
-import { useHabitsToday, type HabitTodayWire } from "@/lib/api/dashboard";
+import { useHabitsToday } from "@/lib/api/dashboard";
 import { HABITS_TODAY_KEY, isEndpointKey } from "@/lib/api/keys";
 import type { HabitLogWire } from "@/lib/api/productivity";
 import { todayInBogota } from "@/lib/finance/finance";
+import { habitStatusOnBogotaDay } from "@/lib/productivity/habitDashboard";
 import { t, type EsKey } from "@/lib/i18n";
 
 /** Streak heat of the prototype: cold at 0, warm at 1-2 days, hot from 3. */
@@ -28,40 +29,6 @@ const STATUS_KEY: Record<string, EsKey> = {
 /** Row status while the Bogotá day's logs have not answered (or failed): the
  * row says the state is unregistered instead of claiming `pending`. */
 const UNKNOWN_STATUS = "unknown";
-
-/** Weekday of a `YYYY-MM-DD` calendar day (0 = Sunday, the Postgres
- * `EXTRACT(DOW)` convention used by the backend mask and by
- * `habitDashboard.isExpected`). */
-function dowOf(day: string): number {
-  return new Date(`${day}T12:00:00Z`).getUTCDay();
-}
-
-/** Same mask convention as `habitDashboard.isExpected`: empty mask = every day. */
-function scheduledOn(row: HabitTodayWire, day: string): boolean {
-  const mask = row.days_of_week ?? [];
-  return mask.length === 0 || mask.includes(dowOf(day));
-}
-
-/**
- * Real state of a `GET /habits/today` row on the Bogotá business day.
- *
- * The endpoint anchors `today_status` to the database's UTC `CURRENT_DATE`
- * (`backend/src/routes/habits.rs`): between 19:00 and midnight Bogotá that is
- * already the next day, so every habit reads `pending` on a day whose real log
- * says `done`. The day's own log is the authority and only a missing log falls
- * back to the schedule (`pending` when the Bogotá day expects the habit,
- * `skipped` when it does not) — never a fake `done`. Exported for the boundary
- * regression test.
- */
-export function statusOnBogotaDay(
-  row: HabitTodayWire,
-  day: string,
-  logs: HabitLogWire[],
-): string {
-  const log = logs.find((entry) => entry.habit_id === row.habit_id && entry.log_date === day);
-  if (log) return log.status;
-  return scheduledOn(row, day) ? "pending" : "skipped";
-}
 
 /** The day's log read: the answer, plus the two non-answers kept apart. */
 interface DayLogsState {
@@ -132,7 +99,7 @@ export default function TodayHabits({ className }: { className?: string }) {
   const rows = habits.data ?? [];
   const dayRows = rows.map((row) => ({
     ...row,
-    today_status: logs === undefined ? UNKNOWN_STATUS : statusOnBogotaDay(row, day, logs),
+    today_status: logs === undefined ? UNKNOWN_STATUS : habitStatusOnBogotaDay(row, day, logs),
   }));
   // Only the habits the day schedules belong in the denominator: an unscheduled
   // habit is not "0 of N due today".

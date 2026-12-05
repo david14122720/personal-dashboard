@@ -14,6 +14,8 @@ import {
 } from "@/lib/api/dashboard";
 import { GOALS_KEY, HABITS_TODAY_KEY, habitsHistoryKey, useHabitsHistory, useHabitsToday } from "@/lib/api/productivity";
 import { toEventRange, todayInBogota } from "@/lib/finance/finance";
+import { inRange } from "@/lib/productivity/dateHelpers";
+import { habitStatusOnBogotaDay } from "@/lib/productivity/habitDashboard";
 import { aggregateEvolution, habitStats } from "@/lib/productivity/habitStats";
 import { scoreByArea, type AreaKey } from "@/lib/productivity/scoreByArea";
 import { formatMoney, toNumber } from "@/lib/api/money";
@@ -123,39 +125,6 @@ const AREA_LABEL: Record<AreaKey, string> = {
   finance: t("progress.score.finance"), habits: t("progress.score.habits"),
   goals: t("progress.score.goals"), productivity: t("progress.score.productivity"),
 };
-
-const inRange = (day: string | null | undefined, from: string, to: string): boolean => {
-  if (!day) return false;
-  const date = day.slice(0, 10);
-  return date >= from && date <= to;
-};
-
-/** Weekday of a `YYYY-MM-DD` calendar day (0 = Sunday, the Postgres
- * `EXTRACT(DOW)` convention the real `days_of_week` masks use). */
-function dowOf(day: string): number {
-  return new Date(`${day}T12:00:00Z`).getUTCDay();
-}
-
-/**
- * Real state of a `GET /habits/today` row on the Bogotá business day.
- *
- * `today_status` is anchored to the database's UTC `CURRENT_DATE`; between
- * 19:00 and midnight Bogotá that is already the next day, so every habit reads
- * `pending` on a day whose real log says `done`. The day's own log is the
- * authority and only a missing log falls back to the schedule (`pending` when
- * the Bogotá day expects the habit, `skipped` when it does not), never a fake
- * `done`. Mirrors `statusOnBogotaDay` in the «Hoy» widget.
- */
-export function habitStatusOnBogotaDay(
-  row: { habit_id: string; days_of_week?: number[] | null },
-  day: string,
-  logs: Array<{ habit_id: string; log_date: string; status: string }>,
-): string {
-  const log = logs.find((entry) => entry.habit_id === row.habit_id && entry.log_date === day);
-  if (log) return log.status;
-  const mask = row.days_of_week ?? [];
-  return mask.length === 0 || mask.includes(dowOf(day)) ? "pending" : "skipped";
-}
 
 export default function ProgressScreens({ now }: { now?: Date }) {
   const ref = now ?? new Date();

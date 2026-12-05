@@ -24,6 +24,7 @@ import {
 import { GOALS_KEY, HABITS_TODAY_KEY, habitsHistoryKey, useHabitsHistory, useHabitsToday } from "@/lib/api/productivity";
 import { SUBSCRIPTIONS_KEY } from "@/lib/api/keys";
 import { habitStats } from "@/lib/productivity/habitStats";
+import { inRange } from "@/lib/productivity/dateHelpers";
 import { formatMoney, toNumber } from "@/lib/api/money";
 import {
   toFinanceSnapshot,
@@ -245,12 +246,6 @@ function GoalsBlock({ range }: { range: Range }) {
   );
 }
 
-function inRange(day: string | null | undefined, range: { from: string; to: string }): boolean {
-  if (!day) return false;
-  const date = day.slice(0, 10);
-  return date >= range.from && date <= range.to;
-}
-
 /**
  * Solape real de un evento con el período: el servidor devuelve `starts_at < to`
  * AND `ends_at > from`, así que un evento multi-día que empieza antes del rango
@@ -273,7 +268,7 @@ function ActivityBlock({ range }: { range: Range }) {
   const eventRange = range ? toEventRange(range) : null;
   const events = useDashboardEvents(eventRange?.from ?? null, eventRange?.to ?? null, range !== null);
   const doneTasks = (tasks.data ?? []).filter(
-    (task) => range && inRange((task as { completed_at?: string | null }).completed_at, range),
+    (task) => range && inRange((task as { completed_at?: string | null }).completed_at, range.from, range.to),
   );
   const periodEvents = (events.data ?? []).filter(
     (event) => range && overlapsRange(event.starts_at, event.ends_at, range),

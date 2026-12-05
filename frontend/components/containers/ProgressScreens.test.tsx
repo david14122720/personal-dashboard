@@ -3,8 +3,9 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
 import { SWRConfig } from "swr";
-import ProgressScreens, { habitStatusOnBogotaDay } from "@/components/containers/ProgressScreens";
+import ProgressScreens from "@/components/containers/ProgressScreens";
 import { todayInBogota } from "@/lib/finance/finance";
+import { habitStatusOnBogotaDay } from "@/lib/productivity/habitDashboard";
 
 process.env.NEXT_PUBLIC_API_URL = "http://test.local/api";
 
