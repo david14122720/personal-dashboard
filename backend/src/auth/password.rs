@@ -14,9 +14,12 @@ pub const DUMMY_PASSWORD_HASH: &str =
 
 #[cfg(test)]
 thread_local! {
-    /// Per-thread count of Argon2 verifications, so login tests can prove
-    /// exactly one verification per syntactically valid attempt without
-    /// racing parallel tests.
+    /// Per-thread count of Argon2 verifications. A synchronous
+    /// [`verify_password`] call is credited to the thread that executed it; a
+    /// [`verify_password_blocking`] call is credited to the thread that
+    /// dispatched it once the blocking task completed, so login tests can
+    /// prove exactly one verification per syntactically valid attempt while
+    /// parallel tests never observe each other's counts.
     static VERIFY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -28,6 +31,12 @@ pub(crate) fn reset_verify_count() {
 #[cfg(test)]
 pub(crate) fn verify_count() -> usize {
     VERIFY_CALLS.with(|calls| calls.get())
+}
+
+/// Credit one completed verification to the calling thread (test builds only).
+#[cfg(test)]
+fn credit_completed_verification() {
+    VERIFY_CALLS.with(|calls| calls.set(calls.get() + 1));
 }
 
 /// Argon2id parameters per design decision 4: m=19456, t=2, p=1
@@ -65,6 +74,47 @@ pub fn verify_password(password: &str, hash: &str) -> bool {
     argon2_instance()
         .verify_password(password.as_bytes(), &parsed)
         .is_ok()
+}
+
+/// Verify a plaintext password against a stored PHC hash on a blocking thread
+/// (round 3, S4).
+///
+/// Argon2id at the production parameters is a deliberate CPU/memory cost, so
+/// executing it on an async worker parks the runtime behind every login. The
+/// hash moves to the blocking pool here while every surrounding guarantee
+/// stays: the closure calls [`verify_password`] exactly once (one verification
+/// per syntactically valid attempt, against the stored or the dummy hash), and
+/// the caller keeps its admission guard in scope across this await, so the
+/// per-account slot and `MAX_CONCURRENT_LOGINS` still bound concurrent Argon2
+/// work.
+///
+/// A panicking or cancelled blocking task verified nothing and can never
+/// authenticate anyone: the answer is `false`, never an accidental success.
+pub async fn verify_password_blocking(password: String, hash: String) -> bool {
+    let verified = match tokio::task::spawn_blocking(move || verify_password(&password, &hash)).await
+    {
+        Ok(verified) => verified,
+        // Fail-closed: no verification happened, so no credential decision.
+        Err(_) => return false,
+    };
+    // Test-only accounting: the verification executed on a blocking thread, so
+    // credit it to the thread that dispatched it and keep the A3 invariant
+    // observable from the login handler's caller.
+    #[cfg(test)]
+    credit_completed_verification();
+    verified
+}
+
+/// Hash a plaintext password on a blocking thread (round 3, S4).
+///
+/// The `--create-user` provisioning path runs inside `#[tokio::main]`, so the
+/// same reasoning applies to hashing: it must not hold an async worker for the
+/// whole Argon2 cost. The error is rendered for the CLI, which exits non-zero.
+pub async fn hash_password_blocking(password: String) -> Result<String, String> {
+    match tokio::task::spawn_blocking(move || hash_password(&password)).await {
+        Ok(hash) => hash.map_err(|err| err.to_string()),
+        Err(err) => Err(err.to_string()),
+    }
 }
 
 #[cfg(test)]
@@ -129,5 +179,81 @@ mod tests {
         assert_eq!(verify_count(), 3, "a wrong password verifies exactly once");
         assert!(!verify_password("anything", DUMMY_PASSWORD_HASH));
         assert_eq!(verify_count(), 4, "the dummy hash verifies exactly once");
+    }
+
+    // -- S4 (round 3): the blocking seam the login handler verifies through --
+
+    /// The wrapper is the only verification seam the login path uses, so it
+    /// must preserve the A3 invariant: exactly one Argon2 verification per
+    /// attempt, on every branch (stored hash, dummy hash, unparseable hash),
+    /// and the count must be visible to the thread that dispatched it.
+    #[tokio::test]
+    async fn blocking_wrapper_verifies_exactly_once_per_attempt() {
+        let hash = hash_password("secret").expect("hash");
+
+        reset_verify_count();
+        assert!(verify_password_blocking("secret".into(), hash.clone()).await);
+        assert_eq!(verify_count(), 1, "a correct password verifies exactly once");
+
+        assert!(!verify_password_blocking("wrong".into(), hash).await);
+        assert_eq!(verify_count(), 2, "a wrong password verifies exactly once");
+
+        assert!(!verify_password_blocking("anything".into(), DUMMY_PASSWORD_HASH.into()).await);
+        assert_eq!(verify_count(), 3, "the dummy hash verifies exactly once");
+
+        assert!(!verify_password_blocking("anything".into(), "not-a-valid-hash".into()).await);
+        assert_eq!(
+            verify_count(),
+            4,
+            "an unparseable stored hash still pays exactly one dummy verification"
+        );
+    }
+
+    /// S4: Argon2 must not run on the async worker. Polling the wrapper once, by
+    /// hand, must leave the verification *pending* — proof that the first poll
+    /// did not execute the hash on this thread — and completing it must still
+    /// verify exactly once.
+    ///
+    /// This is deterministic (no timing): an inline implementation returns
+    /// `Ready` from that first poll because the hash already ran, which is
+    /// exactly what used to happen inside the request handler.
+    #[tokio::test(flavor = "current_thread")]
+    async fn verification_does_not_run_on_the_async_worker() {
+        let password = "correct horse battery staple".to_string();
+        let hash = hash_password(&password).expect("hash");
+
+        reset_verify_count();
+        let mut verification = Box::pin(verify_password_blocking(password, hash));
+        let waker = std::task::Waker::noop();
+        let mut context = std::task::Context::from_waker(waker);
+        let first_poll = std::future::Future::poll(verification.as_mut(), &mut context);
+        assert!(
+            matches!(first_poll, std::task::Poll::Pending),
+            "the first poll already finished: Argon2 ran on the async worker instead of a \
+             blocking thread"
+        );
+        assert_eq!(
+            verify_count(),
+            0,
+            "no verification may complete inside the first poll of the wrapper"
+        );
+
+        assert!(verification.await, "the blocking verification must still succeed");
+        assert_eq!(
+            verify_count(),
+            1,
+            "the detached verification must complete exactly once"
+        );
+    }
+
+    /// `--create-user` hashing runs inside the async `main`, so it must use
+    /// the same blocking seam; the helper still returns a usable PHC hash.
+    #[tokio::test]
+    async fn hash_password_blocking_round_trips() {
+        let hash = hash_password_blocking("provisioned-password".into())
+            .await
+            .expect("hashing a password must succeed");
+        assert!(hash.starts_with("$argon2id$"), "got {hash}");
+        assert!(verify_password("provisioned-password", &hash));
     }
 }

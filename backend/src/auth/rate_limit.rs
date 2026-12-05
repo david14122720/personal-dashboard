@@ -652,6 +652,36 @@ impl LoginRateLimiter {
             .map_or(0, |entry| entry.failures.len())
     }
 
+    /// Admitted verifications not yet resolved, across all accounts (S4
+    /// round 3). The login handler must leave this at zero on every exit path,
+    /// including the ones that leave through an error after awaiting the
+    /// blocking verification.
+    #[allow(dead_code)]
+    #[cfg(test)]
+    pub(crate) fn in_flight(&self) -> usize {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).in_flight
+    }
+
+    /// Admitted verifications for one account, so a test can prove the
+    /// per-account slot is held across the handler's awaits.
+    #[allow(dead_code)]
+    #[cfg(test)]
+    pub(crate) fn account_in_flight(&self, account: &str) -> usize {
+        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .by_account
+            .get(&Self::normalize_account(account))
+            .map_or(0, |entry| entry.in_flight)
+    }
+
+    /// The process-wide verification cap, exposed so tests never hard-code a
+    /// second copy of the production policy number.
+    #[allow(dead_code)]
+    #[cfg(test)]
+    pub(crate) fn max_concurrent_logins() -> usize {
+        MAX_CONCURRENT_LOGINS
+    }
+
     #[allow(dead_code)]
     #[cfg(test)]
     pub(crate) fn count_token_mints(&self, user_id: Uuid) -> usize {

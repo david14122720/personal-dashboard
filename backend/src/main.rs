@@ -521,10 +521,15 @@ async fn main() {
                 }
             }
         };
-        let hash = auth::password::hash_password(&password).unwrap_or_else(|e| {
-            eprintln!("hash error: {e}");
-            std::process::exit(1);
-        });
+        // S4 (round 3): Argon2 hashing runs on a blocking thread, so the
+        // async `#[tokio::main]` worker is never parked for the whole hash
+        // while this one-shot CLI path waits.
+        let hash = auth::password::hash_password_blocking(password)
+            .await
+            .unwrap_or_else(|e| {
+                eprintln!("hash error: {e}");
+                std::process::exit(1);
+            });
         // Insert user + default preferences
         let res = sqlx::query(
             "INSERT INTO users (email, password_hash, display_name) VALUES ($1,$2,$3) RETURNING id",

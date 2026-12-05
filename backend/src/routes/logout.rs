@@ -1,7 +1,7 @@
 use axum::{
     extract::State,
-    http::{header, HeaderMap, StatusCode},
-    response::IntoResponse,
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
 };
 
 use crate::{
@@ -10,11 +10,52 @@ use crate::{
     state::AppState,
 };
 
+/// Attach the cookie deletion to an already-built response.
+fn with_cleared_cookie(mut response: Response, cookie: HeaderValue) -> Response {
+    response.headers_mut().insert(header::SET_COOKIE, cookie);
+    response
+}
+
+/// The one 401 logout returns: the shared `AppError::Auth` status and body,
+/// plus the session-cookie deletion so a rejected client still sheds the
+/// credential it can no longer use.
+fn unauthorized_with_cleared_cookie(cookie: HeaderValue) -> Response {
+    with_cleared_cookie(AppError::Auth.into_response(), cookie)
+}
+
+/// A 500 that still sheds the browser credential: the revoke could not be
+/// confirmed, but the client asked to log out and must not keep presenting a
+/// token this process can no longer act on.
+fn internal_error_with_cleared_cookie(cookie: HeaderValue) -> Response {
+    with_cleared_cookie(AppError::Internal.into_response(), cookie)
+}
+
 pub async fn logout_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<impl IntoResponse, AppError> {
-    let token = middleware::extract_bearer(&headers).ok_or(AppError::Auth)?;
+) -> Response {
+    // S5 (round 3): every answer this handler can produce carries the cookie
+    // deletion, including the generic 401s that used to return before
+    // `Set-Cookie` was written (a deactivated user would otherwise keep a
+    // cookie the server rejects forever). The clear is computed before any
+    // work, so no early return can skip it — not even an internal error. A
+    // revoke that could not be confirmed leaves the session row to expire (or
+    // to be revoked elsewhere), while the browser stops presenting the token.
+    //
+    // Round 3 (S3): the name follows the same mode as login
+    // (`__Host-pd_session` by default, `pd_session` under the LAN opt-out), so
+    // the clear always targets the cookie the browser actually stores. An
+    // unreadable cookie mode fails closed to the Secure default, the same way
+    // every other consumer does.
+    let cleared_cookie = middleware::session_cookie_header(
+        "",
+        0,
+        crate::config::cookie_secure_from_env().unwrap_or(true),
+    );
+
+    let Some(token) = middleware::extract_bearer(&headers) else {
+        return unauthorized_with_cleared_cookie(cleared_cookie);
+    };
     let hash = middleware::bearer_hash(&token);
 
     // A4: the revoking UPDATE requires an active owner, so a deactivated
@@ -24,7 +65,7 @@ pub async fn logout_handler(
     // S3: the `RETURNING user_id` clause attributes the audit event to the
     // owner on the happy path without a second query; the token itself never
     // leaves this function.
-    let revoked_user: Option<uuid::Uuid> = sqlx::query_scalar(
+    let revoked_user: Option<uuid::Uuid> = match sqlx::query_scalar(
         "UPDATE sessions s SET revoked_at = now() \
          WHERE s.token_hash = $1 AND s.revoked_at IS NULL AND s.expires_at > now() \
            AND EXISTS (SELECT 1 FROM users u WHERE u.id = s.user_id AND u.is_active) \
@@ -33,44 +74,40 @@ pub async fn logout_handler(
     .bind(&hash)
     .fetch_optional(&state.pool)
     .await
-    .map_err(|_| AppError::Internal)?;
+    {
+        Ok(revoked_user) => revoked_user,
+        Err(_) => return internal_error_with_cleared_cookie(cleared_cookie),
+    };
 
-    match revoked_user {
-        Some(user_id) => security_events::logout(user_id, true),
-        None => {
-            // Check if an active-owner session exists at all -> 401 generic,
-            // else treat as success (idempotent but spec says revoke).
-            let existing: Option<uuid::Uuid> = sqlx::query_scalar(
-                "SELECT s.user_id FROM sessions s JOIN users u ON u.id = s.user_id \
-                 WHERE s.token_hash = $1 AND u.is_active",
-            )
-            .bind(&hash)
-            .fetch_optional(&state.pool)
-            .await
-            .map_err(|_| AppError::Internal)?;
-            match existing {
-                // The session was already revoked or expired: still a real
-                // logout of a real owner, so it is recorded as such.
-                Some(user_id) => security_events::logout(user_id, false),
-                // An unattributed rejection is not an audit fact about a user.
-                None => return Err(AppError::Auth),
-            }
+    if let Some(user_id) = revoked_user {
+        security_events::logout(user_id, true);
+    } else {
+        // Check if an active-owner session exists at all -> 401 generic,
+        // else treat as success (idempotent but spec says revoke).
+        let existing: Option<uuid::Uuid> = match sqlx::query_scalar(
+            "SELECT s.user_id FROM sessions s JOIN users u ON u.id = s.user_id \
+             WHERE s.token_hash = $1 AND u.is_active",
+        )
+        .bind(&hash)
+        .fetch_optional(&state.pool)
+        .await
+        {
+            Ok(existing) => existing,
+            Err(_) => return internal_error_with_cleared_cookie(cleared_cookie),
+        };
+        match existing {
+            // The session was already revoked or expired: still a real
+            // logout of a real owner, so it is recorded as such.
+            Some(user_id) => security_events::logout(user_id, false),
+            // An unattributed rejection is not an audit fact about a user.
+            None => return unauthorized_with_cleared_cookie(cleared_cookie),
         }
     }
+
     // S5 (D3): the browser credential is the cookie, so logout clears it with
     // the same attributes it was set with (Max-Age=0). The session row is
-    // already revoked above; clearing without a successful revoke would hide
-    // a live session behind a deleted cookie, so it is only done here.
-    // Round 3 (S3): the name follows the same mode as login
-    // (`__Host-pd_session` by default, `pd_session` under the LAN opt-out), so
-    // the clear always targets the cookie the browser actually stores.
-    let secure = crate::config::cookie_secure_from_env().map_err(|_| AppError::Internal)?;
-    let mut response_headers = HeaderMap::new();
-    response_headers.insert(
-        header::SET_COOKIE,
-        middleware::session_cookie_header("", 0, secure),
-    );
-    Ok((response_headers, StatusCode::NO_CONTENT))
+    // revoked (or was already dead) at this point.
+    with_cleared_cookie(StatusCode::NO_CONTENT.into_response(), cleared_cookie)
 }
 
 #[cfg(test)]
@@ -147,18 +184,25 @@ mod tests {
     }
 
     #[tokio::test]
+    // The cookie mode is process-wide, so the env lock must span the handler
+    // call; holding a std guard across an await only waits for the other
+    // cookie tests, it never deadlocks this single-threaded runtime.
+    #[allow(clippy::await_holding_lock)]
     async fn deactivated_user_logout_is_401_and_revokes_nothing() {
         let Some(pool) = test_pool() else {
             eprintln!("SKIP deactivated_user_logout_is_401_and_revokes_nothing: no DATABASE_URL");
             return;
         };
+        // Pin the Secure default so the assertion below names the cookie the
+        // default mode sets (`__Host-pd_session`), never the LAN opt-out one.
+        let _guard = crate::config::cookie_env_test_lock();
+        let _env = crate::config::CookieSecureEnv::set(Some("true"));
         let (user_id, raw) = seed_user_and_session(&pool, false).await;
-        let err = match logout_handler(State(state(pool.clone())), headers(&raw)).await {
-            Ok(_) => panic!("a deactivated user's logout must be 401"),
-            Err(err) => err,
-        };
+        let res = logout_handler(State(state(pool.clone())), headers(&raw))
+            .await
+            .into_response();
         assert_eq!(
-            err.into_response().status(),
+            res.status(),
             StatusCode::UNAUTHORIZED,
             "logout must use the same 401 envelope as every authed route"
         );
@@ -166,6 +210,7 @@ mod tests {
             !session_revoked(&pool, &raw).await,
             "a deactivated user's logout must not revoke the session row"
         );
+        assert_cleared_cookie(&set_cookie(&res));
         cleanup(&pool, user_id).await;
     }
 
@@ -177,8 +222,7 @@ mod tests {
         };
         let (user_id, raw) = seed_user_and_session(&pool, true).await;
         let res = logout_handler(State(state(pool.clone())), headers(&raw))
-            .await
-            .expect("an active session must log out");
+            .await;
         assert_eq!(res.into_response().status(), StatusCode::NO_CONTENT);
         assert!(session_revoked(&pool, &raw).await);
         cleanup(&pool, user_id).await;
@@ -227,7 +271,6 @@ mod tests {
         let (user_id, raw) = seed_user_and_session(&pool, true).await;
         let res = logout_handler(State(state(pool.clone())), headers(&raw))
             .await
-            .expect("an active session must log out")
             .into_response();
         assert_eq!(res.status(), StatusCode::NO_CONTENT);
         assert_cleared_cookie(&set_cookie(&res));
@@ -248,7 +291,6 @@ mod tests {
         );
         let res = logout_handler(State(state(pool.clone())), cookie_headers)
             .await
-            .expect("a cookie session must log out")
             .into_response();
         assert_eq!(res.status(), StatusCode::NO_CONTENT);
         assert!(
@@ -282,7 +324,6 @@ mod tests {
         );
         let res = logout_handler(State(state(pool.clone())), cookie_headers)
             .await
-            .expect("a LAN cookie session must log out")
             .into_response();
         assert_eq!(res.status(), StatusCode::NO_CONTENT);
         let cookie = set_cookie(&res);
@@ -311,11 +352,9 @@ mod tests {
         };
         let (user_id, raw) = seed_user_and_session(&pool, true).await;
         let _ = logout_handler(State(state(pool.clone())), headers(&raw))
-            .await
-            .expect("first logout");
+            .await;
         let res = logout_handler(State(state(pool.clone())), headers(&raw))
-            .await
-            .expect("second logout stays idempotent");
+            .await;
         assert_eq!(res.into_response().status(), StatusCode::NO_CONTENT);
         cleanup(&pool, user_id).await;
     }
@@ -331,18 +370,78 @@ mod tests {
         }
     }
 
+    /// A pool that can never connect, with a short acquire timeout so the
+    /// internal-error path fails fast instead of waiting the 30s default.
+    fn unreachable_state() -> AppState {
+        AppState {
+            pool: sqlx::postgres::PgPoolOptions::new()
+                .acquire_timeout(std::time::Duration::from_millis(100))
+                .connect_lazy("postgres://localhost:1/unused")
+                .expect("lazy pool construction must succeed"),
+            session_ttl_hours: 24,
+            rate_limiter: std::sync::Arc::new(LoginRateLimiter::new()),
+        }
+    }
+
     #[tokio::test]
     async fn logout_without_a_credential_emits_no_event() {
         crate::auth::security_events::clear_events();
-        let err = match logout_handler(State(lazy_state()), HeaderMap::new()).await {
-            Ok(_) => panic!("no credential must be 401"),
-            Err(err) => err,
-        };
-        assert_eq!(err.into_response().status(), StatusCode::UNAUTHORIZED);
+        let res = logout_handler(State(lazy_state()), HeaderMap::new())
+            .await
+            .into_response();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
         assert!(
             crate::auth::security_events::take_events().is_empty(),
             "an unattributed request must not fabricate an audit event"
         );
+    }
+
+    /// S5 (round 3): every 401 this handler can return must still delete the
+    /// browser credential, otherwise a deactivated or expired client keeps a
+    /// cookie it can never shed. The status and the body envelope stay the
+    /// generic `AppError::Auth` answer.
+    #[tokio::test]
+    // The cookie mode is process-wide, so the env lock must span the handler
+    // call; this test runs on a single-threaded runtime, where holding a std
+    // guard across an await cannot deadlock the worker.
+    #[allow(clippy::await_holding_lock)]
+    async fn logout_without_a_credential_still_clears_the_session_cookie() {
+        let _guard = crate::config::cookie_env_test_lock();
+        let _env = crate::config::CookieSecureEnv::set(Some("true"));
+        let res = logout_handler(State(lazy_state()), HeaderMap::new())
+            .await
+            .into_response();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert_cleared_cookie(&set_cookie(&res));
+
+        // Status and body semantics are unchanged: the same generic envelope
+        // `AppError::Auth` renders for every other authed route.
+        let expected = AppError::Auth.into_response();
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .expect("read the 401 body");
+        let expected_body = axum::body::to_bytes(expected.into_body(), usize::MAX)
+            .await
+            .expect("read the reference 401 body");
+        assert_eq!(body, expected_body, "the 401 body must stay unchanged");
+    }
+
+    #[tokio::test]
+    // Same process-wide cookie mode as above: the lock must span the handler
+    // call so the asserted cookie name cannot be flipped mid-test.
+    #[allow(clippy::await_holding_lock)]
+    async fn logout_internal_error_still_clears_the_session_cookie() {
+        let _guard = crate::config::cookie_env_test_lock();
+        let _env = crate::config::CookieSecureEnv::set(Some("true"));
+        let res = logout_handler(State(unreachable_state()), headers("any-token"))
+            .await
+            .into_response();
+        assert_eq!(
+            res.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "a failed revoke stays an internal error"
+        );
+        assert_cleared_cookie(&set_cookie(&res));
     }
 
     #[tokio::test]
@@ -354,8 +453,7 @@ mod tests {
         let (user_id, raw) = seed_user_and_session(&pool, true).await;
         crate::auth::security_events::clear_events();
         let res = logout_handler(State(state(pool.clone())), headers(&raw))
-            .await
-            .expect("an active session must log out");
+            .await;
         assert_eq!(res.into_response().status(), StatusCode::NO_CONTENT);
 
         let events = crate::auth::security_events::take_events();
