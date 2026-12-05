@@ -239,6 +239,9 @@ mod tests {
             .to_string()
     }
 
+    /// Asserts the Secure-default cleared cookie. Callers must hold
+    /// `cookie_env_test_lock`: the emitted name and `Secure` attribute follow
+    /// the process-wide `COOKIE_SECURE`, which other tests flip.
     fn assert_cleared_cookie(cookie: &str) {
         assert!(
             cookie.starts_with("__Host-pd_session=;"),
@@ -263,11 +266,17 @@ mod tests {
     }
 
     #[tokio::test]
+    // The cleared cookie's name and `Secure` attribute follow the process-wide
+    // `COOKIE_SECURE`, which other tests flip under the shared lock, so the lock
+    // must span the handler call for these assertions to be deterministic.
+    #[allow(clippy::await_holding_lock)]
     async fn logout_clears_the_session_cookie() {
         let Some(pool) = test_pool() else {
             eprintln!("SKIP logout_clears_the_session_cookie: no DATABASE_URL");
             return;
         };
+        let _guard = crate::config::cookie_env_test_lock();
+        let _env = crate::config::CookieSecureEnv::set(Some("true"));
         let (user_id, raw) = seed_user_and_session(&pool, true).await;
         let res = logout_handler(State(state(pool.clone())), headers(&raw))
             .await
@@ -278,11 +287,16 @@ mod tests {
     }
 
     #[tokio::test]
+    // Same process-wide cookie mode as above: without the lock another test can
+    // switch the clear to the LAN name/attributes mid-assertion.
+    #[allow(clippy::await_holding_lock)]
     async fn logout_accepts_the_session_cookie_and_clears_it() {
         let Some(pool) = test_pool() else {
             eprintln!("SKIP logout_accepts_the_session_cookie_and_clears_it: no DATABASE_URL");
             return;
         };
+        let _guard = crate::config::cookie_env_test_lock();
+        let _env = crate::config::CookieSecureEnv::set(Some("true"));
         let (user_id, raw) = seed_user_and_session(&pool, true).await;
         let mut cookie_headers = HeaderMap::new();
         cookie_headers.insert(

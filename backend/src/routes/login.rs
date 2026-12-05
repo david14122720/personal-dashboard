@@ -1877,12 +1877,33 @@ mod tests {
             .to_string()
     }
 
+    /// Extracts the session token from a `Set-Cookie` value without naming the
+    /// cookie: the emitted name follows `COOKIE_SECURE` (`__Host-pd_session` by
+    /// default, `pd_session` under the LAN opt-out) and other tests flip that
+    /// flag under `cookie_env_lock()`, which they cannot hold on behalf of every
+    /// reader. Parsing by name would therefore flake when the suite runs in
+    /// parallel; the name assertions belong to the tests that do hold the lock.
     fn cookie_token(cookie: &str) -> String {
         cookie
-            .strip_prefix(&format!("{}=", middleware::SESSION_COOKIE_NAME))
-            .and_then(|rest| rest.split(';').next())
-            .expect("the session cookie must carry the dashboard session name")
+            .split_once('=')
+            .map(|(_, rest)| rest.split(';').next().unwrap_or_default())
+            .filter(|value| !value.is_empty())
+            .expect("the session cookie must carry a value")
             .to_string()
+    }
+
+    #[test]
+    fn cookie_token_reads_the_value_under_either_cookie_name() {
+        // The emitted name follows `COOKIE_SECURE`, which other tests flip
+        // while the suite runs in parallel, so the helper must not depend on
+        // which name the current environment selects.
+        for (name, token) in [
+            (middleware::SESSION_COOKIE_NAME, "secure-token"),
+            (middleware::LAN_SESSION_COOKIE_NAME, "lan-token"),
+        ] {
+            let cookie = format!("{name}={token}; HttpOnly; SameSite=Strict; Path=/");
+            assert_eq!(cookie_token(&cookie), token);
+        }
     }
 
     fn login_state(pool: &sqlx::PgPool, ttl_hours: u64) -> AppState {
