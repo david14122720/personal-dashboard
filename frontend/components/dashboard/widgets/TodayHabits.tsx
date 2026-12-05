@@ -8,6 +8,7 @@ import { VerifiedIcon } from "@/components/dashboard/icons";
 import { deck } from "@/components/ui/deckStyles";
 import { apiGet } from "@/lib/api/client";
 import { useHabitsToday, type HabitTodayWire } from "@/lib/api/dashboard";
+import { HABITS_TODAY_KEY, isEndpointKey } from "@/lib/api/keys";
 import type { HabitLogWire } from "@/lib/api/productivity";
 import { todayInBogota } from "@/lib/finance/finance";
 import { t, type EsKey } from "@/lib/i18n";
@@ -155,9 +156,7 @@ export default function TodayHabits({ className }: { className?: string }) {
         <SectionSkeleton label={t("common.loading")} />
       ) : habits.error ? (
         <SectionError
-          onRetry={() =>
-            void mutate((key) => typeof key === "string" && key.startsWith("dashboard/"))
-          }
+          onRetry={() => void mutate((key) => isEndpointKey(key, HABITS_TODAY_KEY))}
         />
       ) : dayRows.length === 0 ? (
         <DeckEmptyState

@@ -10,6 +10,7 @@
 
 import useSWR, { type SWRConfiguration } from "swr";
 import { apiDelete, apiGet, apiPatch, apiPost } from "@/lib/api/client";
+import { SUBSCRIPTIONS_KEY } from "@/lib/api/keys";
 
 const financeConfig: SWRConfiguration = { revalidateOnFocus: false };
 
@@ -25,9 +26,11 @@ export interface SubscriptionWire {
   last_paid_on?: string | null;
 }
 
+/** Canonical `GET /subscriptions?shape=brief`: the dashboard widgets read the
+ * same key (`lib/api/keys.ts`), so a view that mounts both fetches once. */
 export function useSubscriptions() {
   return useSWR<SubscriptionWire[]>(
-    "finance/subscriptions",
+    SUBSCRIPTIONS_KEY,
     () => apiGet<SubscriptionWire[]>("/subscriptions?shape=brief"),
     financeConfig,
   );

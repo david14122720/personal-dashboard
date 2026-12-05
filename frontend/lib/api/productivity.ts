@@ -13,6 +13,10 @@
 
 import useSWR, { type SWRConfiguration } from "swr";
 import { apiDelete, apiFetch, apiGet, apiPost, toApiError } from "@/lib/api/client";
+import { GOALS_KEY, HABITS_TODAY_KEY, eventsKey } from "@/lib/api/keys";
+
+/** Canonical keys shared with `lib/api/dashboard.ts` (one cache entry per read). */
+export { GOALS_KEY, HABITS_TODAY_KEY, eventsKey };
 
 export type HabitLogStatus = "done" | "missed" | "skipped";
 
@@ -66,8 +70,6 @@ export interface NoteWire {
 
 const config: SWRConfiguration = { revalidateOnFocus: false };
 
-export const HABITS_TODAY_KEY = "productivity/habits-today";
-export const GOALS_KEY = "productivity/goals";
 export const TASKS_KEY = "productivity/tasks";
 
 export function useHabitsToday() {
@@ -110,18 +112,16 @@ export function useTasks() {
   return useSWR<TaskWire[]>(TASKS_KEY, () => apiGet<TaskWire[]>("/tasks?shape=brief"), config);
 }
 
-/** `?from=…&to=…` for `GET /events`, encoded; empty when both bounds are null. */
+/** `?from=…&to=…&shape=brief` for `GET /events`, encoded; empty bounds keep
+ * the request shape `?shape=brief`. The SWR key itself is the canonical
+ * `eventsKey` (bounds only), so the dashboard widget reading the unbounded
+ * list shares this screen's cache entry. */
 function eventsQuery(from: string | null, to: string | null): string {
   const params = new URLSearchParams();
   if (from) params.set("from", from);
   if (to) params.set("to", to);
   const qs = params.toString();
   return qs ? `?${qs}&shape=brief` : "?shape=brief";
-}
-
-/** Two-bound SWR key for the events read (`productivity/events?from&to`). */
-export function eventsKey(from: string | null, to: string | null): string | null {
-  return `productivity/events${eventsQuery(from, to)}`;
 }
 
 /**
@@ -390,8 +390,8 @@ export interface HabitWire {
 /**
  * Create a habit (`POST /habits`). Mirrors `createGoal`: empty strings are
  * stripped, `ApiError` (409 duplicate, 422 validation) surfaces to the
- * caller. Callers revalidate `HABITS_TODAY_KEY` plus `dashboard/habits-today`
- * when present to avoid a stale dual-cache.
+ * caller. Callers revalidate the canonical `HABITS_TODAY_KEY`, which the
+ * dashboard «Hoy» widget and the shell rail count share (one cache entry).
  */
 export function createHabit(input: CreateHabitInput): Promise<HabitWire> {
   return apiPost<HabitWire>("/habits", stripEmptyStrings({ ...input }));

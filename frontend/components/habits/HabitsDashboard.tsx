@@ -6,7 +6,6 @@ import { t, type EsKey } from "@/lib/i18n";
 import { DeckEmptyState } from "@/components/dashboard/DeckCard";
 import { deck } from "@/components/ui/deckStyles";
 import KpiTile from "@/components/ui/KpiTile";
-import { DASHBOARD_HABITS_TODAY_KEY } from "@/lib/api/dashboard";
 import {
   HABITS_LIST_KEY,
   HABITS_TODAY_KEY,
@@ -455,7 +454,6 @@ export default function HabitsDashboard({ todayYmd }: HabitsDashboardProps) {
       mutate(historyKey),
       mutate(monthFetchKey),
       mutate(HABITS_TODAY_KEY),
-      mutate(DASHBOARD_HABITS_TODAY_KEY),
     ]);
   }
 

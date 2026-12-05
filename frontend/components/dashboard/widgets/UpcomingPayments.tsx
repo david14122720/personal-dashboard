@@ -6,6 +6,7 @@ import { SectionError, SectionSkeleton } from "@/components/dashboard/SectionSta
 import { VerifiedIcon } from "@/components/dashboard/icons";
 import { deck } from "@/components/ui/deckStyles";
 import { useEvents, useSubscriptions } from "@/lib/api/dashboard";
+import { EVENTS_KEY, SUBSCRIPTIONS_KEY, isEndpointKey } from "@/lib/api/keys";
 import { toUpcomingPayments } from "@/lib/dashboard/transforms";
 import { t } from "@/lib/i18n";
 
@@ -40,7 +41,9 @@ export default function UpcomingPayments({
         <SectionError
           message={t("dashboard.loadFailed")}
           onRetry={() =>
-            void mutate((key) => typeof key === "string" && key.startsWith("dashboard/"))
+            void mutate(
+              (key) => isEndpointKey(key, SUBSCRIPTIONS_KEY) || isEndpointKey(key, EVENTS_KEY),
+            )
           }
         />
       ) : (

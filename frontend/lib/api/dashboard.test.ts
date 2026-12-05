@@ -40,14 +40,14 @@ function AllProbe() {
   return h("output", null, `${t.data?.[0]?.id ?? ""}:${e.data?.[0]?.id ?? ""}:${g.data?.[0]?.id ?? ""}:${subs.data?.[0]?.id ?? ""}`);
 }
 describe("dashboard hooks p8-pr2", () => {
-  it("prefixes keys with dashboard/ and nulls when hidden", () => {
-    expect(subscriptionsKey(true)).toBe("dashboard/subscriptions");
+  it("uses the canonical key per endpoint and nulls when hidden", () => {
+    expect(subscriptionsKey(true)).toBe("finance/subscriptions");
     expect(subscriptionsKey(false)).toBeNull();
     expect(tasksKey("today", true)).toBe("dashboard/tasks?view=today");
     expect(tasksKey(null, true)).toBe("dashboard/tasks");
     expect(tasksKey("today", false)).toBeNull();
-    expect(eventsKey("2026-09-01T00:00:00Z", "2026-09-08T00:00:00Z", true)).toContain("dashboard/events?");
-    expect(eventsKey(null, null, true)).toBe("dashboard/events");
+    expect(eventsKey("2026-09-01T00:00:00Z", "2026-09-08T00:00:00Z", true)).toContain("productivity/events?");
+    expect(eventsKey(null, null, true)).toBe("productivity/events");
     expect(eventsKey(null, null, false)).toBeNull();
   });
   it("fetches subscriptions with string money intact", async () => {

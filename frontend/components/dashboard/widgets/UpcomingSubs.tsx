@@ -6,6 +6,7 @@ import { SectionError, SectionSkeleton } from "@/components/dashboard/SectionSta
 import { CalendarActionIcon } from "@/components/dashboard/icons";
 import { deck } from "@/components/ui/deckStyles";
 import { useSubscriptions } from "@/lib/api/finance";
+import { SUBSCRIPTIONS_KEY } from "@/lib/api/keys";
 import { formatMoney, toNumber } from "@/lib/api/money";
 import { formatMovementDate, isPaidThisCycle, todayInBogota } from "@/lib/finance/finance";
 import { t } from "@/lib/i18n";
@@ -49,7 +50,7 @@ export default function UpcomingSubs({ className }: { className?: string } = {})
       {subs.isLoading ? (
         <SectionSkeleton label={t("common.loading")} />
       ) : subs.error ? (
-        <SectionError onRetry={() => void mutate("finance/subscriptions")} />
+        <SectionError onRetry={() => void mutate(SUBSCRIPTIONS_KEY)} />
       ) : (
         <div className="animate-fade-in motion-reduce:animate-none">
           {rows.length === 0 ? (

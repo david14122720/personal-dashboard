@@ -8,6 +8,12 @@
 
 import useSWR, { useSWRConfig, type SWRConfiguration } from "swr";
 import { apiGet, apiPatch } from "@/lib/api/client";
+import {
+  GOALS_KEY,
+  HABITS_TODAY_KEY,
+  SUBSCRIPTIONS_KEY,
+  eventsKey as canonicalEventsKey,
+} from "@/lib/api/keys";
 
 export type { NotificationItem } from "@/lib/dashboard/transforms";
 
@@ -87,12 +93,14 @@ export function useNetWorth() {
   return useSWR<NetWorthWire>("dashboard/net-worth", () => apiGet<NetWorthWire>("/net-worth"), config);
 }
 
-/** SWR key for the dashboard-home habits widget; toggles revalidate it. */
-export const DASHBOARD_HABITS_TODAY_KEY = "dashboard/habits-today";
+/** Historical name for the canonical `GET /habits/today` key: the dashboard
+ * widget and the productivity screen now share one cache entry, so this alias
+ * is the same string as `lib/api/productivity.ts` `HABITS_TODAY_KEY`. */
+export const DASHBOARD_HABITS_TODAY_KEY = HABITS_TODAY_KEY;
 
 export function useHabitsToday() {
   return useSWR<HabitTodayWire[]>(
-    DASHBOARD_HABITS_TODAY_KEY,
+    HABITS_TODAY_KEY,
     () => apiGet<HabitTodayWire[]>("/habits/today"),
     config,
   );
@@ -120,17 +128,15 @@ export interface TaskWire { id: string; title: string; status?: string | null; p
 export interface EventWire { id: string; title: string; kind: string; starts_at: string; ends_at?: string | null; }
 export interface GoalWire { id: string; name?: string | null; progress?: number | null; status?: string | null; }
 
-export const subscriptionsKey = (v: boolean): string | null => (v ? "dashboard/subscriptions" : null);
+/* Visibility-gated aliases over the canonical keys in `lib/api/keys.ts`:
+ * `null` keeps SWR idle when a widget is hidden, and a visible widget now
+ * shares the finance/productivity cache entry instead of a second copy. */
+export const subscriptionsKey = (v: boolean): string | null => (v ? SUBSCRIPTIONS_KEY : null);
 export const tasksKey = (view: string | null, v: boolean): string | null => (!v ? null : view ? `dashboard/tasks?view=${view}` : "dashboard/tasks");
 export function eventsKey(from: string | null, to: string | null, v: boolean): string | null {
-  if (!v) return null;
-  const p = new URLSearchParams();
-  if (from) p.set("from", from);
-  if (to) p.set("to", to);
-  const qs = p.toString();
-  return qs ? `dashboard/events?${qs}` : "dashboard/events";
+  return v ? canonicalEventsKey(from, to) : null;
 }
-export const goalsKey = (v: boolean): string | null => (v ? "dashboard/goals" : null);
+export const goalsKey = (v: boolean): string | null => (v ? GOALS_KEY : null);
 
 export function resolveDashboardLayout(me: MeWire | null | undefined): DashboardLayout {
   const w = me?.preferences?.dashboard_layout?.widgets;
@@ -149,6 +155,7 @@ export function buildNextLayout(cur: DashboardLayout, id: string, visible: boole
   return cur;
 }
 
+/** Canonical `finance/subscriptions`: the finance screen reads the same row set. */
 export function useSubscriptions(v = true) {
   const key = subscriptionsKey(v);
   return useSWR<SubscriptionWire[]>(key, () => apiGet<SubscriptionWire[]>("/subscriptions?shape=brief"), config);

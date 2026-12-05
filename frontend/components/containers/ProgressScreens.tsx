@@ -12,7 +12,7 @@ import {
   eventsKey, tasksKey, useEvents as useDashboardEvents, useGoals as useDashboardGoals,
   useNetWorth, useTasks as useDashboardTasks,
 } from "@/lib/api/dashboard";
-import { HABITS_TODAY_KEY, habitsHistoryKey, useHabitsHistory, useHabitsToday } from "@/lib/api/productivity";
+import { GOALS_KEY, HABITS_TODAY_KEY, habitsHistoryKey, useHabitsHistory, useHabitsToday } from "@/lib/api/productivity";
 import { toEventRange, todayInBogota } from "@/lib/finance/finance";
 import { aggregateEvolution, habitStats } from "@/lib/productivity/habitStats";
 import { scoreByArea, type AreaKey } from "@/lib/productivity/scoreByArea";
@@ -267,7 +267,7 @@ export default function ProgressScreens({ now }: { now?: Date }) {
           <Block loading={!goals.data && !goals.error} error={!!goals.error}
             empty={!!goals.data && goalItems.length === 0}
             emptyNode={<DeckEmptyState icon={<EmptyGlyph />} title={t("progress.emptyGoals")} hint={t("progress.emptyGoalsHint")} />}
-            onRetry={() => void mutate("dashboard/goals")}>
+            onRetry={() => void mutate(GOALS_KEY)}>
             <ul className="space-y-2">
               {goalItems.map((g) => (
                 <li key={g.id} className={deck.listRow}>

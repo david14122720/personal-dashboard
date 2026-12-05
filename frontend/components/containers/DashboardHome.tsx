@@ -31,6 +31,7 @@ import {
   useMovementsSummary,
   useSubscriptions as useFinanceSubscriptions,
 } from "@/lib/api/finance";
+import { SUBSCRIPTIONS_KEY } from "@/lib/api/keys";
 import { formatMoney } from "@/lib/api/money";
 import { t } from "@/lib/i18n";
 import { toMonthlyCost } from "@/lib/dashboard/transforms";
@@ -96,7 +97,7 @@ export default function DashboardHome() {
   const retryKpiRow = () => {
     void mutate("dashboard/accounts");
     void mutate("dashboard/me");
-    void mutate("finance/subscriptions");
+    void mutate(SUBSCRIPTIONS_KEY);
   };
 
 

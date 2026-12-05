@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { useSWRConfig } from "swr";
 import { t } from "@/lib/i18n";
 import { ApiError, serverMessage } from "@/lib/api/client";
+import { SUBSCRIPTIONS_KEY } from "@/lib/api/keys";
 import { useAccounts } from "@/lib/api/dashboard";
 import {
   deleteSubscription,
@@ -51,8 +52,7 @@ export function SubscriptionRow({ sub }: { sub: SubscriptionWire }) {
   const isFree = priceNumber === 0;
 
   async function revalidate(): Promise<void> {
-    await mutate("finance/subscriptions");
-    await mutate("dashboard/subscriptions");
+    await mutate(SUBSCRIPTIONS_KEY);
     await mutate("dashboard/accounts");
     // Paying mints a movement, so the unfiltered ledger and the ranged period
     // reads are stale too (F1).

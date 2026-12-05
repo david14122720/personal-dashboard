@@ -22,6 +22,7 @@ import {
   useSubscriptions as useFinanceSubscriptions,
 } from "@/lib/api/finance";
 import { GOALS_KEY, HABITS_TODAY_KEY, habitsHistoryKey, useHabitsHistory, useHabitsToday } from "@/lib/api/productivity";
+import { SUBSCRIPTIONS_KEY } from "@/lib/api/keys";
 import { habitStats } from "@/lib/productivity/habitStats";
 import { formatMoney, toNumber } from "@/lib/api/money";
 import {
@@ -141,7 +142,7 @@ function FinanceBlock() {
           (key) =>
             typeof key === "string" &&
             (key === "dashboard/net-worth" ||
-              key === "finance/subscriptions"),
+              key === SUBSCRIPTIONS_KEY),
         )
       }
     >
