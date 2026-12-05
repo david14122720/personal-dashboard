@@ -1,5 +1,5 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MovementSummaryWire } from "@/lib/api/finance";
 import {
   currentPeriodRange,
@@ -18,6 +18,9 @@ function clearMockGlobals(): void {
 beforeEach(clearMockGlobals);
 beforeEach(() => mutateSpy.mockClear());
 beforeEach(() => summarySpy.mockClear());
+// S10: each test starts with empty Profiler counters, so a mount count of 1 in
+// one test can never be inflated by the renders of the previous one.
+beforeEach(() => probe.reset());
 
 /** Whether a recorded `mutate` call would revalidate `key`, in any of the
  * shapes SWR accepts: a bare key, a key list, or a key matcher function. */
@@ -44,6 +47,73 @@ vi.mock("next/link", () => ({
     <a href={href}>{children}</a>
   ),
 }));
+
+/**
+ * S10 harness: each stable child is wrapped in a `React.Profiler`, and the
+ * probe counts the commits React reports for it. The budget is an integer count
+ * of `update` phases (never a duration), so it cannot flake on machine speed.
+ * `mounts` is the harness control: it proves the instrumentation actually ran
+ * once per child before the interaction under measurement.
+ */
+const probe = vi.hoisted(() => {
+  const commits: Record<string, { mount: number; update: number }> = {};
+  function record(id: string, phase: string): void {
+    const entry = (commits[id] ??= { mount: 0, update: 0 });
+    if (phase === "mount") entry.mount += 1;
+    else entry.update += 1;
+  }
+  const pick = (field: "mount" | "update") =>
+    Object.fromEntries(Object.entries(commits).map(([id, entry]) => [id, entry[field]]));
+  return {
+    onRender: (id: string, phase: string) => record(id, phase),
+    mounts: () => pick("mount"),
+    updates: () => pick("update"),
+    reset: () => {
+      for (const key of Object.keys(commits)) delete commits[key];
+    },
+  };
+});
+
+/** The KPI row and the two chart panels are the expensive children that do not
+ * depend on the local layout state this container owns. */
+vi.mock("@/components/dashboard/DashboardKpis", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/components/dashboard/DashboardKpis")>();
+  const { Profiler } = await import("react");
+  return {
+    ...actual,
+    default: (props: React.ComponentProps<typeof actual.default>) => (
+      <Profiler id="dashboard-kpis" onRender={probe.onRender}>
+        <actual.default {...props} />
+      </Profiler>
+    ),
+  };
+});
+
+vi.mock("@/components/dashboard/TotalTrendSection", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/components/dashboard/TotalTrendSection")>();
+  const { Profiler } = await import("react");
+  return {
+    ...actual,
+    default: (props: React.ComponentProps<typeof actual.default>) => (
+      <Profiler id="total-trend" onRender={probe.onRender}>
+        <actual.default {...props} />
+      </Profiler>
+    ),
+  };
+});
+
+vi.mock("@/components/dashboard/ExpensePieSection", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/components/dashboard/ExpensePieSection")>();
+  const { Profiler } = await import("react");
+  return {
+    ...actual,
+    default: (props: React.ComponentProps<typeof actual.default>) => (
+      <Profiler id="expense-pie" onRender={probe.onRender}>
+        <actual.default {...props} />
+      </Profiler>
+    ),
+  };
+});
 
 const q = (data: unknown) => ({ data, error: undefined, isLoading: false });
 const err = () => ({ data: undefined, error: new Error("boom"), isLoading: false });
@@ -600,5 +670,71 @@ describe("DashboardHome chart disclosures W4", () => {
     expect(pieDay.checked).toBe(true);
     expect(pieMonth.checked).toBe(false);
     expect(trendMonth.checked).toBe(true);
+  });
+});
+
+/**
+ * S10: `layoutOverride` (and the post-mount date label) live in this container,
+ * so every widget toggle used to re-render the whole page, including the KPI row
+ * and both chart panels, whose props never depend on which block is visible.
+ * Counts are React Profiler `update` commits (integers, no timings).
+ */
+describe("S10 re-render budget de KPIs y gráficos (React Profiler)", () => {
+  // `TodayHabits` reads `/habits/logs` through the real client, so in these
+  // longer tests its late state update landed outside `act`. Holding that one
+  // read pending keeps the commit counts deterministic; nothing here asserts
+  // on the logs read.
+  let fetchSpy: ReturnType<typeof vi.spyOn>;
+  beforeEach(() => {
+    fetchSpy = vi.spyOn(globalThis, "fetch").mockReturnValue(new Promise<Response>(() => {}));
+  });
+  afterEach(() => {
+    fetchSpy.mockRestore();
+  });
+
+  it("el arnés perfila cada hijo estable exactamente una vez al montar", () => {
+    render(<DashboardHome />);
+    // Control del harness: el efecto de fecha de montaje ya ocurrió, así que el
+    // conteo de montajes sigue siendo 1 por hijo perfilado.
+    expect(probe.mounts()).toEqual({
+      "dashboard-kpis": 1,
+      "expense-pie": 1,
+      "total-trend": 1,
+    });
+  });
+
+  it("ocultar y volver a mostrar un bloque no re-renderiza KPIs ni gráficos", () => {
+    render(<DashboardHome />);
+    probe.reset();
+
+    // El switch vive dos veces (acción de la tarjeta y lista de personalizar);
+    // el primero en orden de documento es el de la tarjeta.
+    fireEvent.click(screen.getAllByRole("switch", { name: "Ocultar bloque: pending-tasks" })[0]);
+    expect(screen.queryByRole("heading", { name: "Tareas pendientes" })).not.toBeInTheDocument();
+    const afterHide = probe.updates();
+
+    probe.reset();
+    fireEvent.click(screen.getAllByRole("switch", { name: "Mostrar bloque: pending-tasks" })[0]);
+    expect(screen.getByRole("heading", { name: "Tareas pendientes" })).toBeInTheDocument();
+
+    expect({ afterHide, afterShow: probe.updates() }).toEqual({
+      afterHide: {},
+      afterShow: {},
+    });
+  });
+
+  it("una actualización real de datos sigue llegando al KPI (el memo no la bloquea)", () => {
+    const view = render(<DashboardHome />);
+    const kpis = screen.getByRole("region", { name: "Resumen de métricas" });
+    expect(within(kpis).getByText("$ 17.000")).toBeInTheDocument();
+    probe.reset();
+
+    (globalThis as Record<string, unknown>).__SUBS__ = q([
+      { id: "s1", name: "Music", price: "12000.00", currency: "COP", frequency: "monthly", next_billing_on: daysFromToday(2), is_active: true, last_paid_on: "2026-09-05" },
+    ]);
+    view.rerender(<DashboardHome />);
+
+    expect(within(kpis).getByText("$ 12.000")).toBeInTheDocument();
+    expect(probe.updates()).toEqual({ "dashboard-kpis": 1 });
   });
 });

@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { MovementSummaryWire, MovementWire } from "@/lib/api/finance";
 import { currentPeriodRange } from "@/lib/finance/finance";
@@ -6,6 +6,76 @@ import FinanceScreens from "./FinanceScreens";
 
 const q = (data: unknown) => ({ data, error: undefined, isLoading: false });
 const err = () => ({ data: undefined, error: new Error("boom"), isLoading: false });
+
+/**
+ * S10 harness: each stable child is wrapped in a `React.Profiler`, and the
+ * probe counts the commits React reports for it. The budget is an integer count
+ * of `update` phases (never a duration), so it cannot flake on machine speed.
+ * `mounts` is the harness control: it proves the instrumentation actually ran
+ * once per child before the interaction under measurement.
+ */
+const probe = vi.hoisted(() => {
+  const commits: Record<string, { mount: number; update: number }> = {};
+  function record(id: string, phase: string): void {
+    const entry = (commits[id] ??= { mount: 0, update: 0 });
+    if (phase === "mount") entry.mount += 1;
+    else entry.update += 1;
+  }
+  const pick = (field: "mount" | "update") =>
+    Object.fromEntries(Object.entries(commits).map(([id, entry]) => [id, entry[field]]));
+  return {
+    onRender: (id: string, phase: string) => record(id, phase),
+    mounts: () => pick("mount"),
+    updates: () => pick("update"),
+    reset: () => {
+      for (const key of Object.keys(commits)) delete commits[key];
+    },
+  };
+});
+
+/** The KPI row and both chart sections are the expensive, dialog-independent
+ * children of the container: their props come from reads, never from which
+ * dialog is open. Profiling them keeps the assertion about real content. */
+const profiled = vi.hoisted(() => ({ names: ["finance-kpis", "category-chart", "account-chart"] }));
+
+vi.mock("@/components/finance/FinanceKpis", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/components/finance/FinanceKpis")>();
+  const { Profiler } = await import("react");
+  return {
+    ...actual,
+    default: (props: React.ComponentProps<typeof actual.default>) => (
+      <Profiler id={profiled.names[0]} onRender={probe.onRender}>
+        <actual.default {...props} />
+      </Profiler>
+    ),
+  };
+});
+
+vi.mock("@/components/finance/CategoryCharts", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/components/finance/CategoryCharts")>();
+  const { Profiler } = await import("react");
+  return {
+    ...actual,
+    CategoryChartSection: (props: React.ComponentProps<typeof actual.CategoryChartSection>) => (
+      <Profiler id={profiled.names[1]} onRender={probe.onRender}>
+        <actual.CategoryChartSection {...props} />
+      </Profiler>
+    ),
+  };
+});
+
+vi.mock("@/components/finance/AccountCharts", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/components/finance/AccountCharts")>();
+  const { Profiler } = await import("react");
+  return {
+    ...actual,
+    AccountChartSection: (props: React.ComponentProps<typeof actual.AccountChartSection>) => (
+      <Profiler id={profiled.names[2]} onRender={probe.onRender}>
+        <actual.AccountChartSection {...props} />
+      </Profiler>
+    ),
+  };
+});
 
 vi.mock("next/link", () => ({
   default: ({ href, children, ...rest }: { href: string; children: React.ReactNode }) => (
@@ -21,23 +91,45 @@ const mock = vi.hoisted(() => ({
   movementsRange: vi.fn(),
 }));
 
-vi.mock("@/lib/api/dashboard", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/lib/api/dashboard")>()),
-  useAccounts: () =>
-    q([{ id: "a1", name: "Billetera", currency: "COP", balance: "500000.00" }]),
-  usePreferences: () =>
-    q({ preferences: { currency_code: "COP", locale: "es-CO" } }),
-}));
+/** S10: SWR returns the same data reference until the read really changes, so
+ * every stable read below is one module-level result. A fresh object per render
+ * would invalidate the container's `useMemo`/`memo` and hide the real behavior. */
+vi.mock("@/lib/api/dashboard", async (importOriginal) => {
+  const accounts = {
+    data: [{ id: "a1", name: "Billetera", currency: "COP", balance: "500000.00" }],
+    error: undefined,
+    isLoading: false,
+  };
+  const prefs = {
+    data: { preferences: { currency_code: "COP", locale: "es-CO" } },
+    error: undefined,
+    isLoading: false,
+  };
+  return {
+    ...(await importOriginal<typeof import("@/lib/api/dashboard")>()),
+    useAccounts: () => accounts,
+    usePreferences: () => prefs,
+  };
+});
 
-vi.mock("@/lib/api/finance", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/lib/api/finance")>()),
-  useSubscriptions: () => q([]),
-  useCategories: () => q([{ id: "c1", kind: "finance", name: "Comida" }]),
-  useAssets: () => q([]),
-  useMovements: () => mock.movements(),
-  useMovementsRange: (range: unknown) => mock.movementsRange(range),
-  useMovementsSummary: (query: unknown) => mock.summary(query),
-}));
+vi.mock("@/lib/api/finance", async (importOriginal) => {
+  const subscriptions = { data: [], error: undefined, isLoading: false };
+  const categories = {
+    data: [{ id: "c1", kind: "finance", name: "Comida" }],
+    error: undefined,
+    isLoading: false,
+  };
+  const assets = { data: [], error: undefined, isLoading: false };
+  return {
+    ...(await importOriginal<typeof import("@/lib/api/finance")>()),
+    useSubscriptions: () => subscriptions,
+    useCategories: () => categories,
+    useAssets: () => assets,
+    useMovements: () => mock.movements(),
+    useMovementsRange: (range: unknown) => mock.movementsRange(range),
+    useMovementsSummary: (query: unknown) => mock.summary(query),
+  };
+});
 
 const EMPTY_SUMMARY: MovementSummaryWire = {
   totals: { expense: "0.00", income: "0.00", count: 0 },
@@ -68,6 +160,9 @@ const SEPTEMBER_LEDGER: MovementWire[] = [
 
 beforeEach(() => {
   vi.clearAllMocks();
+  // S10: each test starts with empty Profiler counters, so a mount count of 1
+  // in one test can never be inflated by the renders of the previous one.
+  probe.reset();
   mock.movements.mockReturnValue(q(SEPTEMBER_LEDGER));
   mock.movementsRange.mockReturnValue(q([]));
   mock.summary.mockReturnValue(
@@ -166,5 +261,73 @@ describe("AccountChartSection clamp (S1)", () => {
     const accounts = screen.getByRole("region", { name: "Gastos e ingresos por cuenta" });
     const select = within(accounts).getByLabelText("Cuenta");
     expect(within(select).getByRole("option", { name: "Billetera" })).toBeInTheDocument();
+  });
+});
+
+/**
+ * S10: local dialog state (`movementModal`, `transferModal`) lives in this
+ * container, so every open/close used to re-render the whole page, including
+ * the KPI row and both chart sections, whose props do not depend on any dialog.
+ * The counts below are React Profiler `update` commits (integers, no timings):
+ * an open/close or an account filter must leave the stable content untouched,
+ * while a real data change must still reach it.
+ */
+describe("S10 re-render budget de KPIs y gráficos (React Profiler)", () => {
+  it("el arnés perfila cada hijo estable exactamente una vez al montar", () => {
+    render(<FinanceScreens />);
+    // Control del harness: si el mock dejara de envolver el componente real,
+    // este test falla en vez de reportar un presupuesto vacío que siempre pasa.
+    expect(probe.mounts()).toEqual({
+      "account-chart": 1,
+      "category-chart": 1,
+      "finance-kpis": 1,
+    });
+  });
+
+  it("abrir y cerrar el modal de transferencia no re-renderiza KPIs ni gráficos", () => {
+    render(<FinanceScreens />);
+    probe.reset();
+
+    fireEvent.click(screen.getByRole("button", { name: "Mover dinero" }));
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    const afterOpen = probe.updates();
+
+    probe.reset();
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Cancelar" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    expect({ afterOpen, afterClose: probe.updates() }).toEqual({
+      afterOpen: {},
+      afterClose: {},
+    });
+  });
+
+  it("filtrar el historial por cuenta no re-renderiza KPIs ni gráficos", () => {
+    render(<FinanceScreens />);
+    const ledger = screen.getByRole("region", { name: "Movimientos" });
+    const select = within(ledger).getByLabelText("Cuenta") as HTMLSelectElement;
+    probe.reset();
+
+    fireEvent.change(select, { target: { value: "a1" } });
+
+    // El filtro sí se aplicó (comportamiento visible intacto) ...
+    expect(select.value).toBe("a1");
+    // ... pero el contenido estable no volvió a renderizarse.
+    expect(probe.updates()).toEqual({});
+  });
+
+  it("una actualización real de datos sigue llegando al KPI (el memo no la bloquea)", () => {
+    const view = render(<FinanceScreens />);
+    const kpis = screen.getByRole("region", { name: "Métricas de finanzas" });
+    expect(within(kpis).getByText("$ 82.000")).toBeInTheDocument();
+    probe.reset();
+
+    mock.summary.mockReturnValue(
+      q(summary({ totals: { expense: "99000.00", income: "0.00", count: 1 } })),
+    );
+    view.rerender(<FinanceScreens />);
+
+    expect(within(kpis).getByText("$ 99.000")).toBeInTheDocument();
+    expect(probe.updates()).toEqual({ "finance-kpis": 1 });
   });
 });

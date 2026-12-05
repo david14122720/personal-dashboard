@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useSWRConfig } from "swr";
 import AppShell from "@/components/layout/AppShell";
@@ -80,6 +80,62 @@ const primaryBtn =
   "inline-flex min-h-11 items-center justify-center gap-2 rounded-lg bg-signal px-4 font-display text-sm font-semibold text-deck transition-colors hover:bg-signal-soft disabled:cursor-not-allowed disabled:opacity-50";
 const ghostBtn =
   "inline-flex min-h-11 items-center justify-center gap-2 rounded-lg border border-hair px-3 font-display text-sm text-instrument-dim transition-colors hover:border-signal hover:text-signal";
+
+/**
+ * S10 re-render boundary. The dialog state this container owns
+ * (`movementModal`, `transferModal`, `activeAccountId`) only changes what the
+ * dialog layer renders, but it re-rendered the whole page with it. The KPI row
+ * and both chart sections read their own data through props, so they are
+ * memoized on the value they receive: opening/closing a dialog or picking an
+ * account filter no longer re-renders them, while a new read (amount, currency,
+ * categories, locale) still does, because their props change with the data.
+ *
+ * The KPI row takes flat primitives: `FinanceKpis` needs four nested objects,
+ * and building those in the parent would defeat the shallow comparison; they
+ * are built inside the memoized row, which only renders when a displayed value
+ * changes.
+ */
+const FinanceKpiRow = memo(function FinanceKpiRow({
+  currency,
+  balanceDisplay,
+  balanceFooter,
+  accountCount,
+  accountsFooter,
+  spendDisplay,
+  cycleFooter,
+  cycleTone,
+  subsDisplay,
+  subsFooter,
+  subsTone,
+}: {
+  currency: string;
+  balanceDisplay: string;
+  balanceFooter: string;
+  accountCount: number;
+  accountsFooter: string;
+  spendDisplay: string;
+  cycleFooter: string;
+  cycleTone: "ok" | "empty" | "loading" | "error";
+  subsDisplay: string;
+  subsFooter: string;
+  subsTone: "ok" | "empty" | "loading" | "error";
+}) {
+  return (
+    <FinanceKpis
+      currency={currency}
+      balance={{ display: balanceDisplay, footer: balanceFooter, tone: "ok" }}
+      accounts={{
+        count: String(accountCount),
+        unit: t("finance.kpiAccountsUnit"),
+        footer: accountsFooter,
+      }}
+      spend={{ display: spendDisplay, footer: cycleFooter, tone: cycleTone }}
+      subscriptions={{ display: subsDisplay, footer: subsFooter, tone: subsTone }}
+    />
+  );
+});
+const MemoCategoryChartSection = memo(CategoryChartSection);
+const MemoAccountChartSection = memo(AccountChartSection);
 
 function AggregatesSkeleton() {
   return (
@@ -473,6 +529,15 @@ export default function FinanceScreens() {
       ? `${subsPendingCopy} · ${t("dashboard.kpiBalanceExcluded", { n: excludedSubs })}`
       : subsPendingCopy;
 
+  // S10: the KPI row receives only displayed strings/counts, so a local dialog
+  // or filter change leaves them equal and the memoized row skips the render;
+  // every real read still changes at least one of them.
+  const accountCount = cards.length;
+  const balanceDisplay = fmt(totalBalance);
+  const spendDisplay = cycleTone === "error" || cycleTone === "loading" ? "—" : fmt(cycleSpend);
+  const subscriptionsDisplay =
+    subsTone === "error" || subsTone === "loading" ? "—" : fmt(monthlyCost);
+
   /** Revalidate every read the page owns (retry + «Actualizar saldos»). */
   const revalidateAll = () =>
     void mutate(
@@ -557,24 +622,18 @@ export default function FinanceScreens() {
       ) : (
         <>
           {/* 2. KPI row (prototype "KPIs / Telemetry Top Bar"). */}
-          <FinanceKpis
+          <FinanceKpiRow
             currency={currency}
-            balance={{ display: fmt(totalBalance), footer: balanceFooter, tone: "ok" }}
-            accounts={{
-              count: String(cards.length),
-              unit: t("finance.kpiAccountsUnit"),
-              footer: accountsFooter,
-            }}
-            spend={{
-              display: cycleTone === "error" || cycleTone === "loading" ? "—" : fmt(cycleSpend),
-              footer: cycleFooter,
-              tone: cycleTone,
-            }}
-            subscriptions={{
-              display: subsTone === "error" || subsTone === "loading" ? "—" : fmt(monthlyCost),
-              footer: subsFooter,
-              tone: subsTone,
-            }}
+            balanceDisplay={balanceDisplay}
+            balanceFooter={balanceFooter}
+            accountCount={accountCount}
+            accountsFooter={accountsFooter}
+            spendDisplay={spendDisplay}
+            cycleFooter={cycleFooter}
+            cycleTone={cycleTone}
+            subsDisplay={subscriptionsDisplay}
+            subsFooter={subsFooter}
+            subsTone={subsTone}
           />
 
           {/* 3. Main grid: left column (accounts, movements, assets) and right
@@ -743,7 +802,7 @@ export default function FinanceScreens() {
 
             <div className="max-lg:contents lg:col-span-5 lg:flex lg:flex-col lg:gap-gutter-desktop">
               <div className="max-lg:order-2">
-                <CategoryChartSection
+                <MemoCategoryChartSection
                   categories={movementCategoryOptions}
                   locale={locale}
                   currency={currency}
@@ -755,7 +814,7 @@ export default function FinanceScreens() {
                   the right column stack already puts this card right below
                   the categories block. */}
               <div className="max-lg:order-2" data-finance-account-chart>
-                <AccountChartSection locale={locale} currency={currency} />
+                <MemoAccountChartSection locale={locale} currency={currency} />
               </div>
 
               <div className="max-lg:order-5">

@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { useSWRConfig } from "swr";
 import AppShell from "@/components/layout/AppShell";
 import WidgetToggle from "@/components/ui/WidgetToggle";
@@ -59,6 +59,54 @@ import {
 
 /** Honest sub-header pill: it only claims live sync when every page read
  * finished without error. */
+
+/**
+ * S10 re-render boundary. `layoutOverride` (widget visibility) is local to this
+ * container and used to re-render the whole page on every toggle, even though
+ * the KPI row and the two chart panels never read it. They are memoized on the
+ * values they receive, so a toggle no longer re-renders them while a real read
+ * still does. The KPI row takes flat primitives because `DashboardKpis` needs
+ * four nested objects: building them here would defeat the shallow comparison,
+ * so they are built inside the memoized row instead.
+ */
+const DashboardKpiRow = memo(function DashboardKpiRow({
+  currency,
+  accountCount,
+  accountsFooter,
+  subsDisplay,
+  subsFooter,
+  balanceDisplay,
+  balanceFooter,
+  cycleDisplay,
+  cycleFooter,
+  cycleTone,
+}: {
+  currency: string;
+  accountCount: number;
+  accountsFooter: string;
+  subsDisplay: string;
+  subsFooter: string;
+  balanceDisplay: string;
+  balanceFooter: string;
+  cycleDisplay: string;
+  cycleFooter: string;
+  cycleTone: "ok" | "empty" | "loading" | "error";
+}) {
+  return (
+    <DashboardKpis
+      accounts={{
+        count: String(accountCount),
+        unit: t("dashboard.kpiAccountsUnit"),
+        footer: accountsFooter,
+      }}
+      subscriptions={{ display: subsDisplay, currency, footer: subsFooter }}
+      balance={{ display: balanceDisplay, footer: balanceFooter }}
+      cycleSpend={{ display: cycleDisplay, currency, footer: cycleFooter, tone: cycleTone }}
+    />
+  );
+});
+const MemoTotalTrendSection = memo(TotalTrendSection);
+const MemoExpensePieSection = memo(ExpensePieSection);
 
 export default function DashboardHome() {
   const { mutate } = useSWRConfig();
@@ -198,6 +246,14 @@ export default function DashboardHome() {
     { id: "goal-progress", label: t("dashboard.goalProgress") },
   ];
 
+  // S10: the KPI row receives only displayed strings/counts, so a local layout
+  // toggle leaves them equal and the memoized row skips the render; every real
+  // read still changes at least one of them.
+  const accountCount = accountsList.length;
+  const balanceDisplay = fmt(totalBalance);
+  const subsDisplay = fmt(monthlyCost);
+  const cycleDisplay = cycleTone === "error" || cycleTone === "loading" ? "—" : fmt(cycleSpend);
+
   return (
     <div className="flex flex-col gap-6">
       <section className="flex flex-col gap-4 md:flex-row md:items-end md:justify-between">
@@ -230,24 +286,17 @@ export default function DashboardHome() {
       ) : kpiError ? (
         <SectionError onRetry={retryKpiRow} />
       ) : (
-        <DashboardKpis
-          accounts={{
-            count: String(accountsList.length),
-            unit: t("dashboard.kpiAccountsUnit"),
-            footer: accountsFooter,
-          }}
-          subscriptions={{
-            display: fmt(monthlyCost),
-            currency,
-            footer: subsFooter,
-          }}
-          balance={{ display: fmt(totalBalance), footer: balanceFooter }}
-          cycleSpend={{
-            display: cycleTone === "error" || cycleTone === "loading" ? "—" : fmt(cycleSpend),
-            currency: prefs.data?.preferences.currency_code ?? "COP",
-            footer: cycleFooter,
-            tone: cycleTone,
-          }}
+        <DashboardKpiRow
+          currency={currency}
+          accountCount={accountCount}
+          accountsFooter={accountsFooter}
+          subsDisplay={subsDisplay}
+          subsFooter={subsFooter}
+          balanceDisplay={balanceDisplay}
+          balanceFooter={balanceFooter}
+          cycleDisplay={cycleDisplay}
+          cycleFooter={cycleFooter}
+          cycleTone={cycleTone}
         />
       )}
 
@@ -257,12 +306,12 @@ export default function DashboardHome() {
           stack; from `lg` the wrappers are the two independent 7/5 columns. */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-12 lg:items-start lg:gap-6">
         <div className="max-lg:contents lg:col-span-7 lg:space-y-6">
-          <TotalTrendSection className="order-1" />
+          <MemoTotalTrendSection className="order-1" />
           <MovementsSnapshot className="order-3" />
           <TodayHabits className="order-4" />
         </div>
         <div className="max-lg:contents lg:col-span-5 lg:space-y-6">
-          <ExpensePieSection className="order-2" />
+          <MemoExpensePieSection className="order-2" />
           <UpcomingSubs className="order-5" />
           {visible("upcoming-payments") ? (
             <UpcomingPayments
