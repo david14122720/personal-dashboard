@@ -1,16 +1,14 @@
 "use client";
 
-import { useEffect } from "react";
 import SettingsScreen from "@/components/settings/SettingsScreen";
-import { checkSession } from "@/lib/api/client";
+import SessionGate from "../SessionGate";
 
 /** The unified Ajustes hub; this route opens the general tab. */
 export default function AjustesPage() {
-  useEffect(() => {
-    // S5: the browser session lives in the HttpOnly `pd_session` cookie;
-    // `GET /me` is the only gate, and a 401 redirects to /login/ centrally.
-    void checkSession();
-  }, []);
-
-  return <SettingsScreen active="general" />;
+  // S3(f): the shell mounts only after the `pd_session` probe answers.
+  return (
+    <SessionGate>
+      <SettingsScreen active="general" />
+    </SessionGate>
+  );
 }

@@ -1,15 +1,15 @@
 "use client";
 
-import { useEffect } from "react";
 import { DashboardHomeShell } from "@/components/containers/DashboardHome";
-import { checkSession } from "@/lib/api/client";
+import SessionGate from "./SessionGate";
 
 export default function DashboardPage() {
-  useEffect(() => {
-    // S5: the browser session lives in the HttpOnly `pd_session` cookie;
-    // `GET /me` is the only gate, and a 401 redirects to /login/ centrally.
-    void checkSession();
-  }, []);
-
-  return <DashboardHomeShell />;
+  // S3(f): S5 moved the browser session into the HttpOnly `pd_session` cookie,
+  // so `GET /me` is the only gate; the shell mounts after it answers, never
+  // before (an unauthenticated visit must not flash the dashboard chrome).
+  return (
+    <SessionGate>
+      <DashboardHomeShell />
+    </SessionGate>
+  );
 }

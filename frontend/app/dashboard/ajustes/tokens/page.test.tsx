@@ -51,6 +51,11 @@ function seedRows(): Row[] {
 }
 
 const server = setupServer(
+  // S3(f): the route gates the shell on GET /api/me, so the probe must answer
+  // instead of falling through to the network (S5: 200 models pd_session).
+  http.get("http://test.local/api/me", () =>
+    HttpResponse.json({ id: "u1", email: "you@example.com", display_name: "You" }),
+  ),
   http.get("http://test.local/api/tokens", () => {
     getCalls += 1;
     if (getMode === "fail-once" && getCalls === 1) {
@@ -108,7 +113,9 @@ afterAll(() => server.close());
 describe("tokens page", () => {
   it("lists tokens with name, prefix and status", async () => {
     render(h(TokensPage, null));
-    expect(screen.getByText("Cargando tokens…")).toBeInTheDocument();
+    // S3(f): the route paints the neutral session placeholder first, and only
+    // then mounts the settings shell with the token panel.
+    expect(screen.getByRole("status")).toHaveTextContent("Cargando…");
     expect(await screen.findByText("cli")).toBeInTheDocument();
     expect(screen.getByText("pd_Ab12Cd")).toBeInTheDocument();
     expect(screen.getByText("Activo")).toBeInTheDocument();

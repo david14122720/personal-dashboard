@@ -36,6 +36,11 @@ function categoryRow(id: string, name: string, kind = "finance"): CategoryWire {
 }
 
 const server = setupServer(
+  // S3(f): the route gates the shell on GET /api/me, so the probe must answer
+  // instead of falling through to the network (S5: 200 models pd_session).
+  http.get("http://test.local/api/me", () =>
+    HttpResponse.json({ id: "u1", email: "you@example.com", display_name: "You" }),
+  ),
   http.get("http://test.local/api/accounts", () => {
     return HttpResponse.json([
       { id: "a1", name: "Principal", currency: "COP", balance: "100.00" },
@@ -88,7 +93,9 @@ describe("ajustes page", () => {
     renderPage();
     // W1: the type filter is gone, so the section manages every account.
     const section = await screen.findByRole("region", { name: "Cuentas" });
-    expect(within(section).getByText("Principal")).toBeInTheDocument();
+    // S3(f): the route mounts this section only after the session gate answers,
+    // so the rows have their own read in flight; assert the data, not the mount.
+    expect(await within(section).findByText("Principal")).toBeInTheDocument();
     expect(within(section).getByText("Visa")).toBeInTheDocument();
     expect(within(section).queryByLabelText("Tipo")).not.toBeInTheDocument();
     fireEvent.change(within(section).getByLabelText("Nombre o alias"), {
@@ -103,7 +110,7 @@ describe("ajustes page", () => {
     window.confirm = vi.fn(() => true);
     renderPage();
     const section = await screen.findByRole("region", { name: "Categorías" });
-    expect(within(section).getByText("Sin categorías aún")).toBeInTheDocument();
+    expect(await within(section).findByText("Sin categorías aún")).toBeInTheDocument();
     expect(within(section).queryByLabelText("Tipo")).not.toBeInTheDocument();
     fireEvent.change(within(section).getByLabelText("Nombre"), { target: { value: "Comida" } });
     fireEvent.click(within(section).getByRole("button", { name: "Crear categoría" }));
@@ -142,9 +149,10 @@ describe("ajustes page", () => {
     expect(within(section).getByRole("button", { name: "Reintentar" })).toBeInTheDocument();
   });
 
-  it("renders one settings interface with the three tabs and General current", () => {
+  it("renders one settings interface with the three tabs and General current", async () => {
     renderPage();
-    const tabs = screen.getByRole("navigation", { name: "Secciones de ajustes" });
+    // S3(f): the shell only mounts after the session probe answers.
+    const tabs = await screen.findByRole("navigation", { name: "Secciones de ajustes" });
     const links = within(tabs).getAllByRole("link");
     expect(links.map((link) => link.textContent?.trim())).toEqual([
       "General",
@@ -167,9 +175,9 @@ describe("ajustes page", () => {
 
   // Both settings children leave the five-item mobile tab bar, so the unified
   // interface keeps them one tap away as tabs.
-  it("keeps tokens and sessions one tap away as tabs of the same page", () => {
+  it("keeps tokens and sessions one tap away as tabs of the same page", async () => {
     renderPage();
-    const tabs = screen.getByRole("navigation", { name: "Secciones de ajustes" });
+    const tabs = await screen.findByRole("navigation", { name: "Secciones de ajustes" });
     expect(within(tabs).getByRole("link", { name: "Tokens de API" })).toBeInTheDocument();
     expect(within(tabs).getByRole("link", { name: "Sesiones" })).toBeInTheDocument();
   });

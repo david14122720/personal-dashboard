@@ -41,6 +41,11 @@ describe("root redirect page", () => {
     render(<HomePage />);
 
     expect(screen.getByText("Cargando…")).toBeInTheDocument();
+    // S3(f): the root route is a neutral placeholder until the probe answers —
+    // it must not paint any dashboard chrome it would then have to tear down.
+    expect(screen.queryByRole("navigation")).not.toBeInTheDocument();
+    expect(screen.queryByRole("complementary")).not.toBeInTheDocument();
+    expect(document.querySelector("#app-sidebar")).toBeNull();
     await waitFor(() => expect(replace).toHaveBeenCalledWith("/login/"));
   });
 

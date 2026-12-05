@@ -57,6 +57,11 @@ function seedRows(): Row[] {
 }
 
 const server = setupServer(
+  // S3(f): the route gates the shell on GET /api/me, so the probe must answer
+  // instead of falling through to the network (S5: 200 models pd_session).
+  http.get("http://test.local/api/me", () =>
+    HttpResponse.json({ id: "u1", email: "you@example.com", display_name: "You" }),
+  ),
   http.get("http://test.local/api/sessions", () => {
     getCalls += 1;
     if (getMode === "fail-once" && getCalls === 1) {

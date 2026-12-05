@@ -15,6 +15,12 @@ import { createToken, listTokens, revokeAllTokens, revokeToken, type ApiToken, t
 const EXPIRY_OPTIONS = ["30", "90", "180"] as const;
 const DEFAULT_EXPIRY = "180";
 
+/** S3(e): the one-shot raw secret is the only copy the user will ever get, but
+ * it must not stay in component state (or in the DOM) longer than it takes to
+ * copy it. 60 seconds after it is shown the panel drops it and hides the card;
+ * the token stays usable through its name and prefix in the list. */
+export const TOKEN_AUTO_CLEAR_MS = 60_000;
+
 function formatDate(value: string | null): string {
   if (!value) return t("tokens.never");
   const date = new Date(value);
@@ -64,6 +70,18 @@ export default function ApiTokensPanel() {
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  // S3(e): a pending raw secret is a plaintext credential in page memory, so it
+  // is dropped on a 60s deadline and the deadline is cancelled on unmount (a
+  // token created twice never keeps two live timers, only the newest).
+  useEffect(() => {
+    if (!created) return;
+    const timer = setTimeout(() => {
+      setCreated(null);
+      setCopied(false);
+    }, TOKEN_AUTO_CLEAR_MS);
+    return () => clearTimeout(timer);
+  }, [created]);
 
   async function onCreate(e: React.FormEvent) {
     e.preventDefault();
