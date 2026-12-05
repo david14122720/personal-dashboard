@@ -12,7 +12,12 @@ use chrono::{Duration, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    auth::{middleware, password::verify_password, rate_limit::LoginRateLimiter, tokens},
+    auth::{
+        middleware,
+        password::verify_password,
+        rate_limit::{LoginRateLimiter, ThrottleScope},
+        security_events, tokens,
+    },
     config::TrustedProxy,
     error::AppError,
     state::AppState,
@@ -28,6 +33,13 @@ const LOGIN_LOOKUP_SQL: &str =
 /// days, overriding the configured default of `SESSION_TTL_HOURS` (24h in
 /// production).
 pub const REMEMBER_ME_TTL_HOURS: i64 = 72;
+
+/// The login insert (S1): the session row keeps the peer address and the
+/// sanitized device/browser string the sessions screen shows. `user_agent`
+/// is bound as `$5` after [`security_events::sanitize_user_agent`] stripped
+/// control characters and bounded the length, so a hostile header can neither
+/// grow the row without bound nor inject lines into the logs that quote it.
+const INSERT_SESSION_SQL: &str = "INSERT INTO sessions (user_id, token_hash, expires_at, ip_address, user_agent) VALUES ($1,$2,$3,$4::inet,$5) RETURNING id";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct LoginRequest {
@@ -145,19 +157,31 @@ pub async fn login_handler(
         return Err(AppError::Validation("invalid input".into()));
     }
 
-    // Rate limit before DB work. SEC-004: the key is the peer socket
-    // address; `X-Forwarded-For` is honoured only when the peer is in the
-    // limiter-owned trusted set (DD2/DD3 amendment), and the fixed local
-    // default is used when connect-info is absent. Only the IP budget gates
-    // here; it is what bounds Argon2 work from one source (10/15 min). The
-    // account budget is consulted after a failed verification (audit F-12), so
-    // burning it can never lock the owner out of a correct password.
     let ip = rate_limit_key(peer.0, &headers, state.rate_limiter.trusted_proxies());
     let account = LoginRateLimiter::normalize_account(&email);
-    if let Some(retry) = state.rate_limiter.check_login_ip(ip) {
-        let secs = retry.as_secs().max(1);
-        return Err(AppError::RateLimited(secs));
-    }
+
+    // S2 (L4): one atomic admission decision before any DB or Argon2 work. It
+    // enforces the IP budget (bounds work from one source), the process-wide
+    // verification cap (bounds total Argon2 CPU/memory), the per-account slot
+    // (a parallel burst cannot multiply guesses for one identity) and the
+    // per-account pacing gate (bounds a distributed attack from many sources).
+    // The refusal is identical for known and unknown accounts, and the wait is
+    // bounded and cleared by a successful login, so this is a delay, not a
+    // permanent lockout. Residual risks (in-process state, replicas, restarts,
+    // owner availability under sustained attack) are documented in
+    // `openspec/specs/session-auth/spec.md`.
+    let admission = match state.rate_limiter.try_admit_login(ip, &account) {
+        Ok(admission) => admission,
+        Err(throttle) => {
+            let secs = throttle.retry_after.as_secs().max(1);
+            security_events::login_throttled(&account, ip, throttle.scope, secs);
+            return Err(AppError::RateLimited(secs));
+        }
+    };
+
+    // S1/S3: sanitize once; the session row and the audit event get the same
+    // bounded value, with control characters stripped.
+    let user_agent = security_events::sanitize_user_agent(&headers);
 
     // Fetch user by CITEXT email
     let row = sqlx::query_as::<_, (uuid::Uuid, String, bool)>(LOGIN_LOOKUP_SQL)
@@ -180,12 +204,17 @@ pub async fn login_handler(
         }
     };
     let Some(user_id) = verified_user_id else {
-        state.rate_limiter.record_failure(ip, &account);
-        // Audit F-12: the per-account budget reports pressure only after the
-        // verification failed. A correct password always wins, so an attacker
-        // who knows the email cannot renew a lockout against the owner.
+        // S2: record the failed guess and release the slot in one critical
+        // section, so the failure accounting cannot race another admission.
+        admission.failure();
+        security_events::login_failure(&account, ip, user_agent.as_deref());
+        // The same gate `try_admit_login` uses, so the hint is the truth and
+        // an attacker who knows the e-mail cannot renew an unbounded lockout
+        // against the owner: the delay is capped and a success clears it.
         if let Some(retry) = state.rate_limiter.account_retry(&account) {
-            return Err(AppError::RateLimited(retry.as_secs().max(1)));
+            let secs = retry.as_secs().max(1);
+            security_events::login_throttled(&account, ip, ThrottleScope::Account, secs);
+            return Err(AppError::RateLimited(secs));
         }
         return Err(AppError::Auth);
     };
@@ -203,21 +232,31 @@ pub async fn login_handler(
     let expires_at = Utc::now() + Duration::hours(ttl_hours);
 
     let ip_str = ip.to_string();
-    sqlx::query(
-        "INSERT INTO sessions (user_id, token_hash, expires_at, ip_address) VALUES ($1,$2,$3,$4::inet)",
-    )
-    .bind(user_id)
-    .bind(&token_hash)
-    .bind(expires_at)
-    .bind(&ip_str)
-    .execute(&state.pool)
-    .await
-    .map_err(|_| AppError::Internal)?;
+    // S1: the session row now carries the sanitized device/browser string, so
+    // the sessions screen can show it and a suspicious login is recognizable.
+    // `RETURNING id` feeds the audit event without a second round trip.
+    let session_id: uuid::Uuid = sqlx::query_scalar(INSERT_SESSION_SQL)
+        .bind(user_id)
+        .bind(&token_hash)
+        .bind(expires_at)
+        .bind(&ip_str)
+        .bind(user_agent.as_deref())
+        .fetch_one(&state.pool)
+        .await
+        .map_err(|_| AppError::Internal)?;
 
-    // A2: a successful login clears the account bucket and never consumes the
-    // IP budget; the residual per-account self-lockout is bounded by WINDOW
-    // and documented on the limiter's threshold constants.
-    state.rate_limiter.record_success(&account);
+    // A2: a successful login clears the account bucket (failures + pacing) and
+    // never consumes the IP budget. S2: the slot is released in the same
+    // critical section, so the next attempt sees a consistent state.
+    admission.success();
+    security_events::login_success(
+        user_id,
+        session_id,
+        &account,
+        ip,
+        user_agent.as_deref(),
+        ttl_hours,
+    );
 
     // A7: the response sets a freshly minted session cookie, so it must
     // never be cached. Set here, on this handler only: a global header layer
@@ -240,7 +279,10 @@ pub async fn login_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::rate_limit::LoginRateLimiter;
+    use crate::auth::{
+        rate_limit::{LoginRateLimiter, ThrottleScope},
+        security_events::{self, SecurityEvent},
+    };
     use crate::config::TrustedProxy;
     use crate::state::AppState;
     use axum::extract::FromRequestParts;
@@ -1332,6 +1374,540 @@ mod tests {
         assert_eq!(limiter.count_account(&email), 1);
         assert_eq!(limiter.count_account(&unknown), 1);
         assert_eq!(limiter.count_ip(ip_addr), 2);
+        cleanup_user(&pool, user_id).await;
+    }
+
+    // -- S2 (L4) RED: the account budget must gate BEFORE verification --
+
+    /// Pre-change the account budget was consulted only after a failed Argon2
+    /// verification (audit F-12), so a paced account still reached the database
+    /// and burned one verification per request. `test_state` uses a lazy pool,
+    /// so reaching the DB answers 500: a paced account must instead get 429
+    /// before any DB or Argon2 work.
+    #[tokio::test]
+    async fn paced_account_is_throttled_before_the_database_is_touched() {
+        let limiter = Arc::new(LoginRateLimiter::with_trusted_proxies(Vec::new()));
+        let state = test_state(limiter.clone());
+        for i in 0..5u8 {
+            limiter.record_failure(ip(&format!("10.9.0.{i}")), "Paced@Example.com");
+        }
+
+        let res = login_handler(
+            State(state),
+            PeerAddr(Some(peer("198.51.100.90"))),
+            HeaderMap::new(),
+            Json(LoginRequest {
+                email: "paced@example.com".into(),
+                password: "whatever".into(),
+                remember_me: false,
+            }),
+        )
+        .await;
+
+        assert!(
+            matches!(res, Err(AppError::RateLimited(secs)) if secs >= 1),
+            "a paced account must be refused before any DB/Argon2 work, got {res:?}"
+        );
+    }
+
+    /// The same rule for an account that does not exist. Pacing is keyed on the
+    /// submitted identity, never on the row, so the refusal cannot tell an
+    /// attacker whether the account is real (unknown/inactive parity).
+    #[tokio::test]
+    async fn paced_unknown_account_is_throttled_before_the_database_is_touched() {
+        let limiter = Arc::new(LoginRateLimiter::with_trusted_proxies(Vec::new()));
+        let state = test_state(limiter.clone());
+        for i in 0..5u8 {
+            limiter.record_failure(ip(&format!("10.9.1.{i}")), "ghost-never-seeded@example.com");
+        }
+
+        let res = login_handler(
+            State(state),
+            PeerAddr(Some(peer("198.51.100.91"))),
+            HeaderMap::new(),
+            Json(LoginRequest {
+                email: "ghost-never-seeded@example.com".into(),
+                password: "whatever".into(),
+                remember_me: false,
+            }),
+        )
+        .await;
+
+        assert!(
+            matches!(res, Err(AppError::RateLimited(secs)) if secs >= 1),
+            "an unknown account must be paced exactly like a known one, got {res:?}"
+        );
+    }
+
+    // -- S1/S3: device metadata and structured security events --
+
+    #[test]
+    fn session_insert_persists_the_device_metadata() {
+        assert!(
+            INSERT_SESSION_SQL.contains("user_agent"),
+            "S1: the login insert must persist the sanitized device/browser, got: {INSERT_SESSION_SQL}"
+        );
+        assert!(INSERT_SESSION_SQL.contains("ip_address"));
+        assert!(
+            INSERT_SESSION_SQL.contains("$5"),
+            "the sanitized user agent must be bound, got: {INSERT_SESSION_SQL}"
+        );
+        assert!(
+            INSERT_SESSION_SQL.contains("RETURNING id"),
+            "the audit event needs the session id, got: {INSERT_SESSION_SQL}"
+        );
+    }
+
+    fn user_agent_headers(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(axum::http::header::USER_AGENT, value.parse().unwrap());
+        headers
+    }
+
+    fn bearer_headers(raw: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {raw}").parse().unwrap(),
+        );
+        headers
+    }
+
+    /// S1 end to end: the login row carries a bounded, sanitized device string
+    /// and the sessions screen returns exactly what was stored.
+    #[tokio::test]
+    async fn login_stores_bounded_device_metadata_and_lists_it_back() {
+        let Some(pool) = test_pool() else {
+            eprintln!("SKIP login_stores_bounded_device_metadata_and_lists_it_back: no DATABASE_URL");
+            return;
+        };
+        let ttl_hours = configured_ttl_hours();
+        let (email, password, user_id) = seed_login_user(&pool, "device").await;
+        let long_agent = format!("Mozilla/5.0 (X11; Linux x86_64) {}", "x".repeat(4096));
+        security_events::clear_events();
+
+        let (response_headers, _) = login_handler(
+            State(login_state(&pool, ttl_hours)),
+            PeerAddr(Some(peer("198.51.100.44"))),
+            user_agent_headers(&long_agent),
+            Json(LoginRequest {
+                email,
+                password,
+                remember_me: false,
+            }),
+        )
+        .await
+        .expect("login must succeed");
+        let raw = cookie_token(&set_cookie(&response_headers));
+        let hash = crate::auth::tokens::hash_token(&raw);
+        let (stored_agent, stored_ip): (Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT user_agent, host(ip_address) FROM sessions WHERE token_hash = $1",
+        )
+        .bind(&hash)
+        .fetch_one(&pool)
+        .await
+        .expect("read the stored session metadata");
+
+        let stored_agent = stored_agent.expect("S1: the session must persist the device/browser");
+        assert!(
+            stored_agent.chars().count() <= security_events::MAX_USER_AGENT_LEN,
+            "the stored user agent must stay bounded, got {} chars",
+            stored_agent.chars().count()
+        );
+        assert!(
+            stored_agent.starts_with("Mozilla/5.0"),
+            "the stored value must keep the useful prefix, got {stored_agent:?}"
+        );
+        assert_eq!(stored_ip.as_deref(), Some("198.51.100.44"));
+
+        let listed = crate::routes::sessions::list_sessions_handler(
+            State(login_state(&pool, ttl_hours)),
+            bearer_headers(&raw),
+        )
+        .await
+        .expect("the sessions screen must read the row")
+        .0;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].user_agent.as_deref(), Some(stored_agent.as_str()));
+
+        let events = security_events::take_events();
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                SecurityEvent::LoginSuccess { user_id: id, user_agent: Some(agent), .. }
+                    if *id == user_id && agent == &stored_agent
+            )),
+            "the success event must carry the same bounded metadata, got {events:?}"
+        );
+        cleanup_user(&pool, user_id).await;
+    }
+
+    /// An absent device string must stay NULL (unknown), never a fabricated or
+    /// empty value.
+    #[tokio::test]
+    async fn login_without_a_user_agent_stores_null() {
+        let Some(pool) = test_pool() else {
+            eprintln!("SKIP login_without_a_user_agent_stores_null: no DATABASE_URL");
+            return;
+        };
+        let (email, password, user_id) = seed_login_user(&pool, "no-device").await;
+        let (response_headers, _) = login_handler(
+            State(login_state(&pool, configured_ttl_hours())),
+            PeerAddr(None),
+            HeaderMap::new(),
+            Json(LoginRequest {
+                email,
+                password,
+                remember_me: false,
+            }),
+        )
+        .await
+        .expect("login must succeed");
+        let raw = cookie_token(&set_cookie(&response_headers));
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT user_agent FROM sessions WHERE token_hash = $1")
+                .bind(crate::auth::tokens::hash_token(&raw))
+                .fetch_one(&pool)
+                .await
+                .expect("read user_agent");
+        assert_eq!(stored, None, "an absent User-Agent must stay NULL");
+        cleanup_user(&pool, user_id).await;
+    }
+
+    #[tokio::test]
+    async fn throttled_login_emits_a_structured_event_without_secrets() {
+        security_events::clear_events();
+        let limiter = Arc::new(LoginRateLimiter::with_trusted_proxies(Vec::new()));
+        block_ip(&limiter, ip("198.51.100.11"), 10);
+        let password = "UltraSecret!Passw0rd";
+        let mut headers = user_agent_headers("curl/8.5.0");
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            "Bearer never-logged".parse().unwrap(),
+        );
+
+        let res = login_handler(
+            State(test_state(limiter)),
+            PeerAddr(Some(peer("198.51.100.11"))),
+            headers,
+            Json(LoginRequest {
+                email: "audit-check@example.com".into(),
+                password: password.into(),
+                remember_me: false,
+            }),
+        )
+        .await;
+        assert!(matches!(res, Err(AppError::RateLimited(_))));
+
+        let events = security_events::take_events();
+        assert_eq!(events.len(), 1, "one refusal must emit one event: {events:?}");
+        match &events[0] {
+            SecurityEvent::LoginThrottled {
+                account_ref,
+                scope,
+                retry_after_secs,
+                ..
+            } => {
+                assert_eq!(*scope, ThrottleScope::Ip);
+                assert!(*retry_after_secs >= 1);
+                assert_eq!(account_ref.chars().count(), security_events::ACCOUNT_REF_LEN);
+                assert!(
+                    !account_ref.contains("audit-check"),
+                    "the event must carry the pseudonym, not the address: {account_ref}"
+                );
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        let rendered = format!("{events:?}");
+        for forbidden in [password, "never-logged", "audit-check@example.com", "Bearer"] {
+            assert!(
+                !rendered.contains(forbidden),
+                "the event payload leaked {forbidden:?}: {rendered}"
+            );
+        }
+    }
+
+    /// Captures what the process log actually receives, so a future field that
+    /// serializes the body or a header is caught by a test instead of a review.
+    #[derive(Clone, Default)]
+    struct CapturedLogs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .expect("log buffer lock")
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl CapturedLogs {
+        fn contents(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().expect("log buffer lock")).to_string()
+        }
+    }
+
+    #[tokio::test]
+    async fn security_log_line_contains_no_password_token_or_email() {
+        security_events::install_test_log_floor();
+        let logs = CapturedLogs::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let limiter = Arc::new(LoginRateLimiter::with_trusted_proxies(Vec::new()));
+        block_ip(&limiter, ip("198.51.100.12"), 10);
+        let password = "Sup3rSecret!Value";
+        let mut headers = user_agent_headers("Mozilla/5.0 audit");
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            "Bearer raw-session-token".parse().unwrap(),
+        );
+        header_cookie(&mut headers, "pd_session=raw-cookie-token");
+        let _ = login_handler(
+            State(test_state(limiter)),
+            PeerAddr(Some(peer("198.51.100.12"))),
+            headers,
+            Json(LoginRequest {
+                email: "log-check@example.com".into(),
+                password: password.into(),
+                remember_me: false,
+            }),
+        )
+        .await;
+
+        let captured = logs.contents();
+        assert!(
+            captured.contains("login.throttled"),
+            "the security event must reach the process log: {captured}"
+        );
+        for forbidden in [
+            password,
+            "raw-session-token",
+            "raw-cookie-token",
+            "Bearer",
+            "log-check@example.com",
+        ] {
+            assert!(
+                !captured.contains(forbidden),
+                "the log leaked {forbidden:?}: {captured}"
+            );
+        }
+    }
+
+    fn header_cookie(headers: &mut HeaderMap, value: &str) {
+        headers.insert(axum::http::header::COOKIE, value.parse().unwrap());
+    }
+
+    /// The pacing is bounded: before the pace the attempt is refused without
+    /// touching the DB, and after it the attempt is admitted again. Together
+    /// with `owner_recovers_after_the_pacing_window_elapses` this proves the
+    /// control is a delay, never a permanent lockout.
+    #[tokio::test]
+    async fn paced_account_reopens_after_the_pace() {
+        let limiter = Arc::new(LoginRateLimiter::with_login_policy(
+            Vec::new(),
+            std::time::Duration::from_millis(50),
+            std::time::Duration::from_millis(100),
+            std::time::Duration::from_secs(60),
+        ));
+        let state = test_state(limiter.clone());
+        for i in 0..5u8 {
+            limiter.record_failure(ip(&format!("10.9.2.{i}")), "owner@example.com");
+        }
+        let body = Json(LoginRequest {
+            email: "owner@example.com".into(),
+            password: "whatever".into(),
+            remember_me: false,
+        });
+        let refused = login_handler(
+            State(state.clone()),
+            PeerAddr(Some(peer("198.51.100.92"))),
+            HeaderMap::new(),
+            body.clone(),
+        )
+        .await;
+        assert!(
+            matches!(refused, Err(AppError::RateLimited(secs)) if secs >= 1),
+            "inside the pace the attempt must be refused, got {refused:?}"
+        );
+
+        tokio::time::sleep(std::time::Duration::from_millis(70)).await;
+        let reopened = login_handler(
+            State(state),
+            PeerAddr(Some(peer("198.51.100.92"))),
+            HeaderMap::new(),
+            body,
+        )
+        .await;
+        assert!(
+            matches!(reopened, Err(AppError::Internal)),
+            "after the pace the attempt must reach the DB again, got {reopened:?}"
+        );
+    }
+
+    /// Anti-enumeration under throttling: a real, an inactive and a
+    /// non-existent account get the same status and the same bounded
+    /// `Retry-After`. The gate runs before any row is read, so activity can
+    /// never change the answer.
+    #[tokio::test]
+    async fn known_and_unknown_accounts_receive_identical_throttling() {
+        let Some(pool) = test_pool() else {
+            eprintln!("SKIP known_and_unknown_accounts_receive_identical_throttling: no DATABASE_URL");
+            return;
+        };
+        let (email, _password, user_id) = seed_login_user(&pool, "parity").await;
+        let inactive_email = format!("login-inactive-parity-{}@example.com", uuid::Uuid::new_v4());
+        let inactive_id: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO users (email, password_hash, display_name, is_active) VALUES ($1,$2,$3,false) RETURNING id",
+        )
+        .bind(&inactive_email)
+        .bind("not-a-real-hash")
+        .bind("login parity inactive")
+        .fetch_one(&pool)
+        .await
+        .expect("seed inactive user");
+        let limiter = Arc::new(LoginRateLimiter::with_login_policy(
+            Vec::new(),
+            std::time::Duration::from_secs(30),
+            std::time::Duration::from_secs(30),
+            std::time::Duration::from_secs(900),
+        ));
+        let state = AppState {
+            pool: pool.clone(),
+            session_ttl_hours: 24,
+            rate_limiter: limiter.clone(),
+        };
+        let unknown = format!("ghost-{}@example.com", uuid::Uuid::new_v4());
+        for i in 0..5u8 {
+            limiter.record_failure(ip(&format!("10.9.3.{i}")), &email);
+            limiter.record_failure(ip(&format!("10.9.4.{i}")), &inactive_email);
+            limiter.record_failure(ip(&format!("10.9.5.{i}")), &unknown);
+        }
+
+        let attempt = |account: String, source: &'static str| {
+            login_handler(
+                State(state.clone()),
+                PeerAddr(Some(peer(source))),
+                HeaderMap::new(),
+                Json(LoginRequest {
+                    email: account,
+                    password: "whatever".into(),
+                    remember_me: false,
+                }),
+            )
+        };
+        let know_retry = match attempt(email, "198.51.100.95").await {
+            Err(AppError::RateLimited(secs)) => secs,
+            other => panic!("a paced real account must be throttled, got {other:?}"),
+        };
+        let inactive_retry = match attempt(inactive_email, "198.51.100.97").await {
+            Err(AppError::RateLimited(secs)) => secs,
+            other => panic!("a paced inactive account must be throttled, got {other:?}"),
+        };
+        let unknown_retry = match attempt(unknown, "198.51.100.96").await {
+            Err(AppError::RateLimited(secs)) => secs,
+            other => panic!("a paced unknown account must be throttled, got {other:?}"),
+        };
+        for retry in [know_retry, inactive_retry, unknown_retry] {
+            assert!((1..=30).contains(&retry), "bounded retry, got {retry}");
+        }
+        let spread = know_retry
+            .max(inactive_retry)
+            .max(unknown_retry)
+            - know_retry.min(inactive_retry).min(unknown_retry);
+        assert!(
+            spread <= 1,
+            "the answers must be indistinguishable, got {know_retry}, {inactive_retry}, {unknown_retry}"
+        );
+        cleanup_user(&pool, user_id).await;
+        cleanup_user(&pool, inactive_id).await;
+    }
+
+    /// Owner availability: after the bounded pace the correct password is
+    /// accepted again and the pacing bucket is cleared.
+    #[tokio::test]
+    async fn owner_recovers_after_the_pacing_window_elapses() {
+        let Some(pool) = test_pool() else {
+            eprintln!("SKIP owner_recovers_after_the_pacing_window_elapses: no DATABASE_URL");
+            return;
+        };
+        let ttl_hours = configured_ttl_hours();
+        let (email, password, user_id) = seed_login_user(&pool, "owner-recovery").await;
+        let limiter = Arc::new(LoginRateLimiter::with_login_policy(
+            Vec::new(),
+            std::time::Duration::from_millis(150),
+            std::time::Duration::from_millis(150),
+            std::time::Duration::from_secs(900),
+        ));
+        let state = AppState {
+            pool: pool.clone(),
+            session_ttl_hours: ttl_hours,
+            rate_limiter: limiter.clone(),
+        };
+        for _ in 0..5 {
+            let res = login_handler(
+                State(state.clone()),
+                PeerAddr(None),
+                HeaderMap::new(),
+                Json(LoginRequest {
+                    email: email.clone(),
+                    password: "wrong-password".into(),
+                    remember_me: false,
+                }),
+            )
+            .await;
+            assert!(
+                matches!(res, Err(AppError::Auth) | Err(AppError::RateLimited(_))),
+                "a wrong password must fail, got {res:?}"
+            );
+        }
+        let delayed = login_handler(
+            State(state.clone()),
+            PeerAddr(None),
+            HeaderMap::new(),
+            Json(LoginRequest {
+                email: email.clone(),
+                password: password.clone(),
+                remember_me: false,
+            }),
+        )
+        .await;
+        assert!(
+            matches!(delayed, Err(AppError::RateLimited(_))),
+            "inside the pace even the owner is delayed, got {delayed:?}"
+        );
+
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let res = login_handler(
+            State(state),
+            PeerAddr(None),
+            HeaderMap::new(),
+            Json(LoginRequest {
+                email: email.clone(),
+                password,
+                remember_me: false,
+            }),
+        )
+        .await;
+        assert!(
+            res.is_ok(),
+            "the owner must get in after the bounded pace, got {res:?}"
+        );
+        assert_eq!(
+            limiter.count_account(&email),
+            0,
+            "a successful login must clear the pacing bucket"
+        );
         cleanup_user(&pool, user_id).await;
     }
 }

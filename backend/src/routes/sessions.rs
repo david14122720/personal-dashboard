@@ -12,7 +12,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::{
-    auth::{helper::require_session_user_id, middleware},
+    auth::{helper::require_session_user_id, middleware, security_events},
     error::AppError,
     state::AppState,
 };
@@ -95,12 +95,15 @@ pub async fn delete_sessions_handler(
     let token = middleware::extract_bearer(&headers).ok_or(AppError::Auth)?;
     let user_id = require_session_user_id(&headers, &state.pool).await?;
     let hash = middleware::bearer_hash(&token);
-    sqlx::query(REVOKE_OTHER_SESSIONS_SQL)
+    let res = sqlx::query(REVOKE_OTHER_SESSIONS_SQL)
         .bind(user_id)
         .bind(&hash)
         .execute(&state.pool)
         .await
         .map_err(|_| AppError::Internal)?;
+    // S3: the count is what an investigator needs ("how many sessions did the
+    // revoke-all close?"), and it never includes the presenting hash.
+    security_events::sessions_revoked(user_id, res.rows_affected());
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -400,5 +403,69 @@ mod tests {
         );
         cleanup(&pool, caller_id).await;
         cleanup(&pool, other_id).await;
+    }
+
+    // -- S3: session revocation emits a structured security event --
+
+    fn lazy_state() -> AppState {
+        AppState {
+            pool: sqlx::PgPool::connect_lazy("postgres://localhost:1/unused")
+                .expect("lazy pool construction must succeed"),
+            session_ttl_hours: 24,
+            rate_limiter: Arc::new(LoginRateLimiter::new()),
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_session_management_emits_no_event() {
+        crate::auth::security_events::clear_events();
+        let err = delete_sessions_handler(State(lazy_state()), HeaderMap::new())
+            .await
+            .expect_err("no credential must be 401");
+        assert_eq!(err.into_response().status(), StatusCode::UNAUTHORIZED);
+        let err = list_sessions_handler(State(lazy_state()), HeaderMap::new())
+            .await
+            .expect_err("no credential must be 401");
+        assert_eq!(err.into_response().status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            crate::auth::security_events::take_events().is_empty(),
+            "a rejected request must not fabricate an audit event"
+        );
+    }
+
+    #[tokio::test]
+    async fn revoking_other_sessions_emits_an_event_with_the_count() {
+        let Some(pool) = test_pool() else {
+            eprintln!("SKIP revoking_other_sessions_emits_an_event_with_the_count: no DATABASE_URL");
+            return;
+        };
+        let (user_id, raws) = seed_user_with_sessions(&pool, 3).await;
+        crate::auth::security_events::clear_events();
+        let res = delete_sessions_handler(State(state(pool.clone())), headers(&raws[1]))
+            .await
+            .expect("delete must succeed");
+        assert_eq!(res, StatusCode::NO_CONTENT);
+
+        let events = crate::auth::security_events::take_events();
+        assert_eq!(events.len(), 1, "got {events:?}");
+        match &events[0] {
+            crate::auth::security_events::SecurityEvent::SessionsRevoked {
+                user_id: id,
+                revoked,
+            } => {
+                assert_eq!(*id, user_id);
+                assert_eq!(*revoked, 2, "two siblings were revoked");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        let rendered = format!("{events:?}");
+        for raw in &raws {
+            assert!(!rendered.contains(raw), "the event must never carry a raw token");
+            assert!(
+                !rendered.contains(&middleware::bearer_hash(raw)),
+                "the event must never carry a token hash"
+            );
+        }
+        cleanup(&pool, user_id).await;
     }
 }

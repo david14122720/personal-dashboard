@@ -11,18 +11,41 @@ use uuid::Uuid;
 
 /// Failure budget per client IP: 10 failures / `WINDOW`.
 const MAX_REQUESTS: usize = 10;
-/// Reporting budget per normalized account email: 5 failures / `WINDOW`.
+/// Failures within `WINDOW` after which one account starts pacing (S2).
 ///
-/// This budget never *blocks* an attempt. It is consulted only after a failed
-/// verification, where it turns the generic 401 into a `429` with a
-/// `Retry-After` hint, so an attacker who knows the owner's email cannot lock
-/// the owner out by burning it (audit F-12). The cost of a guess stays bounded
-/// by Argon2id and by the per-IP budget; a successful login clears the bucket.
+/// This budget is consulted *before* verification by
+/// [`LoginRateLimiter::try_admit_login`], which is what makes it constrain
+/// distributed guessing: the key is the attempted account, not the source, so
+/// rotating addresses or replicas of the client cannot bypass it. The delay
+/// starts at [`ACCOUNT_PACE_BASE`] and doubles per extra failure up to
+/// [`ACCOUNT_PACE_MAX`]; a successful login clears it, so the owner is
+/// delayed, never permanently locked out.
 const MAX_ACCOUNT_FAILURES: usize = 5;
 const WINDOW: Duration = Duration::from_secs(15 * 60);
 /// Hard ceiling for distinct keys retained by [`LoginRateLimiter`] (DD5),
-/// applied independently to the IP map and the account map.
+/// applied independently to the IP map, the account map and the mint map.
 const MAX_KEYS: usize = 4096;
+/// First per-account pacing delay (S2): one second at the threshold, then
+/// doubling per extra failure in the window.
+const ACCOUNT_PACE_BASE: Duration = Duration::from_secs(1);
+/// Ceiling of one per-account pacing delay (one `Retry-After`). This is NOT a
+/// total-wait bound: a sustained attacker renews the gate after every admitted
+/// failure, so the owner can be deferred for as long as the guessing continues.
+/// No lockout state persists, the gate expires by itself, and a successful
+/// login clears it; see the availability tradeoffs in the session-auth spec.
+const ACCOUNT_PACE_MAX: Duration = Duration::from_secs(30);
+/// Concurrent verifications admitted for one account. One means a parallel
+/// burst against the same account is serialized: `N` simultaneous requests
+/// produce at most one password guess at a time, so parallelism cannot
+/// multiply guesses.
+const MAX_CONCURRENT_PER_ACCOUNT: usize = 1;
+/// Concurrent credential verifications admitted process-wide (S2). Each
+/// Argon2id verification at the production parameters needs ~19 MiB and two
+/// passes, so a distributed burst must never start one Argon2 per request:
+/// above this cap the answer is `429`, never a queue.
+const MAX_CONCURRENT_LOGINS: usize = 4;
+/// `Retry-After` hint when a slot (not the clock) refused an admission.
+const CONCURRENCY_RETRY: Duration = Duration::from_secs(1);
 /// Mint budget per authenticated user: 10 minted API tokens / hour (T6).
 ///
 /// Token creation is rare and human-driven (a new device, a CI secret), so a
@@ -34,18 +57,59 @@ const MAX_TOKEN_MINTS: usize = 10;
 /// Rolling window for the per-user token-mint budget.
 const TOKEN_MINT_WINDOW: Duration = Duration::from_secs(60 * 60);
 
+/// Which budget refused an admission ([`LoginRateLimiter::try_admit_login`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThrottleScope {
+    /// This source address spent its failure budget.
+    Ip,
+    /// The account is paced, or already has its single verification in flight.
+    Account,
+    /// Process-wide capacity is exhausted: the concurrent-verification cap is
+    /// full, or the admission table is saturated with protected accounts.
+    Load,
+}
+
+impl ThrottleScope {
+    /// Stable label for the structured security event (`scope=...`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ip => "ip",
+            Self::Account => "account",
+            Self::Load => "load",
+        }
+    }
+}
+
+/// Refusal returned by [`LoginRateLimiter::try_admit_login`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoginThrottle {
+    /// Which budget refused the attempt.
+    pub scope: ThrottleScope,
+    /// How long the caller should wait before retrying (at most the window).
+    pub retry_after: Duration,
+}
+
 /// In-process fixed-window rate limiter for `POST /login`, extended in T6
 /// with a per-user mint budget for `POST /api/tokens` (single-replica
-/// assumption documented in design decision 5 applies to both budgets; the
+/// assumption documented in design decision 5 applies to all budgets; the
 /// mint budget rides on this struct so `AppState` stays unchanged).
 ///
-/// Failure-only (A2): successful logins consume no quota and clear the
-/// account bucket. The two login buckets play different roles: the IP bucket
-/// is the only pre-verification gate ([`Self::check_login_ip`]), so it is what
-/// bounds Argon2 work from one source, while the account bucket reports
-/// pressure after the fact ([`Self::account_retry`]) and can never refuse a
-/// correct password. Account keys are edge-trimmed and lowercased so `CITEXT`
-/// casing cannot split one account across two buckets.
+/// Login admission (S2/L4) is a single atomic decision: the IP budget, the
+/// process-wide concurrency cap, the per-account concurrency slot and the
+/// per-account pacing gate are evaluated and reserved under one lock, so no
+/// two concurrent attempts can both see a free slot. The IP bucket is what
+/// bounds Argon2 work from one source; the account bucket is what bounds a
+/// distributed attack against one identity (many sources). Only per-process
+/// state is involved (no cross-replica protection), no persistent lockout is
+/// written, and a success clears the account gate. The per-refusal wait is
+/// capped at `ACCOUNT_PACE_MAX`, but a sustained attacker renews it: the
+/// owner's total wait is not bounded while guessing continues (availability
+/// tradeoff documented in `openspec/specs/session-auth/spec.md`, together with
+/// the `429` every caller gets at process-wide saturation). Cross-account
+/// credential stuffing (one guess per account from many sources) is bounded by
+/// the source budget and `MAX_CONCURRENT_LOGINS`, not by the account gate; a
+/// global failure budget was rejected because an attacker could then turn
+/// legitimate logins into `429`s.
 ///
 /// Token mints are the opposite: every *successful* mint consumes quota
 /// (validation/DB failures mint nothing), so probing names never burns the
@@ -58,16 +122,47 @@ pub struct LoginRateLimiter {
     max_keys: usize,
     max_token_mints: usize,
     token_mint_window: Duration,
+    account_pace: Duration,
+    account_pace_max: Duration,
     trusted_proxies: Vec<TrustedProxy>,
 }
 
 /// The maps share one mutex: every request either inspects or
-/// updates them, so a single critical section keeps them consistent.
+/// updates them, so a single critical section keeps them consistent and makes
+/// an admission atomic (no check-then-record window).
 #[derive(Default)]
 struct LimiterState {
     by_ip: HashMap<IpAddr, Vec<Instant>>,
-    by_account: HashMap<String, Vec<Instant>>,
+    by_account: HashMap<String, AccountState>,
     by_token_minter: HashMap<Uuid, Vec<Instant>>,
+    /// Admitted verifications not yet resolved, across all accounts.
+    in_flight: usize,
+}
+
+/// One account's failure window plus its S2 admission state.
+#[derive(Default)]
+struct AccountState {
+    /// Failed verifications inside `WINDOW`.
+    failures: Vec<Instant>,
+    /// Admitted verifications not yet resolved (bounded by
+    /// `MAX_CONCURRENT_PER_ACCOUNT`).
+    in_flight: usize,
+    /// Earliest instant at which the next attempt may be verified.
+    next_admission: Option<Instant>,
+}
+
+impl AccountState {
+    fn is_paced(&self, now: Instant) -> bool {
+        self.next_admission.is_some_and(|at| at > now)
+    }
+
+    fn last_failure(&self) -> Option<Instant> {
+        self.failures.last().copied()
+    }
+
+    fn is_idle(&self, now: Instant) -> bool {
+        self.failures.is_empty() && self.in_flight == 0 && !self.is_paced(now)
+    }
 }
 
 impl Default for LoginRateLimiter {
@@ -78,20 +173,45 @@ impl Default for LoginRateLimiter {
 
 impl LoginRateLimiter {
     pub fn new() -> Self {
-        Self {
-            inner: Mutex::new(LimiterState::default()),
-            max_requests: MAX_REQUESTS,
-            max_account_failures: MAX_ACCOUNT_FAILURES,
-            window: WINDOW,
-            max_keys: MAX_KEYS,
-            max_token_mints: MAX_TOKEN_MINTS,
-            token_mint_window: TOKEN_MINT_WINDOW,
+        Self::with_policy(
             // SEC-004/DD3 amendment: the trusted set lives here instead of a
             // new `AppState` field. `Config::from_env` already validated the
             // same variable at startup (a malformed token aborts the
             // process); if this constructor ever sees a malformed value it
             // fails closed to "trust nobody".
-            trusted_proxies: trusted_proxies_from_env().unwrap_or_default(),
+            WINDOW,
+            ACCOUNT_PACE_BASE,
+            ACCOUNT_PACE_MAX,
+            MAX_KEYS,
+            MAX_TOKEN_MINTS,
+            TOKEN_MINT_WINDOW,
+            trusted_proxies_from_env().unwrap_or_default(),
+        )
+    }
+
+    /// Single constructor for every budget, so a new knob cannot be wired into
+    /// production and forgotten in a test helper.
+    #[allow(clippy::too_many_arguments)]
+    fn with_policy(
+        window: Duration,
+        account_pace: Duration,
+        account_pace_max: Duration,
+        max_keys: usize,
+        max_token_mints: usize,
+        token_mint_window: Duration,
+        trusted_proxies: Vec<TrustedProxy>,
+    ) -> Self {
+        Self {
+            inner: Mutex::new(LimiterState::default()),
+            max_requests: MAX_REQUESTS,
+            max_account_failures: MAX_ACCOUNT_FAILURES,
+            window,
+            max_keys,
+            max_token_mints,
+            token_mint_window,
+            account_pace,
+            account_pace_max,
+            trusted_proxies,
         }
     }
 
@@ -104,31 +224,29 @@ impl LoginRateLimiter {
     /// Test helper with custom window.
     #[cfg(test)]
     fn with_window(window: Duration) -> Self {
-        Self {
-            inner: Mutex::new(LimiterState::default()),
-            max_requests: MAX_REQUESTS,
-            max_account_failures: MAX_ACCOUNT_FAILURES,
+        Self::with_policy(
             window,
-            max_keys: MAX_KEYS,
-            max_token_mints: MAX_TOKEN_MINTS,
-            token_mint_window: TOKEN_MINT_WINDOW,
-            trusted_proxies: Vec::new(),
-        }
+            ACCOUNT_PACE_BASE,
+            ACCOUNT_PACE_MAX,
+            MAX_KEYS,
+            MAX_TOKEN_MINTS,
+            TOKEN_MINT_WINDOW,
+            Vec::new(),
+        )
     }
 
     /// Test helper with custom window and key cap.
     #[cfg(test)]
     fn with_limits(window: Duration, max_keys: usize) -> Self {
-        Self {
-            inner: Mutex::new(LimiterState::default()),
-            max_requests: MAX_REQUESTS,
-            max_account_failures: MAX_ACCOUNT_FAILURES,
+        Self::with_policy(
             window,
+            ACCOUNT_PACE_BASE,
+            ACCOUNT_PACE_MAX,
             max_keys,
-            max_token_mints: MAX_TOKEN_MINTS,
-            token_mint_window: TOKEN_MINT_WINDOW,
-            trusted_proxies: Vec::new(),
-        }
+            MAX_TOKEN_MINTS,
+            TOKEN_MINT_WINDOW,
+            Vec::new(),
+        )
     }
 
     /// Test helper with a custom token-mint budget (T6 handler tests mint
@@ -139,32 +257,50 @@ impl LoginRateLimiter {
         max_token_mints: usize,
         max_keys: usize,
     ) -> Self {
-        Self {
-            inner: Mutex::new(LimiterState::default()),
-            max_requests: MAX_REQUESTS,
-            max_account_failures: MAX_ACCOUNT_FAILURES,
-            window: WINDOW,
+        Self::with_policy(
+            WINDOW,
+            ACCOUNT_PACE_BASE,
+            ACCOUNT_PACE_MAX,
             max_keys,
             max_token_mints,
             token_mint_window,
-            trusted_proxies: Vec::new(),
-        }
+            Vec::new(),
+        )
     }
 
     /// Test helper with an explicit trusted-proxy set (used by the login
     /// handler tests, which must not depend on the process environment).
     #[cfg(test)]
     pub(crate) fn with_trusted_proxies(trusted: Vec<TrustedProxy>) -> Self {
-        Self {
-            inner: Mutex::new(LimiterState::default()),
-            max_requests: MAX_REQUESTS,
-            max_account_failures: MAX_ACCOUNT_FAILURES,
-            window: WINDOW,
-            max_keys: MAX_KEYS,
-            max_token_mints: MAX_TOKEN_MINTS,
-            token_mint_window: TOKEN_MINT_WINDOW,
-            trusted_proxies: trusted,
-        }
+        Self::with_policy(
+            WINDOW,
+            ACCOUNT_PACE_BASE,
+            ACCOUNT_PACE_MAX,
+            MAX_KEYS,
+            MAX_TOKEN_MINTS,
+            TOKEN_MINT_WINDOW,
+            trusted,
+        )
+    }
+
+    /// Test helper with a custom window and pacing policy (S2 tests use tens
+    /// of milliseconds instead of the production seconds).
+    #[cfg(test)]
+    pub(crate) fn with_login_policy(
+        trusted: Vec<TrustedProxy>,
+        account_pace: Duration,
+        account_pace_max: Duration,
+        window: Duration,
+    ) -> Self {
+        Self::with_policy(
+            window,
+            account_pace,
+            account_pace_max,
+            MAX_KEYS,
+            MAX_TOKEN_MINTS,
+            TOKEN_MINT_WINDOW,
+            trusted,
+        )
     }
 
     /// Normalized account key: trimmed and lowercased, matching the `CITEXT`
@@ -173,14 +309,11 @@ impl LoginRateLimiter {
         email.trim().to_lowercase()
     }
 
-    /// Gate `POST /login` before any DB or Argon2 work. Only the IP bucket can
-    /// refuse an attempt here: this is what bounds password-verification work
-    /// from one source. Returns `None` while the source has budget left, or
-    /// `Some(retry_after)` once it is spent. Never records anything.
-    ///
-    /// The account budget is deliberately absent from this gate (audit F-12):
-    /// rejecting on it before verifying let anyone who knew the owner's email
-    /// lock the owner out with five guesses, renewable forever.
+    /// Gate `POST /login` on the IP bucket alone, without reserving anything.
+    /// Returns `None` while the source has budget left, or `Some(retry_after)`
+    /// once it is spent. Kept for source-only checks; the request path uses
+    /// [`Self::try_admit_login`], which applies every budget atomically.
+    #[allow(dead_code)]
     pub fn check_login_ip(&self, ip: IpAddr) -> Option<Duration> {
         // SEC-005: a poisoned lock must not panic inside the request path;
         // recover the guard and keep serving.
@@ -195,57 +328,228 @@ impl LoginRateLimiter {
         )
     }
 
-    /// Remaining wait for the account bucket, or `None` while it still has
-    /// room. Call this **after** a failed verification to decide between the
-    /// generic 401 and a `429` with `Retry-After`. Never call it as a gate: a
-    /// correct password must be accepted even when the budget is exhausted.
-    pub fn account_retry(&self, account: &str) -> Option<Duration> {
-        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        prune(&mut state.by_account, self.window, now);
-        let account = Self::normalize_account(account);
-        blocked_for(
-            state.by_account.get(&account),
-            self.max_account_failures,
-            self.window,
-            now,
-        )
-    }
-
-    /// Record one failed authentication against both buckets. Called only
-    /// after Argon2 verification returned false (or the row was missing /
-    /// inactive, which also verifies against the dummy hash).
-    pub fn record_failure(&self, ip: IpAddr, account: &str) {
+    /// Atomically decide whether this `(source, account)` attempt may run a
+    /// credential verification, reserving the slot when it may (S2/L4).
+    ///
+    /// The IP budget, the process-wide concurrency cap, the per-account
+    /// concurrency slot and the per-account pacing gate are evaluated and the
+    /// reservation recorded under one lock acquisition, so two concurrent
+    /// attempts can never both observe a free slot (this closes the
+    /// check-then-record window of the old failure-only accounting). Nothing
+    /// is counted as a guess here: the caller resolves the returned
+    /// [`LoginAdmission`] after verifying, or simply drops it when no
+    /// verification happened (DB error, cancellation), which releases the slot
+    /// without charging the owner a failure.
+    pub fn try_admit_login(
+        &self,
+        ip: IpAddr,
+        account: &str,
+    ) -> Result<LoginAdmission<'_>, LoginThrottle> {
+        // SEC-005: same poison-recovery discipline as every other path.
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         prune(&mut state.by_ip, self.window, now);
-        prune(&mut state.by_account, self.window, now);
-
+        prune_accounts(&mut state.by_account, self.window, now);
         let account = Self::normalize_account(account);
-        bound_keys(
-            &mut state.by_ip,
-            &ip,
+
+        if let Some(retry_after) = blocked_for(
+            state.by_ip.get(&ip),
             self.max_requests,
-            self.max_keys,
-        );
-        bound_keys(
+            self.window,
+            now,
+        ) {
+            return Err(LoginThrottle {
+                scope: ThrottleScope::Ip,
+                retry_after,
+            });
+        }
+        if state.in_flight >= MAX_CONCURRENT_LOGINS {
+            return Err(LoginThrottle {
+                scope: ThrottleScope::Load,
+                retry_after: CONCURRENCY_RETRY,
+            });
+        }
+        if let Some(entry) = state.by_account.get(&account) {
+            if entry.in_flight >= MAX_CONCURRENT_PER_ACCOUNT {
+                return Err(LoginThrottle {
+                    scope: ThrottleScope::Account,
+                    retry_after: CONCURRENCY_RETRY,
+                });
+            }
+            if entry.is_paced(now) {
+                let retry_after = entry
+                    .next_admission
+                    .map(|at| at.saturating_duration_since(now))
+                    .unwrap_or(CONCURRENCY_RETRY);
+                return Err(LoginThrottle {
+                    scope: ThrottleScope::Account,
+                    retry_after,
+                });
+            }
+        }
+
+        if !bound_account_keys(
             &mut state.by_account,
             &account,
             self.max_account_failures,
             self.max_keys,
-        );
-        state.by_ip.entry(ip).or_default().push(now);
-        state.by_account.entry(account).or_default().push(now);
+            now,
+        ) {
+            // Fail closed: the table is full of protected entries, and evicting
+            // one would drop an in-flight/paced account (parallel verification
+            // for one identity, or a reset guessing budget). New accounts wait
+            // for a slot instead; the map never grows past `max_keys`.
+            return Err(LoginThrottle {
+                scope: ThrottleScope::Load,
+                retry_after: CONCURRENCY_RETRY,
+            });
+        }
+        state
+            .by_account
+            .entry(account.clone())
+            .or_default()
+            .in_flight += 1;
+        state.in_flight += 1;
+        Ok(LoginAdmission {
+            limiter: self,
+            ip,
+            account,
+            resolved: false,
+        })
     }
 
-    /// Clear the account bucket after a successful login. The IP bucket is
-    /// deliberately untouched: failures from an IP stay visible even when a
-    /// later account on it succeeds.
+    /// Remaining pacing wait for the account, or `None` while it may verify
+    /// again. Safe to call after a failed verification to turn the generic 401
+    /// into a `429` with a `Retry-After` hint; it is the same gate
+    /// [`Self::try_admit_login`] refuses with, so the hint is the truth.
+    pub fn account_retry(&self, account: &str) -> Option<Duration> {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        prune_accounts(&mut state.by_account, self.window, now);
+        let entry = state.by_account.get(&Self::normalize_account(account))?;
+        if !entry.is_paced(now) {
+            return None;
+        }
+        entry
+            .next_admission
+            .map(|at| at.saturating_duration_since(now))
+    }
+
+    /// Record one failed authentication against both buckets. Request paths
+    /// must go through [`Self::try_admit_login`] and
+    /// [`LoginAdmission::failure`] so a failure can never be recorded without
+    /// an admission; this method is the resolution path (and the suite).
+    #[allow(dead_code)]
+    pub fn record_failure(&self, ip: IpAddr, account: &str) {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        prune(&mut state.by_ip, self.window, now);
+        prune_accounts(&mut state.by_account, self.window, now);
+        self.note_failure(&mut state, ip, account, now);
+    }
+
+    /// Clear the account bucket after a successful login: failures, pacing and
+    /// any stale gate disappear, so an owner who authenticates is never
+    /// punished by earlier guesses. The IP bucket is deliberately untouched:
+    /// failures from a source stay visible even when a later account on it
+    /// succeeds.
+    #[allow(dead_code)]
     pub fn record_success(&self, account: &str) {
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        prune(&mut state.by_account, self.window, now);
-        state.by_account.remove(&Self::normalize_account(account));
+        prune_accounts(&mut state.by_account, self.window, now);
+        self.note_success(&mut state, account, now);
+    }
+
+    fn note_failure(&self, state: &mut LimiterState, ip: IpAddr, account: &str, now: Instant) {
+        bound_keys(&mut state.by_ip, &ip, self.max_requests, self.max_keys);
+        state.by_ip.entry(ip).or_default().push(now);
+        let account = Self::normalize_account(account);
+        // The source failure above always counts. The account failure is only
+        // stored when the table can make room without evicting protected
+        // state: at saturation it is dropped instead (an explicit, bounded
+        // tradeoff) so an actively paced/in-flight account never loses its
+        // gate to an unrelated newcomer.
+        if !bound_account_keys(
+            &mut state.by_account,
+            &account,
+            self.max_account_failures,
+            self.max_keys,
+            now,
+        ) {
+            return;
+        }
+        let entry = state.by_account.entry(account).or_default();
+        entry.failures.retain(|t| now.duration_since(*t) < self.window);
+        entry.failures.push(now);
+        // Pacing is derived from the failures still inside the window, so it
+        // drains on its own and there is no streak counter that could go stale.
+        if entry.failures.len() >= self.max_account_failures {
+            entry.next_admission = Some(now + self.account_delay(entry.failures.len()));
+        }
+    }
+
+    fn note_success(&self, state: &mut LimiterState, account: &str, now: Instant) {
+        let key = Self::normalize_account(account);
+        let mut idle = false;
+        if let Some(entry) = state.by_account.get_mut(&key) {
+            entry.failures.clear();
+            entry.next_admission = None;
+            idle = entry.is_idle(now);
+        }
+        if idle {
+            state.by_account.remove(&key);
+        }
+    }
+
+    /// Pacing delay after `failures` failures inside the window:
+    /// `base * 2^(failures - threshold)`, capped by `account_pace_max` and by
+    /// the window itself.
+    fn account_delay(&self, failures: usize) -> Duration {
+        let steps = failures
+            .saturating_sub(self.max_account_failures)
+            .min(16) as u32;
+        self.account_pace
+            .saturating_mul(1u32 << steps)
+            .min(self.account_pace_max)
+            .min(self.window)
+    }
+
+    /// Resolve an admission in a single critical section: record the outcome
+    /// and release the in-flight slot together, so a concurrent attempt can
+    /// never be admitted between the two.
+    fn resolve_admission(&self, ip: IpAddr, account: &str, success: bool) {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        prune(&mut state.by_ip, self.window, now);
+        prune_accounts(&mut state.by_account, self.window, now);
+        if success {
+            self.note_success(&mut state, account, now);
+        } else {
+            self.note_failure(&mut state, ip, account, now);
+        }
+        self.release_slot(&mut state, account, now);
+    }
+
+    /// Release an admission that produced no verdict (DB error, cancellation).
+    fn release_admission(&self, account: &str) {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        prune_accounts(&mut state.by_account, self.window, now);
+        self.release_slot(&mut state, account, now);
+    }
+
+    fn release_slot(&self, state: &mut LimiterState, account: &str, now: Instant) {
+        let key = Self::normalize_account(account);
+        let mut idle = false;
+        if let Some(entry) = state.by_account.get_mut(&key) {
+            entry.in_flight = entry.in_flight.saturating_sub(1);
+            idle = entry.is_idle(now);
+        }
+        if idle {
+            state.by_account.remove(&key);
+        }
+        state.in_flight = state.in_flight.saturating_sub(1);
     }
 
     /// Reserve one slot in the caller's mint budget for `POST /api/tokens`.
@@ -324,7 +628,7 @@ impl LoginRateLimiter {
         state
             .by_account
             .get(&Self::normalize_account(account))
-            .map_or(0, |v| v.len())
+            .map_or(0, |entry| entry.failures.len())
     }
 
     #[allow(dead_code)]
@@ -391,12 +695,60 @@ impl Drop for TokenMintReservation<'_> {
     }
 }
 
+/// One admitted credential verification (S2/L4).
+///
+/// Holding this guard means the `(source, account)` slot is reserved: no other
+/// request can start a parallel verification for the same account, and the
+/// process-wide cap counts it. The request path must call exactly one of
+/// [`success`](Self::success) or [`failure`](Self::failure) once it has a
+/// verdict; dropping the guard without resolving it (DB error, cancellation,
+/// panic) releases the slot without charging a failed guess against the owner.
+pub struct LoginAdmission<'a> {
+    limiter: &'a LoginRateLimiter,
+    ip: IpAddr,
+    account: String,
+    resolved: bool,
+}
+
+impl LoginAdmission<'_> {
+    /// The credentials were accepted: clear the account's failures and pacing.
+    pub fn success(mut self) {
+        self.limiter.resolve_admission(self.ip, &self.account, true);
+        self.resolved = true;
+    }
+
+    /// The credentials were rejected: count the guess and set the pacing gate.
+    pub fn failure(mut self) {
+        self.limiter
+            .resolve_admission(self.ip, &self.account, false);
+        self.resolved = true;
+    }
+}
+
+impl Drop for LoginAdmission<'_> {
+    fn drop(&mut self) {
+        if !self.resolved {
+            self.limiter.release_admission(&self.account);
+        }
+    }
+}
+
 /// Drop attempts outside the window and any key left empty, so neither map
 /// can accrete stale keys.
 fn prune<K>(map: &mut HashMap<K, Vec<Instant>>, window: Duration, now: Instant) {
     map.retain(|_, entries| {
         entries.retain(|t| now.duration_since(*t) < window);
         !entries.is_empty()
+    });
+}
+
+/// Drop account entries that are neither failing, verified nor paced. A future
+/// `next_admission` keeps a key alive even after its failure window drained:
+/// that gate is the pacing the account is currently under.
+fn prune_accounts(map: &mut HashMap<String, AccountState>, window: Duration, now: Instant) {
+    map.retain(|_, entry| {
+        entry.failures.retain(|t| now.duration_since(*t) < window);
+        !entry.is_idle(now)
     });
 }
 
@@ -443,6 +795,43 @@ fn bound_keys<K: Eq + Hash + Clone>(
     });
     if let Some(victim) = victim {
         map.remove(&victim);
+    }
+}
+
+/// Make room for `incoming` in the account map, evicting only the least
+/// recently failing *unprotected* key when the map is full.
+///
+/// Returns `false` when the map is at `max_keys` and every entry is protected
+/// (a verification in flight, a pending pacing gate, or an exhausted failure
+/// budget). The caller must then fail closed: evicting protected state would
+/// allow two verifications for one account to run at once and silently reset a
+/// budget that is actively under attack. The map therefore never exceeds
+/// `max_keys` and no protected entry is dropped by eviction; the availability
+/// cost is an explicit `429` for new accounts while the table is saturated.
+fn bound_account_keys(
+    map: &mut HashMap<String, AccountState>,
+    incoming: &str,
+    key_limit: usize,
+    max_keys: usize,
+    now: Instant,
+) -> bool {
+    if map.contains_key(incoming) || map.len() < max_keys {
+        return true;
+    }
+    let protected = |entry: &AccountState| {
+        entry.is_paced(now) || entry.in_flight > 0 || entry.failures.len() >= key_limit
+    };
+    let victim = map
+        .iter()
+        .filter(|(_, entry)| !protected(entry))
+        .min_by_key(|(_, entry)| entry.last_failure())
+        .map(|(key, _)| key.clone());
+    match victim {
+        Some(victim) => {
+            map.remove(&victim);
+            true
+        }
+        None => false,
     }
 }
 
@@ -716,6 +1105,362 @@ mod tests {
         assert!(
             limiter.check_login_ip(ip_n(200)).is_none(),
             "a legitimate login must still pass after the flood"
+        );
+    }
+
+    // -- S2 (L4): atomic admission control --
+
+    /// Pacing starts on the `MAX_ACCOUNT_FAILURES`-th failure and doubles per
+    /// extra failure inside the window, never above the cap (or the window).
+    #[test]
+    fn account_pacing_grows_exponentially_and_stays_capped() {
+        let limiter = LoginRateLimiter::with_login_policy(
+            Vec::new(),
+            Duration::from_secs(1),
+            Duration::from_secs(30),
+            Duration::from_secs(900),
+        );
+        assert_eq!(
+            limiter.account_delay(MAX_ACCOUNT_FAILURES),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            limiter.account_delay(MAX_ACCOUNT_FAILURES + 1),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            limiter.account_delay(MAX_ACCOUNT_FAILURES + 2),
+            Duration::from_secs(4)
+        );
+        assert_eq!(
+            limiter.account_delay(MAX_ACCOUNT_FAILURES + 20),
+            Duration::from_secs(30),
+            "the owner wait must stay bounded by the cap"
+        );
+        let window_bound = LoginRateLimiter::with_login_policy(
+            Vec::new(),
+            Duration::from_secs(60),
+            Duration::from_secs(120),
+            Duration::from_secs(5),
+        );
+        assert_eq!(
+            window_bound.account_delay(MAX_ACCOUNT_FAILURES),
+            Duration::from_secs(5),
+            "the delay can never outlive the window it is counted in"
+        );
+    }
+
+    #[test]
+    fn paced_account_is_refused_then_recovers_after_the_pace() {
+        let limiter = LoginRateLimiter::with_login_policy(
+            Vec::new(),
+            Duration::from_millis(40),
+            Duration::from_millis(80),
+            Duration::from_secs(60),
+        );
+        let account = "owner@example.com";
+        for i in 0..MAX_ACCOUNT_FAILURES {
+            limiter.record_failure(ip_n(i as u8 + 1), account);
+        }
+        let throttle = limiter
+            .try_admit_login(ip_n(50), account)
+            .err()
+            .expect("an exhausted account must be refused before verification");
+        assert_eq!(throttle.scope, ThrottleScope::Account);
+        assert!(throttle.retry_after > Duration::ZERO);
+        assert!(throttle.retry_after <= Duration::from_millis(40));
+
+        std::thread::sleep(Duration::from_millis(60));
+        let admission = limiter
+            .try_admit_login(ip_n(50), account)
+            .expect("the owner must be admitted once the pace elapses");
+        admission.success();
+        assert!(
+            limiter.try_admit_login(ip_n(50), account).is_ok(),
+            "a successful login must clear the pacing for the next attempt"
+        );
+    }
+
+    #[test]
+    fn admission_keeps_the_ip_gate_first() {
+        let limiter = LoginRateLimiter::new();
+        for i in 0..MAX_REQUESTS {
+            limiter.record_failure(ip(), &format!("flood-{i}@example.com"));
+        }
+        let throttle = limiter
+            .try_admit_login(ip(), "owner@example.com")
+            .err()
+            .expect("a blocked source must be refused");
+        assert_eq!(throttle.scope, ThrottleScope::Ip);
+        assert!(throttle.retry_after > Duration::ZERO);
+        assert!(throttle.retry_after <= WINDOW);
+        assert!(
+            limiter.try_admit_login(ip_n(9), "owner@example.com").is_ok(),
+            "another source must keep its own IP budget"
+        );
+    }
+
+    /// L4: a parallel burst for one account must never multiply Argon2 work.
+    /// The check and the in-flight reservation happen under one lock, so only
+    /// one thread can win even when every thread crosses the barrier together.
+    #[test]
+    fn only_one_verification_per_account_can_be_in_flight() {
+        use std::{
+            sync::{
+                atomic::{AtomicUsize, Ordering},
+                Arc, Barrier,
+            },
+            thread,
+        };
+
+        let burst = 24usize;
+        let limiter = Arc::new(LoginRateLimiter::with_login_policy(
+            Vec::new(),
+            Duration::from_secs(1),
+            Duration::from_secs(30),
+            Duration::from_secs(900),
+        ));
+        let start = Arc::new(Barrier::new(burst));
+        let attempted = Arc::new(Barrier::new(burst));
+        let admitted = Arc::new(AtomicUsize::new(0));
+        let account_throttles = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::with_capacity(burst);
+        for i in 0..burst {
+            let limiter = Arc::clone(&limiter);
+            let start = Arc::clone(&start);
+            let attempted = Arc::clone(&attempted);
+            let admitted = Arc::clone(&admitted);
+            let account_throttles = Arc::clone(&account_throttles);
+            handles.push(thread::spawn(move || {
+                start.wait();
+                let guard = limiter.try_admit_login(ip_n(i as u8), "owner@example.com");
+                match &guard {
+                    Ok(_) => {
+                        admitted.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Err(throttle) if throttle.scope == ThrottleScope::Account => {
+                        account_throttles.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Err(_) => {}
+                }
+                // Hold the admitted slot until every thread has attempted, so
+                // the serialization is what the assertion observes.
+                attempted.wait();
+                drop(guard);
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("burst thread must not panic");
+        }
+        assert_eq!(
+            admitted.load(Ordering::SeqCst),
+            1,
+            "a parallel burst must not multiply verifications for one account"
+        );
+        assert_eq!(account_throttles.load(Ordering::SeqCst), burst - 1);
+    }
+
+    /// The per-account gate cannot help a burst that uses a distinct account
+    /// per source, so a process-wide cap bounds concurrent Argon2 work (~19 MiB
+    /// and two passes each at the production parameters).
+    #[test]
+    fn global_verification_cap_bounds_a_distributed_burst() {
+        use std::{
+            sync::{
+                atomic::{AtomicUsize, Ordering},
+                Arc, Barrier,
+            },
+            thread,
+        };
+
+        let burst = MAX_CONCURRENT_LOGINS + 8;
+        let limiter = Arc::new(LoginRateLimiter::with_login_policy(
+            Vec::new(),
+            Duration::from_secs(1),
+            Duration::from_secs(30),
+            Duration::from_secs(900),
+        ));
+        let start = Arc::new(Barrier::new(burst));
+        let attempted = Arc::new(Barrier::new(burst));
+        let admitted = Arc::new(AtomicUsize::new(0));
+        let load_throttles = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::with_capacity(burst);
+        for i in 0..burst {
+            let limiter = Arc::clone(&limiter);
+            let start = Arc::clone(&start);
+            let attempted = Arc::clone(&attempted);
+            let admitted = Arc::clone(&admitted);
+            let load_throttles = Arc::clone(&load_throttles);
+            handles.push(thread::spawn(move || {
+                let account = format!("burst-{i}@example.com");
+                start.wait();
+                let guard = limiter.try_admit_login(ip_n(i as u8), &account);
+                match &guard {
+                    Ok(_) => {
+                        admitted.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Err(throttle) if throttle.scope == ThrottleScope::Load => {
+                        load_throttles.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Err(_) => {}
+                }
+                attempted.wait();
+                drop(guard);
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("burst thread must not panic");
+        }
+        assert_eq!(
+            admitted.load(Ordering::SeqCst),
+            MAX_CONCURRENT_LOGINS,
+            "the global cap must bound concurrent verifications"
+        );
+        assert_eq!(load_throttles.load(Ordering::SeqCst), burst - MAX_CONCURRENT_LOGINS);
+    }
+
+    /// A DB error, a cancellation or a panic after admission must release the
+    /// slot without recording a guess: otherwise an attacker could burn the
+    /// owner's bucket with requests that never verified a password.
+    #[test]
+    fn dropping_an_admission_never_records_a_failure_and_frees_the_slot() {
+        let limiter = LoginRateLimiter::with_login_policy(
+            Vec::new(),
+            Duration::from_secs(1),
+            Duration::from_secs(30),
+            Duration::from_secs(900),
+        );
+        let admission = limiter
+            .try_admit_login(ip_n(1), "owner@example.com")
+            .expect("first admission");
+        assert!(
+            limiter.try_admit_login(ip_n(1), "owner@example.com").is_err(),
+            "the account slot must stay held while the guard lives"
+        );
+        drop(admission);
+        assert_eq!(
+            limiter.count_account("owner@example.com"),
+            0,
+            "an unresolved admission must not count as a failed guess"
+        );
+        assert_eq!(limiter.count_ip(ip_n(1)), 0);
+        assert!(limiter.try_admit_login(ip_n(1), "owner@example.com").is_ok());
+    }
+
+    /// Anti-enumeration: the refusal is a property of the submitted identity,
+    /// so a real row and a non-existent one are paced exactly alike.
+    #[test]
+    fn known_and_unknown_accounts_are_paced_identically() {
+        let limiter = LoginRateLimiter::with_login_policy(
+            Vec::new(),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(60),
+        );
+        for i in 0..MAX_ACCOUNT_FAILURES {
+            limiter.record_failure(ip_n(i as u8 + 1), "owner@example.com");
+            limiter.record_failure(ip_n(i as u8 + 100), "ghost@example.com");
+        }
+        let known = limiter
+            .try_admit_login(ip_n(200), "owner@example.com")
+            .err()
+            .expect("a paced known account must be refused");
+        let unknown = limiter
+            .try_admit_login(ip_n(201), "ghost@example.com")
+            .err()
+            .expect("a paced unknown account must be refused");
+        assert_eq!(known.scope, ThrottleScope::Account);
+        assert_eq!(known.scope, unknown.scope);
+        assert!(known.retry_after > Duration::ZERO && unknown.retry_after > Duration::ZERO);
+        assert!(known.retry_after <= Duration::from_secs(5));
+        assert!(unknown.retry_after <= Duration::from_secs(5));
+    }
+
+    /// Eviction must not silently reopen a paced or busy account (that would
+    /// reset the guessing budget) and must still respect the key cap.
+    #[test]
+    fn in_flight_account_key_survives_eviction_pressure() {
+        let cap = 2;
+        let limiter = LoginRateLimiter::with_limits(Duration::from_secs(60), cap);
+        let held = limiter
+            .try_admit_login(ip_n(1), "busy@example.com")
+            .expect("admission");
+        limiter.record_failure(ip_n(2), "a@example.com");
+        limiter.record_failure(ip_n(3), "b@example.com");
+        assert!(limiter.key_count_account() <= cap);
+        assert!(
+            limiter.try_admit_login(ip_n(1), "busy@example.com").is_err(),
+            "an account with a verification in flight must never be evicted"
+        );
+        drop(held);
+    }
+
+    /// Saturation must never evict protected state. Evicting an in-flight
+    /// account would allow a second verification for the same account to run in
+    /// parallel (multiplying guesses) and lose the single-slot guarantee, so a
+    /// full protected table fails closed instead.
+    #[test]
+    fn saturated_protected_accounts_fail_closed_instead_of_evicting() {
+        let cap = 2;
+        let limiter = LoginRateLimiter::with_limits(Duration::from_secs(60), cap);
+        let a = limiter
+            .try_admit_login(ip_n(1), "a@example.com")
+            .expect("a admitted");
+        let b = limiter
+            .try_admit_login(ip_n(2), "b@example.com")
+            .expect("b admitted");
+        assert_eq!(limiter.key_count_account(), cap);
+
+        let throttle = limiter
+            .try_admit_login(ip_n(3), "c@example.com")
+            .err()
+            .expect("a saturated protected table must fail closed");
+        assert_eq!(throttle.scope, ThrottleScope::Load);
+        assert!(limiter.key_count_account() <= cap);
+
+        // The vulnerable behavior was evicting `a`, which reopened its slot.
+        assert!(
+            limiter.try_admit_login(ip_n(1), "a@example.com").is_err(),
+            "the in-flight account must keep its single slot"
+        );
+        drop((a, b));
+        assert!(
+            limiter.try_admit_login(ip_n(3), "c@example.com").is_ok(),
+            "once slots are released the new account must be admitted"
+        );
+    }
+
+    /// A paced account must keep its gate at saturation: evicting it would
+    /// silently reset the guessing budget the pacing is holding.
+    #[test]
+    fn saturated_protected_accounts_keep_their_budget_when_new_failures_arrive() {
+        let cap = 2;
+        let limiter = LoginRateLimiter::with_limits(Duration::from_secs(60), cap);
+        for i in 0..MAX_ACCOUNT_FAILURES {
+            limiter.record_failure(ip_n(i as u8 + 1), "paced-a@example.com");
+            limiter.record_failure(ip_n(i as u8 + 10), "paced-b@example.com");
+        }
+        assert_eq!(limiter.key_count_account(), cap);
+        assert!(limiter.account_retry("paced-a@example.com").is_some());
+        assert!(limiter.account_retry("paced-b@example.com").is_some());
+
+        limiter.record_failure(ip_n(99), "newcomer@example.com");
+        assert!(
+            limiter.key_count_account() <= cap,
+            "the account map must stay at its cap"
+        );
+        assert!(
+            limiter.account_retry("paced-a@example.com").is_some(),
+            "a paced account must not lose its gate to eviction"
+        );
+        assert!(
+            limiter.account_retry("paced-b@example.com").is_some(),
+            "a paced account must not lose its gate to eviction"
+        );
+        assert_eq!(
+            limiter.count_account("newcomer@example.com"),
+            0,
+            "an unrecorded failure must not fabricate an account entry"
         );
     }
 

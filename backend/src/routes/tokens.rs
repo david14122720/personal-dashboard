@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    auth::{helper::require_session_user_id, middleware, tokens as token_crypto},
+    auth::{helper::require_session_user_id, middleware, security_events, tokens as token_crypto},
     error::AppError,
     state::AppState,
 };
@@ -229,6 +229,9 @@ pub async fn create_token_handler(
     // fails (409/500), `?` above returns early and the reservation's `Drop`
     // releases the slot: only a minted credential consumes budget.
     reservation.commit();
+    // S3: the mint is auditable by id and non-secret display prefix. The raw
+    // secret is returned to the caller and never logged.
+    security_events::token_created(user_id, row.0, &row.2, row.4);
     // A7: the raw `pd_` secret is returned exactly once in this response, so
     // it must never be cached. Set here, on this handler only: a global
     // header layer would blanket-stamp every read route and static asset.
@@ -301,8 +304,13 @@ pub async fn delete_token_handler(
     .fetch_optional(&state.pool)
     .await
     .map_err(|_| AppError::Internal)?;
-    row.map(|r| Json(ApiTokenResponse::from(r)))
-        .ok_or(AppError::NotFound)
+    row.map(|r| {
+        // S3: the revoke is a security fact; a repeat emits again because the
+        // call is idempotent (the row keeps its original `revoked_at`).
+        security_events::token_revoked(user_id, r.0);
+        Json(ApiTokenResponse::from(r))
+    })
+    .ok_or(AppError::NotFound)
 }
 
 /// `DELETE /api/tokens`: revoke every still-live token of the caller in one
@@ -324,6 +332,9 @@ pub async fn revoke_all_tokens_handler(
         .execute(&state.pool)
         .await
         .map_err(|_| AppError::Internal)?;
+    // S3: revoke-all is the "my session was stolen" control, so the fact and
+    // the number of closed credentials are always audited, including 0.
+    security_events::tokens_revoked(user_id, res.rows_affected());
     Ok(Json(RevokeAllTokensResponse {
         revoked: res.rows_affected(),
     }))
@@ -1360,6 +1371,97 @@ mod tokens_tests {
             count as usize, created,
             "every successful create must have exactly one stored row"
         );
+        cleanup_user(&pool, user_id).await;
+    }
+
+    // -- S3: token lifecycle emits structured security events --
+
+    #[tokio::test]
+    async fn unauthenticated_token_operations_emit_no_events() {
+        crate::auth::security_events::clear_events();
+        let _ = create_token_handler(
+            State(lazy_state()),
+            HeaderMap::new(),
+            Json(CreateTokenRequest {
+                name: "cli".into(),
+                expires_in_days: None,
+            }),
+        )
+        .await;
+        let _ = list_tokens_handler(State(lazy_state()), HeaderMap::new()).await;
+        let _ = delete_token_handler(State(lazy_state()), HeaderMap::new(), Path(Uuid::new_v4()))
+            .await;
+        let _ = revoke_all_tokens_handler(State(lazy_state()), HeaderMap::new()).await;
+        assert!(
+            crate::auth::security_events::take_events().is_empty(),
+            "a rejected request must not fabricate an audit event"
+        );
+    }
+
+    #[tokio::test]
+    async fn token_create_and_revoke_emit_events_without_the_raw_secret() {
+        let Some(pool) = test_pool() else {
+            eprintln!(
+                "SKIP token_create_and_revoke_emit_events_without_the_raw_secret: no DATABASE_URL"
+            );
+            return;
+        };
+        let (state, headers, user_id) = db_user_with_session(&pool).await;
+        crate::auth::security_events::clear_events();
+        let (status, _response_headers, created) = create_token_handler(
+            State(state.clone()),
+            headers.clone(),
+            Json(CreateTokenRequest {
+                name: "audit".into(),
+                expires_in_days: Some(1),
+            }),
+        )
+        .await
+        .expect("create is 201");
+        assert_eq!(status, StatusCode::CREATED);
+        let raw = created.0.token.clone();
+        let token_id = created.0.id;
+
+        let _ = delete_token_handler(State(state.clone()), headers.clone(), Path(token_id))
+            .await
+            .expect("revoke is 200");
+        let _ = revoke_all_tokens_handler(State(state), headers)
+            .await
+            .expect("revoke-all is 200");
+
+        let events = crate::auth::security_events::take_events();
+        assert_eq!(events.len(), 3, "create + revoke + revoke-all: {events:?}");
+        match &events[0] {
+            crate::auth::security_events::SecurityEvent::TokenCreated {
+                user_id: id,
+                token_id: created_id,
+                prefix,
+                ..
+            } => {
+                assert_eq!(*id, user_id);
+                assert_eq!(*created_id, token_id);
+                assert_eq!(prefix, &token_prefix(&raw));
+            }
+            other => panic!("unexpected first event: {other:?}"),
+        }
+        assert!(matches!(
+            &events[1],
+            crate::auth::security_events::SecurityEvent::TokenRevoked { token_id: id, .. }
+                if *id == token_id
+        ));
+        assert!(matches!(
+            &events[2],
+            crate::auth::security_events::SecurityEvent::TokensRevoked { user_id: id, revoked: 0 }
+                if *id == user_id
+        ));
+
+        let rendered = format!("{events:?}");
+        for forbidden in [raw.clone(), token_crypto::hash_token(&raw)] {
+            assert!(
+                !rendered.contains(&forbidden),
+                "the audit event must never carry the raw token or its hash"
+            );
+        }
         cleanup_user(&pool, user_id).await;
     }
 }

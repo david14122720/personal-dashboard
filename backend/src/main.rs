@@ -27,7 +27,7 @@ use tower_http::{
     timeout::TimeoutLayer,
     trace::TraceLayer,
 };
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::{filter::LevelFilter, EnvFilter};
 
 use config::Config;
 use state::AppState;
@@ -453,10 +453,33 @@ fn resolve_create_user_password(
     )
 }
 
+/// Secure default when `RUST_LOG` is absent or blank: the historical ERROR
+/// level for every other target, plus the `security` audit target at INFO, so
+/// login/throttle/logout/session/token events are never silently dropped. An
+/// operator-supplied `RUST_LOG` still wins unchanged.
+const DEFAULT_LOG_FILTER: &str = "error,security=info";
+
+/// Build the process log filter from an explicit `RUST_LOG` value.
+///
+/// Extracted from `main` so the production filter (not a copy of it) can be
+/// exercised by tests without mutating the process environment or installing a
+/// global subscriber.
+///
+/// `None` or a blank value selects the scoped [`DEFAULT_LOG_FILTER`]; a
+/// non-blank value is parsed exactly as the operator wrote it (lossy, like
+/// `EnvFilter::from_default_env`), including settings that hide `security`
+/// events again.
+fn log_filter_from(raw: Option<&str>) -> EnvFilter {
+    let raw = raw.map(str::trim).filter(|value| !value.is_empty());
+    EnvFilter::builder()
+        .with_default_directive(LevelFilter::ERROR.into())
+        .parse_lossy(raw.unwrap_or(DEFAULT_LOG_FILTER))
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env())
+        .with_env_filter(log_filter_from(std::env::var("RUST_LOG").ok().as_deref()))
         .init();
 
     let config = Config::from_env().unwrap_or_else(|e| {
@@ -2108,5 +2131,105 @@ mod create_user_password_tests {
     fn refuses_an_empty_password() {
         assert!(resolve_create_user_password(None, None).is_err());
         assert!(resolve_create_user_password(Some(String::new()), Some("\n".to_string())).is_err());
+    }
+}
+
+/// B1: the production log filter must never silently drop the `security`
+/// audit target. `EnvFilter::from_default_env()` defaulted to ERROR, so every
+/// `security` INFO/WARN event (login, throttle, logout, token lifecycle)
+/// disappeared unless an operator set `RUST_LOG`.
+#[cfg(test)]
+mod log_filter_tests {
+    use super::log_filter_from;
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::EnvFilter;
+
+    #[derive(Clone, Default)]
+    struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .expect("log buffer lock")
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl CapturedLogs {
+        fn contents(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().expect("log buffer lock")).to_string()
+        }
+    }
+
+    /// What reached the sink for one INFO and one WARN event on the `security`
+    /// target, through a subscriber built from the real production filter.
+    fn security_output(filter: EnvFilter) -> (bool, bool) {
+        // Keep the process-wide max-level hint at INFO while parallel tests
+        // install and drop their scoped capture subscribers.
+        crate::auth::security_events::install_test_log_floor();
+        let sink = CapturedLogs::default();
+        let writer = sink.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_writer(move || writer.clone())
+            .with_env_filter(filter)
+            .finish();
+        // Thread-local dispatch: parallel tests never share this subscriber and
+        // no global subscriber is installed (main() is never called here).
+        let _guard = tracing::subscriber::set_default(subscriber);
+        tracing::info!(target: "security", event = "login.success", "probe info");
+        tracing::warn!(target: "security", event = "login.throttled", "probe warn");
+        let captured = sink.contents();
+        (
+            captured.contains("login.success"),
+            captured.contains("login.throttled"),
+        )
+    }
+
+    #[test]
+    fn missing_rust_log_keeps_security_events_visible() {
+        assert_eq!(
+            security_output(log_filter_from(None)),
+            (true, true),
+            "without RUST_LOG the scoped default must admit security info+warn"
+        );
+    }
+
+    #[test]
+    fn blank_rust_log_is_treated_as_absent() {
+        assert_eq!(
+            security_output(log_filter_from(Some("   "))),
+            (true, true),
+            "a blank RUST_LOG is not an operator setting"
+        );
+    }
+
+    #[test]
+    fn explicit_operator_filters_are_respected() {
+        // Explicit configuration always wins, including levels that hide
+        // security events again; the default must never override it.
+        assert_eq!(security_output(log_filter_from(Some("error"))), (false, false));
+        assert_eq!(security_output(log_filter_from(Some("warn"))), (false, true));
+        assert_eq!(
+            security_output(log_filter_from(Some("security=info"))),
+            (true, true)
+        );
+        assert_eq!(
+            security_output(log_filter_from(Some("security=debug"))),
+            (true, true)
+        );
+        // A directive for another target only: unmatched targets keep the
+        // builder default (ERROR), so security stays disabled by choice.
+        assert_eq!(
+            security_output(log_filter_from(Some("sqlx=debug"))),
+            (false, false)
+        );
     }
 }

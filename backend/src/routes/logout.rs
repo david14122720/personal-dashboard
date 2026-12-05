@@ -4,7 +4,11 @@ use axum::{
     response::IntoResponse,
 };
 
-use crate::{auth::middleware, error::AppError, state::AppState};
+use crate::{
+    auth::{middleware, security_events},
+    error::AppError,
+    state::AppState,
+};
 
 pub async fn logout_handler(
     State(state): State<AppState>,
@@ -16,29 +20,41 @@ pub async fn logout_handler(
     // A4: the revoking UPDATE requires an active owner, so a deactivated
     // user's logout is the same generic 401 as every other authed route and
     // no session row is written.
-    let res = sqlx::query(
+    //
+    // S3: the `RETURNING user_id` clause attributes the audit event to the
+    // owner on the happy path without a second query; the token itself never
+    // leaves this function.
+    let revoked_user: Option<uuid::Uuid> = sqlx::query_scalar(
         "UPDATE sessions s SET revoked_at = now() \
          WHERE s.token_hash = $1 AND s.revoked_at IS NULL AND s.expires_at > now() \
-           AND EXISTS (SELECT 1 FROM users u WHERE u.id = s.user_id AND u.is_active)",
+           AND EXISTS (SELECT 1 FROM users u WHERE u.id = s.user_id AND u.is_active) \
+         RETURNING user_id",
     )
     .bind(&hash)
-    .execute(&state.pool)
+    .fetch_optional(&state.pool)
     .await
     .map_err(|_| AppError::Internal)?;
 
-    if res.rows_affected() == 0 {
-        // Check if an active-owner session exists at all -> 401 generic,
-        // else treat as success (idempotent but spec says revoke).
-        let exists = sqlx::query_scalar::<_, i64>(
-            "SELECT count(*) FROM sessions s JOIN users u ON u.id = s.user_id \
-             WHERE s.token_hash = $1 AND u.is_active",
-        )
-        .bind(&hash)
-        .fetch_one(&state.pool)
-        .await
-        .map_err(|_| AppError::Internal)?;
-        if exists == 0 {
-            return Err(AppError::Auth);
+    match revoked_user {
+        Some(user_id) => security_events::logout(user_id, true),
+        None => {
+            // Check if an active-owner session exists at all -> 401 generic,
+            // else treat as success (idempotent but spec says revoke).
+            let existing: Option<uuid::Uuid> = sqlx::query_scalar(
+                "SELECT s.user_id FROM sessions s JOIN users u ON u.id = s.user_id \
+                 WHERE s.token_hash = $1 AND u.is_active",
+            )
+            .bind(&hash)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|_| AppError::Internal)?;
+            match existing {
+                // The session was already revoked or expired: still a real
+                // logout of a real owner, so it is recorded as such.
+                Some(user_id) => security_events::logout(user_id, false),
+                // An unattributed rejection is not an audit fact about a user.
+                None => return Err(AppError::Auth),
+            }
         }
     }
     // S5 (D3): the browser credential is the cookie, so logout clears it with
@@ -248,6 +264,66 @@ mod tests {
             .await
             .expect("second logout stays idempotent");
         assert_eq!(res.into_response().status(), StatusCode::NO_CONTENT);
+        cleanup(&pool, user_id).await;
+    }
+
+    // -- S3: logout emits a structured security event --
+
+    fn lazy_state() -> AppState {
+        AppState {
+            pool: sqlx::PgPool::connect_lazy("postgres://localhost:1/unused")
+                .expect("lazy pool construction must succeed"),
+            session_ttl_hours: 24,
+            rate_limiter: std::sync::Arc::new(LoginRateLimiter::new()),
+        }
+    }
+
+    #[tokio::test]
+    async fn logout_without_a_credential_emits_no_event() {
+        crate::auth::security_events::clear_events();
+        let err = match logout_handler(State(lazy_state()), HeaderMap::new()).await {
+            Ok(_) => panic!("no credential must be 401"),
+            Err(err) => err,
+        };
+        assert_eq!(err.into_response().status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            crate::auth::security_events::take_events().is_empty(),
+            "an unattributed request must not fabricate an audit event"
+        );
+    }
+
+    #[tokio::test]
+    async fn logout_emits_an_event_without_the_session_token() {
+        let Some(pool) = test_pool() else {
+            eprintln!("SKIP logout_emits_an_event_without_the_session_token: no DATABASE_URL");
+            return;
+        };
+        let (user_id, raw) = seed_user_and_session(&pool, true).await;
+        crate::auth::security_events::clear_events();
+        let res = logout_handler(State(state(pool.clone())), headers(&raw))
+            .await
+            .expect("an active session must log out");
+        assert_eq!(res.into_response().status(), StatusCode::NO_CONTENT);
+
+        let events = crate::auth::security_events::take_events();
+        assert_eq!(events.len(), 1, "got {events:?}");
+        match &events[0] {
+            crate::auth::security_events::SecurityEvent::Logout {
+                user_id: id,
+                revoked,
+            } => {
+                assert_eq!(*id, user_id);
+                assert!(*revoked, "a real revoke must be recorded as such");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        let rendered = format!("{events:?}");
+        for forbidden in [raw.clone(), middleware::bearer_hash(&raw)] {
+            assert!(
+                !rendered.contains(&forbidden),
+                "the event must never carry the token or its hash"
+            );
+        }
         cleanup(&pool, user_id).await;
     }
 }
