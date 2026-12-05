@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     hash::Hash,
     net::IpAddr,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -359,13 +359,61 @@ impl LoginRateLimiter {
     /// check-then-record window of the old failure-only accounting). Nothing
     /// is counted as a guess here: the caller resolves the returned
     /// [`LoginAdmission`] after verifying, or simply drops it when no
-    /// verification happened (DB error, cancellation), which releases the slot
-    /// without charging the owner a failure.
+    /// verification happened (DB error, cancellation before the blocking task
+    /// started), which releases the slot without charging the owner a failure.
+    ///
+    /// This borrowed guard cannot outlive the limiter, so it cannot be moved
+    /// into a `spawn_blocking` closure; request paths that must keep the slot
+    /// until the blocking verification actually finishes use
+    /// [`Self::try_admit_login_owned`].
+    #[allow(dead_code)]
     pub fn try_admit_login(
         &self,
         ip: IpAddr,
         account: &str,
     ) -> Result<LoginAdmission<'_>, LoginThrottle> {
+        let (ip, account) = self.reserve_login_slot(ip, account)?;
+        Ok(LoginAdmission {
+            owner: AdmissionOwner::Borrowed(self),
+            ip,
+            account,
+            resolved: false,
+        })
+    }
+
+    /// Atomically admit one login attempt and return a guard that owns its
+    /// reference to the limiter (`'static`), so the request path can move it
+    /// into the blocking Argon2 closure (round 3, S4 corrective).
+    ///
+    /// The slot then belongs to the verification work itself: dropping the
+    /// handler future that awaits it no longer releases capacity while Argon2
+    /// keeps running, and the closure's completion is what resolves the
+    /// attempt and frees the slot. If the blocking task is cancelled before it
+    /// starts, the guard is dropped with the never-run closure and the slot is
+    /// released without recording a guess, exactly like any other
+    /// never-verified attempt.
+    pub fn try_admit_login_owned(
+        self: &Arc<Self>,
+        ip: IpAddr,
+        account: &str,
+    ) -> Result<LoginAdmission<'static>, LoginThrottle> {
+        let (ip, account) = self.reserve_login_slot(ip, account)?;
+        Ok(LoginAdmission {
+            owner: AdmissionOwner::Owned(Arc::clone(self)),
+            ip,
+            account,
+            resolved: false,
+        })
+    }
+
+    /// Shared reservation body for both admission guards. The reservation is
+    /// recorded under the same lock that evaluates every budget, so the two
+    /// constructors cannot drift apart.
+    fn reserve_login_slot(
+        &self,
+        ip: IpAddr,
+        account: &str,
+    ) -> Result<(IpAddr, String), LoginThrottle> {
         // SEC-005: same poison-recovery discipline as every other path.
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
@@ -431,12 +479,7 @@ impl LoginRateLimiter {
             .or_default()
             .in_flight += 1;
         state.in_flight += 1;
-        Ok(LoginAdmission {
-            limiter: self,
-            ip,
-            account,
-            resolved: false,
-        })
+        Ok((ip, account))
     }
 
     /// Remaining pacing wait for the account, or `None` while it may verify
@@ -752,25 +795,51 @@ impl Drop for TokenMintReservation<'_> {
 /// request can start a parallel verification for the same account, and the
 /// process-wide cap counts it. The request path must call exactly one of
 /// [`success`](Self::success) or [`failure`](Self::failure) once it has a
-/// verdict; dropping the guard without resolving it (DB error, cancellation,
-/// panic) releases the slot without charging a failed guess against the owner.
+/// verdict; dropping the guard without resolving it (DB error, cancellation
+/// before the blocking verification starts, panic) releases the slot without
+/// charging a failed guess against the owner.
+///
+/// The handler uses the owned form ([`LoginRateLimiter::try_admit_login_owned`])
+/// and moves it into the blocking verification closure, so a cancelled request
+/// cannot release the slot while Argon2 is still running.
 pub struct LoginAdmission<'a> {
-    limiter: &'a LoginRateLimiter,
+    owner: AdmissionOwner<'a>,
     ip: IpAddr,
     account: String,
     resolved: bool,
 }
 
+/// How a [`LoginAdmission`] reaches its limiter. The request path needs the
+/// owned form because `spawn_blocking` requires a `'static` closure; the
+/// borrowed form keeps the limiter-level tests ergonomic.
+enum AdmissionOwner<'a> {
+    #[allow(dead_code)]
+    Borrowed(&'a LoginRateLimiter),
+    Owned(Arc<LoginRateLimiter>),
+}
+
+impl AdmissionOwner<'_> {
+    fn limiter(&self) -> &LoginRateLimiter {
+        match self {
+            Self::Borrowed(limiter) => limiter,
+            Self::Owned(limiter) => limiter.as_ref(),
+        }
+    }
+}
+
 impl LoginAdmission<'_> {
     /// The credentials were accepted: clear the account's failures and pacing.
     pub fn success(mut self) {
-        self.limiter.resolve_admission(self.ip, &self.account, true);
+        self.owner
+            .limiter()
+            .resolve_admission(self.ip, &self.account, true);
         self.resolved = true;
     }
 
     /// The credentials were rejected: count the guess and set the pacing gate.
     pub fn failure(mut self) {
-        self.limiter
+        self.owner
+            .limiter()
             .resolve_admission(self.ip, &self.account, false);
         self.resolved = true;
     }
@@ -779,7 +848,7 @@ impl LoginAdmission<'_> {
 impl Drop for LoginAdmission<'_> {
     fn drop(&mut self) {
         if !self.resolved {
-            self.limiter.release_admission(&self.account);
+            self.owner.limiter().release_admission(&self.account);
         }
     }
 }

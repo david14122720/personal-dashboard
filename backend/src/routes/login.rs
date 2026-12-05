@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     auth::{
         middleware,
-        password::verify_password_blocking,
-        rate_limit::{LoginRateLimiter, ThrottleScope},
+        password::verify_password_blocking_then,
+        rate_limit::{LoginAdmission, LoginRateLimiter, ThrottleScope},
         security_events, tokens,
     },
     config::TrustedProxy,
@@ -180,15 +180,38 @@ fn forwarded_client_ip(headers: &HeaderMap, client_ip_header: &str) -> Option<Ip
 /// 401 is returned. `is_active` is evaluated only after that verification.
 ///
 /// S4 (round 3): the verification itself runs on a blocking thread through
-/// [`verify_password_blocking`], while this function keeps a single call site
-/// so the one-verification invariant stays structural. The caller's admission
-/// guard is still held across the resulting await.
-async fn verify_credentials(password: &str, row: Option<(&str, bool)>) -> bool {
+/// [`verify_password_blocking_then`], while this function keeps a single call
+/// site so the one-verification invariant stays structural.
+///
+/// S4 corrective: the admission guard is moved into the blocking closure, so
+/// the slot follows the Argon2 work instead of the future awaiting it. A
+/// cancelled/timed-out handler future drops only its `JoinHandle`; the closure
+/// keeps the slot reserved until the verification finishes, then resolves the
+/// attempt's own success/failure accounting exactly once (so a cancelled guess
+/// still charges the failure budget). If the blocking task never starts, the
+/// closure and the guard are dropped together, releasing the slot without a
+/// guess.
+async fn verify_credentials(
+    password: &str,
+    row: Option<(&str, bool)>,
+    admission: LoginAdmission<'static>,
+) -> bool {
     let (hash, is_active) = match row {
         Some((hash, is_active)) => (hash, is_active),
         None => (crate::auth::password::DUMMY_PASSWORD_HASH, false),
     };
-    let verified = verify_password_blocking(password.to_string(), hash.to_string()).await;
+    let verified = verify_password_blocking_then(
+        password.to_string(),
+        hash.to_string(),
+        move |verified| {
+            if verified && is_active {
+                admission.success();
+            } else {
+                admission.failure();
+            }
+        },
+    )
+    .await;
     verified && is_active
 }
 
@@ -226,7 +249,7 @@ pub async fn login_handler(
     // permanent lockout. Residual risks (in-process state, replicas, restarts,
     // owner availability under sustained attack) are documented in
     // `openspec/specs/session-auth/spec.md`.
-    let admission = match state.rate_limiter.try_admit_login(ip, &account) {
+    let admission = match state.rate_limiter.try_admit_login_owned(ip, &account) {
         Ok(admission) => admission,
         Err(throttle) => {
             let secs = throttle.retry_after.as_secs().max(1);
@@ -250,24 +273,25 @@ pub async fn login_handler(
     // verification — against the stored hash, or against the fixed dummy
     // hash when the row is missing/inactive — so the timing cannot
     // distinguish account existence. The 401 stays identical and generic.
-    // S4: that verification runs on a blocking thread; the admission guard
-    // acquired above stays in scope (and therefore holds the account slot and
-    // a share of the process-wide cap) across the await.
+    // S4: that verification runs on a blocking thread and takes ownership of
+    // the admission guard, so the account slot and the process-wide cap stay
+    // held by the Argon2 work itself even if this handler future is cancelled.
     let verified_user_id = match &row {
         Some((user_id, hash, is_active)) => {
-            verify_credentials(&password, Some((hash.as_str(), *is_active)))
-                .await
-                .then_some(*user_id)
+            verify_credentials(
+                &password,
+                Some((hash.as_str(), *is_active)),
+                admission,
+            )
+            .await
+            .then_some(*user_id)
         }
         None => {
-            verify_credentials(&password, None).await;
+            verify_credentials(&password, None, admission).await;
             None
         }
     };
     let Some(user_id) = verified_user_id else {
-        // S2: record the failed guess and release the slot in one critical
-        // section, so the failure accounting cannot race another admission.
-        admission.failure();
         security_events::login_failure(&account, ip, user_agent.as_deref());
         // The same gate `try_admit_login` uses, so the hint is the truth and
         // an attacker who knows the e-mail cannot renew an unbounded lockout
@@ -309,7 +333,6 @@ pub async fn login_handler(
     // A2: a successful login clears the account bucket (failures + pacing) and
     // never consumes the IP budget. S2: the slot is released in the same
     // critical section, so the next attempt sees a consistent state.
-    admission.success();
     security_events::login_success(
         user_id,
         session_id,
@@ -385,6 +408,14 @@ mod tests {
             session_ttl_hours: 24,
             rate_limiter: limiter,
         }
+    }
+
+    /// One owned admission for the `verify_credentials` unit tests, which
+    /// exercise the same blocking seam the handler uses.
+    fn admit(limiter: &Arc<LoginRateLimiter>, account: &str) -> LoginAdmission<'static> {
+        limiter
+            .try_admit_login_owned(ip("203.0.113.90"), account)
+            .expect("test admission")
     }
 
     fn login_body() -> LoginRequest {
@@ -1212,6 +1243,169 @@ mod tests {
         );
     }
 
+    /// Test guard for the password gate: disarms the gate on drop, so a
+    /// panicking test cannot leave a blocking verification parked forever.
+    struct ParkedVerification;
+
+    impl ParkedVerification {
+        fn arm(password: &str) -> Self {
+            crate::auth::password::verification_gate::arm(password);
+            Self
+        }
+    }
+
+    impl Drop for ParkedVerification {
+        fn drop(&mut self) {
+            crate::auth::password::verification_gate::disarm();
+        }
+    }
+
+    /// S4 corrective: admission must follow the blocking Argon2 work, not the
+    /// future that awaits it. A cancelled/timed-out login drops only the
+    /// awaiting future; the blocking task keeps running, so the slot and the
+    /// process-wide counter must stay reserved until that task finishes.
+    ///
+    /// RED against the pre-corrective guard placement: dropping the future
+    /// released both slots immediately (the assertions below observed 0
+    /// in-flight while Argon2 was still parked), which is exactly how repeated
+    /// cancellations could exceed `MAX_CONCURRENT_LOGINS`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancelled_attempt_keeps_capacity_until_the_blocking_verification_finishes() {
+        use crate::auth::password::{hash_password, verification_gate};
+
+        let limiter = Arc::new(LoginRateLimiter::with_trusted_proxies(Vec::new()));
+        let account = "cancelled@example.com";
+        let ip_addr = ip("203.0.113.77");
+        let stored_password = format!("stored-{}", uuid::Uuid::new_v4());
+        let attempted_password = format!("wrong-{}", uuid::Uuid::new_v4());
+        let hash = hash_password(&stored_password).expect("hash");
+        let _gate = ParkedVerification::arm(&attempted_password);
+
+        let admission = limiter
+            .try_admit_login_owned(ip_addr, account)
+            .expect("the first attempt must be admitted");
+        assert_eq!(limiter.in_flight(), 1);
+        assert_eq!(limiter.account_in_flight(account), 1);
+
+        let mut verification = Box::pin(verify_credentials(
+            &attempted_password,
+            Some((&hash, true)),
+            admission,
+        ));
+        let waker = std::task::Waker::noop();
+        let mut context = std::task::Context::from_waker(waker);
+        assert!(
+            matches!(
+                std::future::Future::poll(verification.as_mut(), &mut context),
+                std::task::Poll::Pending
+            ),
+            "the first poll must start the blocking verification and stay pending"
+        );
+        verification_gate::wait_until_entered();
+
+        // The cancellation a request timeout produces: only the awaiting
+        // future is dropped, the blocking Argon2 task keeps running.
+        drop(verification);
+
+        assert_eq!(
+            limiter.in_flight(),
+            1,
+            "dropping the awaiting future must not release the process-wide slot while Argon2 still runs"
+        );
+        assert_eq!(
+            limiter.account_in_flight(account),
+            1,
+            "the per-account slot must follow the blocking work, not the future"
+        );
+        assert!(
+            limiter.try_admit_login_owned(ip_addr, account).is_err(),
+            "a second attempt for the same account must stay refused while the first still verifies"
+        );
+
+        // The process-wide cap must still count the parked verification: fill
+        // the remaining budget and prove the next distinct account is refused
+        // with `Load` instead of starting a fifth Argon2.
+        let mut fillers = Vec::new();
+        for index in 0..(LoginRateLimiter::max_concurrent_logins() - 1) {
+            fillers.push(
+                limiter
+                    .try_admit_login_owned(ip_addr, &format!("filler-{index}@example.com"))
+                    .expect("the remaining global budget must be available"),
+            );
+        }
+        assert_eq!(
+            limiter.in_flight(),
+            LoginRateLimiter::max_concurrent_logins(),
+            "the cancelled-but-running verification must consume one global slot"
+        );
+        let overflow = limiter
+            .try_admit_login_owned(ip_addr, "overflow@example.com")
+            .err()
+            .expect("the process-wide cap must still refuse a fifth verification");
+        assert_eq!(overflow.scope, ThrottleScope::Load);
+        drop(fillers);
+
+        verification_gate::release();
+        for _ in 0..200 {
+            if limiter.in_flight() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        assert_eq!(
+            limiter.in_flight(),
+            0,
+            "the completed blocking task must release the process-wide slot"
+        );
+        assert_eq!(limiter.account_in_flight(account), 0);
+        assert_eq!(
+            limiter.count_account(account),
+            1,
+            "a verification that finished after the future was cancelled must charge exactly one failure"
+        );
+        assert_eq!(limiter.count_ip(ip_addr), 1);
+    }
+
+    /// A normal (non-cancelled) attempt still resolves exactly once: one
+    /// failure on a rejected password, a cleared account bucket on success,
+    /// and no leaked slot on either path.
+    #[tokio::test]
+    async fn admitted_verification_resolves_exactly_once_without_leaking_the_slot() {
+        use crate::auth::password::hash_password;
+
+        let limiter = Arc::new(LoginRateLimiter::with_trusted_proxies(Vec::new()));
+        let account = "resolved@example.com";
+        let ip_addr = ip("203.0.113.78");
+        let hash = hash_password("right-password").expect("hash");
+
+        let admission = limiter
+            .try_admit_login_owned(ip_addr, account)
+            .expect("first admission");
+        assert!(
+            !verify_credentials("wrong-password", Some((&hash, true)), admission).await,
+            "a wrong password must not authenticate"
+        );
+        assert_eq!(limiter.in_flight(), 0, "no slot may leak after a failure");
+        assert_eq!(limiter.count_account(account), 1, "one failure must be charged");
+        assert_eq!(limiter.count_ip(ip_addr), 1);
+
+        let admission = limiter
+            .try_admit_login_owned(ip_addr, account)
+            .expect("a single failure must not lock the account");
+        assert!(
+            verify_credentials("right-password", Some((&hash, true)), admission).await,
+            "the correct password must authenticate"
+        );
+        assert_eq!(limiter.in_flight(), 0, "no slot may leak after a success");
+        assert_eq!(
+            limiter.count_account(account),
+            0,
+            "a success clears exactly the account bucket"
+        );
+        assert_eq!(limiter.count_ip(ip_addr), 1, "the IP bucket is untouched by success");
+    }
+
     /// S4: the per-account slot must stay held across the blocking
     /// verification, so a second attempt for the same identity cannot start a
     /// second Argon2 while the first is still running — and it must be
@@ -1309,29 +1503,66 @@ mod tests {
     #[tokio::test]
     async fn verify_credentials_always_runs_exactly_one_argon2_verify() {
         use crate::auth::password::{hash_password, reset_verify_count, verify_count};
+        let limiter = Arc::new(LoginRateLimiter::with_trusted_proxies(Vec::new()));
         let hash = hash_password("secret").expect("hash");
 
         reset_verify_count();
-        assert!(!verify_credentials("secret", None).await);
+        assert!(!verify_credentials("secret", None, admit(&limiter, "unknown@example.com")).await);
         assert_eq!(verify_count(), 1, "unknown user must verify against the dummy hash");
 
-        assert!(!verify_credentials("secret", Some((&hash, false))).await);
+        assert!(
+            !verify_credentials(
+                "secret",
+                Some((&hash, false)),
+                admit(&limiter, "inactive@example.com"),
+            )
+            .await
+        );
         assert_eq!(verify_count(), 2, "inactive user must still verify");
 
-        assert!(!verify_credentials("wrong", Some((&hash, true))).await);
+        assert!(
+            !verify_credentials(
+                "wrong",
+                Some((&hash, true)),
+                admit(&limiter, "wrong@example.com"),
+            )
+            .await
+        );
         assert_eq!(verify_count(), 3, "wrong password must verify once");
 
-        assert!(verify_credentials("secret", Some((&hash, true))).await);
+        assert!(
+            verify_credentials(
+                "secret",
+                Some((&hash, true)),
+                admit(&limiter, "correct@example.com"),
+            )
+            .await
+        );
         assert_eq!(verify_count(), 4, "correct password must verify once");
     }
 
     #[tokio::test]
     async fn verify_credentials_never_authenticates_a_missing_or_inactive_row() {
         use crate::auth::password::hash_password;
+        let limiter = Arc::new(LoginRateLimiter::with_trusted_proxies(Vec::new()));
         let hash = hash_password("secret").expect("hash");
-        assert!(!verify_credentials("secret", None).await);
-        assert!(!verify_credentials("secret", Some((&hash, false))).await);
-        assert!(verify_credentials("secret", Some((&hash, true))).await);
+        assert!(!verify_credentials("secret", None, admit(&limiter, "unknown@example.com")).await);
+        assert!(
+            !verify_credentials(
+                "secret",
+                Some((&hash, false)),
+                admit(&limiter, "inactive@example.com"),
+            )
+            .await
+        );
+        assert!(
+            verify_credentials(
+                "secret",
+                Some((&hash, true)),
+                admit(&limiter, "active@example.com"),
+            )
+            .await
+        );
     }
 
     #[tokio::test]

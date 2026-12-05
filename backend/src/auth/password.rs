@@ -33,6 +33,101 @@ pub(crate) fn verify_count() -> usize {
     VERIFY_CALLS.with(|calls| calls.get())
 }
 
+/// Test-only gate that parks one verification on its blocking thread, so a
+/// cancellation test can drop the awaiting future while the Argon2 work is
+/// still running. It is armed for a unique password, so the rest of the suite
+/// (which runs in parallel) never observes it.
+#[cfg(test)]
+pub(crate) mod verification_gate {
+    use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+
+    struct State {
+        password: Option<String>,
+        entered: bool,
+        released: bool,
+    }
+
+    struct Gate {
+        state: Mutex<State>,
+        entered: Condvar,
+        released: Condvar,
+    }
+
+    fn gate() -> &'static Gate {
+        static GATE: OnceLock<Gate> = OnceLock::new();
+        GATE.get_or_init(|| Gate {
+            state: Mutex::new(State {
+                password: None,
+                entered: false,
+                released: false,
+            }),
+            entered: Condvar::new(),
+            released: Condvar::new(),
+        })
+    }
+
+    fn state() -> MutexGuard<'static, State> {
+        gate()
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Arm the gate for `password` and reset its handshake.
+    pub(crate) fn arm(password: &str) {
+        let mut state = state();
+        state.password = Some(password.to_string());
+        state.entered = false;
+        state.released = false;
+    }
+
+    /// Block until the armed verification reaches the gate.
+    pub(crate) fn wait_until_entered() {
+        let mut state = state();
+        while !state.entered {
+            state = gate()
+                .entered
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    /// Let the parked verification finish.
+    pub(crate) fn release() {
+        let mut state = state();
+        state.released = true;
+        gate().released.notify_all();
+    }
+
+    /// Release and forget the gate, so a panicking test cannot leave a
+    /// blocking thread parked forever.
+    pub(crate) fn disarm() {
+        let mut state = state();
+        state.password = None;
+        state.released = true;
+        gate().released.notify_all();
+    }
+
+    /// Park this verification when it is the armed one. Runs on the blocking
+    /// thread, inside `verify_password`, before any Argon2 work.
+    pub(crate) fn hold_if_armed(password: &str) {
+        let mut state = state();
+        if state.password.as_deref() != Some(password) {
+            return;
+        }
+        state.entered = true;
+        gate().entered.notify_all();
+        while !state.released {
+            state = gate()
+                .released
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        // One-shot: a later verification of the same password must not park.
+        state.password = None;
+    }
+}
+
 /// Credit one completed verification to the calling thread (test builds only).
 #[cfg(test)]
 fn credit_completed_verification() {
@@ -62,6 +157,8 @@ pub fn hash_password(password: &str) -> Result<String, argon2::password_hash::Er
 /// verification and cannot be told apart from the unknown-user path (A3
 /// timing equivalence).
 pub fn verify_password(password: &str, hash: &str) -> bool {
+    #[cfg(test)]
+    verification_gate::hold_if_armed(password);
     let parsed = match PasswordHash::new(hash) {
         Ok(p) => p,
         Err(_) => match PasswordHash::new(DUMMY_PASSWORD_HASH) {
@@ -83,13 +180,14 @@ pub fn verify_password(password: &str, hash: &str) -> bool {
 /// executing it on an async worker parks the runtime behind every login. The
 /// hash moves to the blocking pool here while every surrounding guarantee
 /// stays: the closure calls [`verify_password`] exactly once (one verification
-/// per syntactically valid attempt, against the stored or the dummy hash), and
-/// the caller keeps its admission guard in scope across this await, so the
-/// per-account slot and `MAX_CONCURRENT_LOGINS` still bound concurrent Argon2
-/// work.
+/// per syntactically valid attempt, against the stored or the dummy hash).
+/// This plain wrapper keeps the work off the async worker; a caller that must
+/// also keep an admission slot reserved for exactly as long as the hash runs
+/// uses [`verify_password_blocking_then`] instead.
 ///
 /// A panicking or cancelled blocking task verified nothing and can never
 /// authenticate anyone: the answer is `false`, never an accidental success.
+#[allow(dead_code)]
 pub async fn verify_password_blocking(password: String, hash: String) -> bool {
     let verified = match tokio::task::spawn_blocking(move || verify_password(&password, &hash)).await
     {
@@ -100,6 +198,43 @@ pub async fn verify_password_blocking(password: String, hash: String) -> bool {
     // Test-only accounting: the verification executed on a blocking thread, so
     // credit it to the thread that dispatched it and keep the A3 invariant
     // observable from the login handler's caller.
+    #[cfg(test)]
+    credit_completed_verification();
+    verified
+}
+
+/// Verify once on a blocking thread and hand the verdict to `on_complete` on
+/// that same thread before the task ends (round 3, S4 corrective).
+///
+/// This is the cancellation-safe verification seam: ownership of work that
+/// must outlive the awaiting future (the login admission guard) moves into
+/// `on_complete`'s captured state, so dropping the handler future cannot
+/// release capacity while Argon2 is still running. `on_complete` runs exactly
+/// once, after the single [`verify_password`] call. If `spawn_blocking` never
+/// starts the closure (runtime shutdown, abort before dispatch), neither the
+/// verification nor the callback runs and the captured guard is dropped with
+/// the closure, which is the "verification never started" release path.
+pub async fn verify_password_blocking_then<F>(
+    password: String,
+    hash: String,
+    on_complete: F,
+) -> bool
+where
+    F: FnOnce(bool) + Send + 'static,
+{
+    let verified = match tokio::task::spawn_blocking(move || {
+        let verified = verify_password(&password, &hash);
+        on_complete(verified);
+        verified
+    })
+    .await
+    {
+        Ok(verified) => verified,
+        // Fail-closed: a task that panicked before the callback produced no
+        // credential decision, and its captured guard was dropped with it.
+        Err(_) => return false,
+    };
+    // Test-only accounting: same attribution as `verify_password_blocking`.
     #[cfg(test)]
     credit_completed_verification();
     verified
