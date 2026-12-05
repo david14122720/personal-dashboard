@@ -145,7 +145,7 @@ describe("login screen auth flow", () => {
           {
             code: "INTERNAL_ERROR",
             message:
-              "connection to postgres://pdbuser:hunter2@192.168.50.120:5434/pdbname failed",
+              "connection to postgres://fake-user:fake-password@db.invalid:5432/test_db failed",
           },
           { status: 500 },
         ),
