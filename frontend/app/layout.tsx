@@ -53,6 +53,10 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         {/* Official Control Deck favicon (vector, Hex Cyber-Deck). Explicit
             link because the `app/favicon` convention only accepts .ico. */}
         <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+        {/* The only sanctioned raw-HTML injection: the inline FOUC guard that
+            restores the persisted theme before first paint. Its exact body is
+            asserted in app/layout.test.tsx so the CSP hash cannot drift silently. */}
+        {/* eslint-disable-next-line react/no-danger */}
         <script dangerouslySetInnerHTML={{ __html: FOUC_GUARD }} />
       </head>
       <body>{children}</body>

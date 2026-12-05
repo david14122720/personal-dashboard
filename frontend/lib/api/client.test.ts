@@ -449,6 +449,9 @@ describe("apiBaseUrl same-origin gate (S3c)", () => {
     expect(apiBaseUrl()).toBe("/api");
   });
 
+  // Fixture, not a navigation target: apiBaseUrl() must reject `javascript:`
+  // values instead of letting them reach a fetch/redirect.
+  // eslint-disable-next-line no-script-url
   it.each(["//evil.example/api", "api", "javascript:alert(1)", "/"])(
     "falls back to /api for the non-root-relative value %s",
     (value) => {

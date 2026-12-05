@@ -71,6 +71,9 @@ jobs:
           cache: pnpm
           cache-dependency-path: frontend/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
+      # Fails on the rules the gate exists for (react/no-danger, no-script-url,
+      # no-console in shipped code) before tests/build run.
+      - run: pnpm run lint
       - run: pnpm test
       - run: pnpm run build
       # Smoke specs skip cleanly without E2E_SMOKE_LIVE; this step validates

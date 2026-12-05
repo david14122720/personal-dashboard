@@ -2,3 +2,40 @@ allowBuilds:
   esbuild: true
   msw: true
   sharp: true
+
+# typescript-eslint 8.74.0 cannot run under TypeScript 7, which is the compiler this
+# project uses (`pnpm exec tsc --version` still reports 7.0.2): its entrypoint reads
+# `ts.versionMajorMinor` and throws for major >= 7, and TS 7 ships no classic JS
+# compiler API that the parser needs. TypeScript 7's release notes recommend running
+# typescript-eslint side by side with the TypeScript 6 API, so only these five
+# lint-only packages get a private TypeScript 6 copy. This is pnpm's documented
+# "replace a peer dependency with a direct dependency" recipe: packageExtensions adds
+# TypeScript 6 as a real dependency, and the overrides drop the 7.x peer range so
+# pnpm does not strip that dependency again (with autoInstallPeers, any dependency
+# named like a peer is removed). The peer range in each override deliberately
+# intersects the packages' `>=4.8.4 <6.1.0` peer range but not the pinned 6.0.3
+# dependency, so the extension survives. Nothing else in the graph changes
+# TypeScript, and `pnpm exec tsc --version` stays 7.0.2.
+packageExtensions:
+  typescript-eslint:
+    dependencies:
+      typescript: "6.0.3"
+  "@typescript-eslint/parser":
+    dependencies:
+      typescript: "6.0.3"
+  "@typescript-eslint/typescript-estree":
+    dependencies:
+      typescript: "6.0.3"
+  "@typescript-eslint/type-utils":
+    dependencies:
+      typescript: "6.0.3"
+  "@typescript-eslint/project-service":
+    dependencies:
+      typescript: "6.0.3"
+
+overrides:
+  "typescript-eslint>typescript@>=4.8.4 <6.0.0": "-"
+  "@typescript-eslint/parser>typescript@>=4.8.4 <6.0.0": "-"
+  "@typescript-eslint/typescript-estree>typescript@>=4.8.4 <6.0.0": "-"
+  "@typescript-eslint/type-utils>typescript@>=4.8.4 <6.0.0": "-"
+  "@typescript-eslint/project-service>typescript@>=4.8.4 <6.0.0": "-"
