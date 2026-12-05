@@ -192,7 +192,7 @@ The limiter maps MUST remove keys whose window is empty, MUST cap the number of 
 
 `POST /login` MUST take one atomic admission decision before any database read or Argon2 verification (`LoginRateLimiter::try_admit_login`). Under a single lock acquisition, admission MUST enforce: the per-peer failure budget (10 failures / 15 min), a process-wide cap of 4 concurrent verifications, a per-account cap of 1 concurrent verification, and per-account pacing once 5 failures accumulated inside the 15-minute window. Pacing MUST start at 1 second, double per extra failure and never exceed 30 seconds or the failure window.
 
-An admission MUST reserve its slot immediately, and the outcome MUST be recorded and the slot released in the same critical section (`LoginAdmission::failure` / `success`), so no check-then-record race can admit two verifications for one account. An attempt that ends in a database error or cancellation MUST release the slot without recording a failure. Pacing MUST be keyed on the normalized submitted e-mail, MUST apply identically to real, inactive and non-existent accounts (no existence disclosure), MUST be cleared by a successful login, and MUST expire on its own (no persistent lockout state). An admission that cannot be recorded without evicting protected state MUST fail closed with `429` (scope `load`) instead. A throttled attempt MUST answer `429` with `Retry-After` before touching the database or running Argon2. All of this is enforced inside one process only: it is not distributed protection (see the limitations).
+An admission MUST reserve its slot immediately, and the outcome MUST be recorded and the slot released in the same critical section (`LoginAdmission::failure` / `success`), so no check-then-record race can admit two verifications for one account. When verification has already started on the blocking thread, its admission slot MUST stay held until that work resolves and the attempt MUST record its outcome exactly once there even if the request future is cancelled or times out (a rejected credential still charges exactly one failure). Slots MAY be released without recording a failure only when verification never started, for example a database error before dispatch or a blocking closure dropped before it runs. Pacing MUST be keyed on the normalized submitted e-mail, MUST apply identically to real, inactive and non-existent accounts (no existence disclosure), MUST be cleared by a successful login, and MUST expire on its own (no persistent lockout state). An admission that cannot be recorded without evicting protected state MUST fail closed with `429` (scope `load`) instead. A throttled attempt MUST answer `429` with `Retry-After` before touching the database or running Argon2. All of this is enforced inside one process only: it is not distributed protection (see the limitations).
 
 Known limitations and availability tradeoffs (MUST remain documented while true):
 
@@ -244,6 +244,19 @@ Known limitations and availability tradeoffs (MUST remain documented while true)
 - GIVEN an admitted attempt whose user lookup fails
 - WHEN the request ends with 500
 - THEN no failure is recorded and the account slot is released
+
+#### Scenario: Cancellation while verification runs keeps the slot reserved
+
+- GIVEN an admitted attempt whose Argon2 verification has already started on the blocking thread
+- WHEN the request future is cancelled or times out
+- THEN the process-wide and per-account admission slots stay held until that verification finishes
+- AND the attempt resolves through the normal `failure` / `success` accounting exactly once
+
+#### Scenario: Cancellation before verification starts releases without a charge
+
+- GIVEN an admitted attempt whose blocking verification has not started
+- WHEN the request is cancelled before the closure runs
+- THEN the admission slots are released and no failure is recorded
 
 ### Requirement: Security Event Log
 
