@@ -1987,7 +1987,10 @@ mod api_nest_tests {
             .uri("/api/login")
             .header(axum::http::header::CONTENT_TYPE, "application/json")
             .header(axum::http::header::HOST, "dashboard.example")
-            .header(axum::http::header::COOKIE, "pd_session=some-session-token")
+            .header(
+                axum::http::header::COOKIE,
+                format!("{}={}", auth::middleware::SESSION_COOKIE_NAME, "some-session-token"),
+            )
     }
 
     fn empty_login_body() -> Body {
@@ -2039,7 +2042,14 @@ mod api_nest_tests {
                         .method(method.clone())
                         .uri(uri)
                         .header(axum::http::header::HOST, "dashboard.example")
-                        .header(axum::http::header::COOKIE, "pd_session=some-session-token")
+                        .header(
+                            axum::http::header::COOKIE,
+                            format!(
+                                "{}={}",
+                                auth::middleware::SESSION_COOKIE_NAME,
+                                "some-session-token"
+                            ),
+                        )
                         .header(axum::http::header::ORIGIN, "https://evil.example")
                         .body(Body::from("{}"))
                         .unwrap(),
@@ -2116,7 +2126,14 @@ mod api_nest_tests {
                 Request::builder()
                     .uri("/api/sessions")
                     .header(axum::http::header::HOST, "dashboard.example")
-                    .header(axum::http::header::COOKIE, "pd_session=some-session-token")
+                    .header(
+                        axum::http::header::COOKIE,
+                        format!(
+                            "{}={}",
+                            auth::middleware::SESSION_COOKIE_NAME,
+                            "some-session-token"
+                        ),
+                    )
                     .header(axum::http::header::ORIGIN, "http://evil.example")
                     .body(Body::empty())
                     .unwrap(),
@@ -2247,7 +2264,10 @@ mod api_nest_tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/sessions")
-                    .header(axum::http::header::COOKIE, format!("pd_session={raw}"))
+                    .header(
+                        axum::http::header::COOKIE,
+                        format!("{}={raw}", auth::middleware::SESSION_COOKIE_NAME),
+                    )
                     .body(Body::empty())
                     .unwrap(),
             )

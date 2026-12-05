@@ -6,8 +6,9 @@ use crate::{auth::middleware, error::AppError};
 
 /// Resolve the authenticated user id from the presenting credential: the
 /// `Authorization: Bearer` token when the header is present (session or
-/// personal API token), otherwise the `pd_session` cookie resolved as a
-/// SESSION only (endurecimiento S5, D2).
+/// personal API token), otherwise the `__Host-pd_session` cookie (the
+/// unprefixed `pd_session` name only in the explicit `COOKIE_SECURE=false`
+/// LAN mode) resolved as a SESSION only (endurecimiento S5, D2; round 3, S3).
 ///
 /// Sessions take priority over API tokens in the header path; a matched API
 /// token gets its `last_used_at` touched (see
@@ -29,7 +30,8 @@ pub async fn require_user_id(headers: &HeaderMap, pool: &PgPool) -> Result<Uuid,
 }
 
 /// Resolve the authenticated user id from a SESSION credential ONLY: the
-/// session `Authorization: Bearer` token or the `pd_session` cookie. Personal
+/// session `Authorization: Bearer` token or the session cookie
+/// (`__Host-pd_session`; `pd_session` only in the LAN opt-out mode). Personal
 /// API tokens (`api_tokens`) are rejected with 401: sessions create
 /// credentials, API tokens never mint new ones, so a leaked API token cannot be
 /// used to issue fresh credentials around a revocation. Same 401/500 mapping
@@ -304,7 +306,7 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert(
             axum::http::header::COOKIE,
-            HeaderValue::from_str(&format!("pd_session={raw}")).unwrap(),
+            HeaderValue::from_str(&format!("{}={raw}", middleware::SESSION_COOKIE_NAME)).unwrap(),
         );
         h
     }
@@ -450,11 +452,16 @@ mod tests {
     #[tokio::test]
     async fn malformed_cookie_is_401_without_touching_the_database() {
         let pool = lazy_pool();
-        for cookie in ["pd_session", "pd_session=", "other=abc"] {
+        let empty_value = format!("{}=", middleware::SESSION_COOKIE_NAME);
+        for cookie in [
+            middleware::SESSION_COOKIE_NAME.to_string(),
+            empty_value,
+            "other=abc".to_string(),
+        ] {
             let mut headers = HeaderMap::new();
             headers.insert(
                 axum::http::header::COOKIE,
-                HeaderValue::from_str(cookie).unwrap(),
+                HeaderValue::from_str(&cookie).unwrap(),
             );
             let err = require_user_id(&headers, &pool).await.unwrap_err();
             assert_unauthorized(err);

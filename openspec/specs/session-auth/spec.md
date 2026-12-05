@@ -10,6 +10,7 @@ Opaque session-token auth grounded in migration 0001: `users(email CITEXT UNIQUE
 
 The system MUST authenticate via `POST /login` with `{ email, password }`, verify `password_hash` with Argon2id, check `is_active`, enforce rate limit 10 requests / 15 min per resolved client address (see *Client IP Resolution*), generate a 256-bit random token (≥ 32 bytes, base64url), store only `SHA-256(token)` in `sessions.token_hash`, and return the raw token once. It MUST NOT log passwords or raw tokens.
 (Previously: the rate limit was keyed by a client-supplied `X-Forwarded-For` / `X-Real-Ip` header with a `127.0.0.1` fallback, so a spoofed header bought unlimited attempts.)
+(The raw token no longer travels in the response body: since the httpOnly-cookie delivery it is set only in the session cookie described in *Session Cookie*, and the body carries `expires_at` alone.)
 
 Every attempt MUST also pass the atomic admission control described in *Distributed Login Attempt Mitigation* before any database read or Argon2 work, and a successful login MUST persist the sanitized device metadata described in *Session Device Metadata*.
 
@@ -17,7 +18,7 @@ Every attempt MUST also pass the atomic admission control described in *Distribu
 
 - GIVEN a `users` row with `email` (CITEXT) and Argon2id `password_hash`, `is_active=true`
 - WHEN `POST /login` with correct `email`+`password`
-- THEN status 200, body `{ token, expires_at }`, DB row has `token_hash=hex(SHA256(token))`, `user_id` matches, `revoked_at IS NULL`, `expires_at = now() + SESSION_TTL_HOURS`
+- THEN status 200, `Set-Cookie` carries the session cookie (see *Session Cookie*), body `{ expires_at }`, DB row has `token_hash=hex(SHA256(token))`, `user_id` matches, `revoked_at IS NULL`, `expires_at = now() + SESSION_TTL_HOURS`
 
 #### Scenario: Wrong password returns generic 401
 
@@ -42,6 +43,34 @@ Every attempt MUST also pass the atomic admission control described in *Distribu
 - GIVEN `users.email='Test@Example.com'`
 - WHEN `POST /login` with `email='test@example.com'`
 - THEN lookup succeeds (uses `WHERE email = $1` on CITEXT)
+
+### Requirement: Session Cookie
+
+The browser session credential MUST be delivered as the `__Host-pd_session` cookie: `HttpOnly`, `SameSite=Strict`, `Path=/`, `Max-Age` equal to the session TTL, `Secure`, and **no `Domain`**. The `__Host-` prefix (RFC 6265bis 4.1.3.2) is only valid with `Secure`, `Path=/` and no `Domain`, and browsers silently discard a prefixed cookie that breaks those rules, so the name and the `Secure` attribute MUST be decided by the same flag and can never drift apart.
+
+`Secure` MUST default to on: an absent `COOKIE_SECURE` means `true` (fail closed). The only way to disable it is the explicit `COOKIE_SECURE=false` opt-out for LAN development over plain HTTP. Because browsers reject a `__Host-` cookie without `Secure`, that mode MUST drop the prefix and use the unprefixed `pd_session` name (same `HttpOnly; SameSite=Strict; Path=/; Max-Age`, no `Secure`, no `Domain`) instead of setting a cookie the browser would discard. `COOKIE_SECURE` MUST keep strict validation: only the exact literals `true` and `false` are accepted, and any other value aborts startup with an error naming the variable.
+
+The rename from `pd_session` to `__Host-pd_session` invalidates every existing browser session once in the Secure default, because the pre-rename cookie is ignored; a one-time re-login on deploy is expected. Login, logout and the credential extractors MUST agree on the name in every mode, so logout always clears the cookie the browser actually stores.
+
+#### Scenario: Default login sets the host-prefixed cookie
+
+- GIVEN `COOKIE_SECURE` unset
+- WHEN `POST /login` succeeds
+- THEN `Set-Cookie` is `__Host-pd_session=<token>; HttpOnly; SameSite=Strict; Path=/; Max-Age=<ttl>; Secure`, with no `Domain` attribute
+- AND the pre-rename `pd_session` cookie is not accepted as a credential
+
+#### Scenario: LAN opt-out keeps a storable cookie
+
+- GIVEN `COOKIE_SECURE=false`
+- WHEN `POST /login` succeeds
+- THEN `Set-Cookie` is `pd_session=<token>` with `HttpOnly; SameSite=Strict; Path=/; Max-Age=<ttl>`, no `Secure` and no `Domain`
+- AND `POST /logout` clears that same unprefixed cookie
+
+#### Scenario: Invalid cookie flag aborts startup
+
+- GIVEN `COOKIE_SECURE=1`
+- WHEN the process starts
+- THEN startup fails with an error naming `COOKIE_SECURE`
 
 ### Requirement: Client IP Resolution with Empty-by-Default Trusted Proxies
 

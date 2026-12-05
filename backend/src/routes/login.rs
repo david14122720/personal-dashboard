@@ -54,7 +54,9 @@ pub struct LoginRequest {
 #[derive(Debug, Serialize)]
 pub struct LoginResponse {
     /// The session token itself is NOT part of the body any more
-    /// (endurecimiento S5 / L4): it travels only in the `pd_session` cookie.
+    /// (endurecimiento S5 / L4): it travels only in the session cookie
+    /// (`__Host-pd_session` in the Secure default, `pd_session` under the
+    /// `COOKIE_SECURE=false` LAN opt-out; round 3, S3).
     pub expires_at: chrono::DateTime<Utc>,
 }
 
@@ -297,9 +299,13 @@ pub async fn login_handler(
     // would blanket-stamp every read route and static asset.
     //
     // S5 (D3): the token leaves the body and travels in the httpOnly cookie
-    // with the same TTL as the server-side session; `Secure` follows
-    // `COOKIE_SECURE` (validated at startup, default false because the LAN runs
-    // on HTTP).
+    // with the same TTL as the server-side session. Round 3 (S3):
+    // `COOKIE_SECURE` is fail-closed (absent means `true`), so the default is
+    // the `__Host-pd_session` cookie with `Secure`; only the explicit
+    // `COOKIE_SECURE=false` LAN opt-out drops `Secure` and with it the
+    // `__Host-` prefix, which browsers would otherwise reject. The name and
+    // the attribute are decided together in `middleware::session_cookie_header`
+    // so an invalid prefix cannot be emitted.
     let secure = crate::config::cookie_secure_from_env().map_err(|_| AppError::Internal)?;
     let mut response_headers = HeaderMap::new();
     response_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -1410,24 +1416,7 @@ mod tests {
 
     /// Sets `COOKIE_SECURE` for the duration of a test and restores the
     /// previous value on drop (never leaks the flag into other tests).
-    struct CookieSecureEnv(Option<String>);
-
-    impl CookieSecureEnv {
-        fn set(value: &str) -> Self {
-            let previous = std::env::var("COOKIE_SECURE").ok();
-            std::env::set_var("COOKIE_SECURE", value);
-            Self(previous)
-        }
-    }
-
-    impl Drop for CookieSecureEnv {
-        fn drop(&mut self) {
-            match &self.0 {
-                Some(value) => std::env::set_var("COOKIE_SECURE", value),
-                None => std::env::remove_var("COOKIE_SECURE"),
-            }
-        }
-    }
+    use crate::config::CookieSecureEnv;
 
     fn set_cookie(headers: &HeaderMap) -> String {
         headers
@@ -1440,9 +1429,9 @@ mod tests {
 
     fn cookie_token(cookie: &str) -> String {
         cookie
-            .strip_prefix("pd_session=")
+            .strip_prefix(&format!("{}=", middleware::SESSION_COOKIE_NAME))
             .and_then(|rest| rest.split(';').next())
-            .expect("the session cookie must be named pd_session")
+            .expect("the session cookie must carry the dashboard session name")
             .to_string()
     }
 
@@ -1482,14 +1471,19 @@ mod tests {
 
         let cookie = set_cookie(&headers);
         assert!(
-            cookie.starts_with("pd_session="),
-            "the session cookie must be named pd_session: {cookie}"
+            cookie.starts_with("__Host-pd_session="),
+            "the session cookie must use the __Host- name: {cookie}"
         );
         assert!(
             !cookie_token(&cookie).is_empty(),
             "the cookie must carry the session token: {cookie}"
         );
-        for attribute in ["; HttpOnly", "; SameSite=Strict", "; Path=/"] {
+        for attribute in [
+            "; HttpOnly",
+            "; SameSite=Strict",
+            "; Path=/",
+            "; Secure",
+        ] {
             assert!(
                 cookie.contains(attribute),
                 "the session cookie must keep {attribute}: {cookie}"
@@ -1501,8 +1495,8 @@ mod tests {
             ttl_hours
         );
         assert!(
-            !cookie.contains("Secure"),
-            "Secure must stay off while COOKIE_SECURE is unset: {cookie}"
+            !cookie.to_ascii_lowercase().contains("domain"),
+            "the __Host- prefix forbids a Domain attribute: {cookie}"
         );
 
         // L4 contract change: the token leaves the JSON body, expires_at stays.
@@ -1556,7 +1550,7 @@ mod tests {
             return;
         };
         let _guard = cookie_env_lock();
-        let _env = CookieSecureEnv::set("true");
+        let _env = CookieSecureEnv::set(Some("true"));
         let (email, password, user_id) = seed_login_user(&pool, "cookie-secure").await;
         let (headers, _) = login_handler(
             State(login_state(&pool, 24)),
@@ -1574,6 +1568,61 @@ mod tests {
         assert!(
             cookie.contains("; Secure"),
             "COOKIE_SECURE=true must mark the cookie Secure: {cookie}"
+        );
+        cleanup_user(&pool, user_id).await;
+    }
+
+    #[tokio::test]
+    // The cookie mode is process-wide, so the env lock must span the handler
+    // call; these tests run on their own single-threaded runtime, where holding
+    // a std guard across an await cannot deadlock the worker.
+    #[allow(clippy::await_holding_lock)]
+    async fn cookie_secure_opt_out_keeps_the_lan_cookie_storable() {
+        // The opt-out exists so plain-HTTP LAN development keeps working. A
+        // `__Host-` cookie without `Secure` is rejected by browsers, so this
+        // mode must fall back to the unprefixed name instead of shipping one
+        // the browser would silently drop.
+        let Some(pool) = test_pool() else {
+            eprintln!("SKIP cookie_secure_opt_out_keeps_the_lan_cookie_storable: no DATABASE_URL");
+            return;
+        };
+        let _guard = cookie_env_lock();
+        let _env = CookieSecureEnv::set(Some("false"));
+        let (email, password, user_id) = seed_login_user(&pool, "cookie-lan").await;
+        let (headers, _) = login_handler(
+            State(login_state(&pool, 24)),
+            PeerAddr(None),
+            HeaderMap::new(),
+            Json(LoginRequest {
+                email,
+                password,
+                remember_me: false,
+            }),
+        )
+        .await
+        .expect("login succeeds");
+        let cookie = set_cookie(&headers);
+        assert!(
+            cookie.starts_with("pd_session="),
+            "the LAN opt-out must use the unprefixed name: {cookie}"
+        );
+        assert!(
+            !cookie.contains("__Host-"),
+            "a __Host- cookie without Secure would be discarded by the browser: {cookie}"
+        );
+        assert!(
+            !cookie.contains("; Secure"),
+            "COOKIE_SECURE=false must not mark the cookie Secure: {cookie}"
+        );
+        for attribute in ["; HttpOnly", "; SameSite=Strict", "; Path=/"] {
+            assert!(
+                cookie.contains(attribute),
+                "the LAN cookie must keep {attribute}: {cookie}"
+            );
+        }
+        assert!(
+            !cookie.to_ascii_lowercase().contains("domain"),
+            "neither cookie mode may carry a Domain attribute: {cookie}"
         );
         cleanup_user(&pool, user_id).await;
     }
@@ -1933,7 +1982,10 @@ mod tests {
             axum::http::header::AUTHORIZATION,
             "Bearer raw-session-token".parse().unwrap(),
         );
-        header_cookie(&mut headers, "pd_session=raw-cookie-token");
+        header_cookie(
+            &mut headers,
+            &format!("{}={}", middleware::SESSION_COOKIE_NAME, "raw-cookie-token"),
+        );
         let _ = login_handler(
             State(test_state(limiter)),
             PeerAddr(Some(peer("198.51.100.12"))),

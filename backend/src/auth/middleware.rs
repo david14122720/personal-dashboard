@@ -4,8 +4,33 @@ use uuid::Uuid;
 
 use crate::{auth::tokens::hash_token, error::AppError};
 
-/// Name of the browser session cookie (endurecimiento S5, D3).
-pub const SESSION_COOKIE_NAME: &str = "pd_session";
+/// Name of the browser session cookie in the Secure default (round 3, S3).
+///
+/// The `__Host-` prefix is only valid together with `Secure`, no `Domain` and
+/// `Path=/` (RFC 6265bis 4.1.3.2); [`session_cookie_header`] emits that exact
+/// combination and the tests pin it, so the prefix can never ship in a shape a
+/// browser would silently discard.
+pub const SESSION_COOKIE_NAME: &str = "__Host-pd_session";
+
+/// Session cookie name used only under the explicit `COOKIE_SECURE=false` LAN
+/// opt-out. Browsers reject a `__Host-` cookie that lacks `Secure`, so a
+/// plain-HTTP LAN deployment cannot carry the prefix and falls back to this
+/// unprefixed name instead of setting a cookie the browser would drop. It is
+/// also the pre-rename name, which is why an existing LAN browser keeps
+/// working while the Secure default forces one re-login.
+pub const LAN_SESSION_COOKIE_NAME: &str = "pd_session";
+
+/// The session cookie name for a given cookie mode: [`SESSION_COOKIE_NAME`]
+/// when the cookie is `Secure`, [`LAN_SESSION_COOKIE_NAME`] for the LAN
+/// opt-out. Name and `Secure` are decided by the same flag so the `__Host-`
+/// prefix can never travel without the attribute that makes it valid.
+pub fn session_cookie_name(secure: bool) -> &'static str {
+    if secure {
+        SESSION_COOKIE_NAME
+    } else {
+        LAN_SESSION_COOKIE_NAME
+    }
+}
 
 /// Whether the request carries an `Authorization` header at all.
 ///
@@ -27,15 +52,30 @@ pub fn authorization_token(headers: &HeaderMap) -> Option<String> {
     Some(token.to_string())
 }
 
-/// Raw `pd_session` value from the `Cookie` header, or `None` when the cookie
-/// is absent, empty or malformed (callers map `None` to the same generic 401).
+/// Raw session-cookie value from the `Cookie` header, or `None` when the
+/// cookie is absent, empty or malformed (callers map `None` to the same
+/// generic 401).
+///
+/// Round 3 (S3): the accepted name follows the cookie mode.
+/// [`SESSION_COOKIE_NAME`] is always accepted, while the unprefixed
+/// [`LAN_SESSION_COOKIE_NAME`] is accepted only while the explicit
+/// `COOKIE_SECURE=false` opt-out is active, because only that mode emits it.
+/// In the Secure default the pre-rename cookie is therefore ignored, and that
+/// is what invalidates every existing browser session exactly once (a one-time
+/// re-login on deploy). An unreadable or invalid `COOKIE_SECURE` fails closed
+/// to the Secure name; startup validation aborts the real process long before
+/// this point.
 pub fn extract_cookie_session(headers: &HeaderMap) -> Option<String> {
+    let lan_opt_out = !crate::config::cookie_secure_from_env().unwrap_or(true);
     let cookie = headers.get(header::COOKIE)?.to_str().ok()?;
     for pair in cookie.split(';') {
         let Some((name, value)) = pair.split_once('=') else {
             continue;
         };
-        if name.trim() != SESSION_COOKIE_NAME {
+        let name = name.trim();
+        let accepted =
+            name == SESSION_COOKIE_NAME || (lan_opt_out && name == LAN_SESSION_COOKIE_NAME);
+        if !accepted {
             continue;
         }
         let value = value.trim();
@@ -49,7 +89,8 @@ pub fn extract_cookie_session(headers: &HeaderMap) -> Option<String> {
 }
 
 /// The credential the request presents (S5 / D2): the `Authorization` header
-/// when present, otherwise the `pd_session` cookie.
+/// when present, otherwise the session cookie (`__Host-pd_session` in the
+/// Secure default, `pd_session` under the LAN opt-out).
 ///
 /// This is the single extraction seam. `routes/sessions.rs` and
 /// `routes/tokens.rs` keep calling it and therefore accept the cookie without
@@ -64,15 +105,19 @@ pub fn extract_bearer(headers: &HeaderMap) -> Option<String> {
 /// Render the `Set-Cookie` value that carries (or, with `max_age_seconds = 0`
 /// and an empty token, clears) the session.
 ///
-/// D3 attributes: `HttpOnly; SameSite=Strict; Path=/`, `Max-Age` equal to the
-/// session TTL, and `Secure` only when `COOKIE_SECURE` is true.
+/// Attributes: `HttpOnly; SameSite=Strict; Path=/`, `Max-Age` equal to the
+/// session TTL, `Secure` exactly when `COOKIE_SECURE` is true, and never a
+/// `Domain` attribute. Round 3 (S3): the name comes from
+/// [`session_cookie_name`], so the `__Host-` prefix is only ever emitted
+/// together with the `Secure` attribute and `Path=/` that it requires.
 pub fn session_cookie_header(
     raw_token: &str,
     max_age_seconds: i64,
     secure: bool,
 ) -> HeaderValue {
     let mut cookie = format!(
-        "{SESSION_COOKIE_NAME}={raw_token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age_seconds}"
+        "{}={raw_token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age_seconds}",
+        session_cookie_name(secure)
     );
     if secure {
         cookie.push_str("; Secure");
@@ -257,17 +302,20 @@ mod tests {
 
     #[test]
     fn cookie_session_is_the_credential_when_authorization_is_absent() {
-        let h = headers_with_cookie("theme=dark; pd_session=abc123; other=1");
+        let cookie = format!("theme=dark; {}={}; other=1", SESSION_COOKIE_NAME, "abc123");
+        let h = headers_with_cookie(&cookie);
         assert_eq!(
             extract_bearer(&h).as_deref(),
             Some("abc123"),
-            "the pd_session cookie must be read when no Authorization header is present"
+            "the {} cookie must be read when no Authorization header is present",
+            SESSION_COOKIE_NAME
         );
     }
 
     #[test]
     fn authorization_header_wins_over_the_cookie() {
-        let mut h = headers_with_cookie("pd_session=cookie-token");
+        let cookie = format!("{}={}", SESSION_COOKIE_NAME, "cookie-token");
+        let mut h = headers_with_cookie(&cookie);
         h.insert(
             axum::http::header::AUTHORIZATION,
             HeaderValue::from_static("Bearer bearer-token"),
@@ -279,8 +327,9 @@ mod tests {
     fn a_present_but_malformed_authorization_never_falls_back_to_the_cookie() {
         // D2: the cookie is only consulted when the Authorization header is
         // ABSENT, never as a rescue for a malformed one.
+        let cookie = format!("{}={}", SESSION_COOKIE_NAME, "valid-looking");
         for value in ["Basic abc", "Bearer ", "bearer abc"] {
-            let mut h = headers_with_cookie("pd_session=valid-looking");
+            let mut h = headers_with_cookie(&cookie);
             h.insert(
                 axum::http::header::AUTHORIZATION,
                 HeaderValue::from_str(value).unwrap(),
@@ -294,12 +343,120 @@ mod tests {
 
     #[test]
     fn unknown_and_malformed_cookies_yield_no_credential() {
-        for cookie in ["", "pd_session", "pd_session=", "other=abc123", "=abc"] {
+        let empty_value = format!("{SESSION_COOKIE_NAME}=");
+        for cookie in [
+            String::new(),
+            SESSION_COOKIE_NAME.to_string(),
+            empty_value,
+            "other=abc123".to_string(),
+            "=abc".to_string(),
+        ] {
             assert!(
-                extract_bearer(&headers_with_cookie(cookie)).is_none(),
+                extract_bearer(&headers_with_cookie(&cookie)).is_none(),
                 "cookie {cookie:?} must not yield a credential"
             );
         }
+    }
+
+    // -- Round 3 (S3): fail-closed `Secure` and the `__Host-` prefix --
+
+    #[test]
+    fn the_secure_session_cookie_uses_the_host_prefixed_name_with_its_attributes() {
+        let cookie = session_cookie_header("raw-token", 86_400, true)
+            .to_str()
+            .expect("a Set-Cookie value is ASCII")
+            .to_string();
+        assert!(
+            cookie.starts_with("__Host-pd_session=raw-token;"),
+            "the Secure default must use the __Host- name: {cookie}"
+        );
+        for attribute in [
+            "; HttpOnly",
+            "; SameSite=Strict",
+            "; Path=/",
+            "; Secure",
+            "; Max-Age=86400",
+        ] {
+            assert!(
+                cookie.contains(attribute),
+                "the __Host- contract requires {attribute}: {cookie}"
+            );
+        }
+        assert!(
+            !cookie.to_ascii_lowercase().contains("domain"),
+            "the __Host- prefix forbids a Domain attribute: {cookie}"
+        );
+    }
+
+    #[test]
+    fn the_host_prefix_and_the_secure_attribute_always_travel_together() {
+        // The prefix is only valid with `Secure`, no `Domain` and `Path=/`
+        // (RFC 6265bis), and a browser silently drops a `__Host-` cookie that
+        // lacks them. The LAN opt-out therefore drops the prefix instead of
+        // shipping a cookie browsers would discard, and this test pins the
+        // pairing so it cannot drift back into an invalid shape.
+        for (secure, expected_name) in [(true, "__Host-pd_session"), (false, "pd_session")] {
+            let cookie = session_cookie_header("t", 60, secure)
+                .to_str()
+                .expect("a Set-Cookie value is ASCII")
+                .to_string();
+            assert!(
+                cookie.starts_with(&format!("{expected_name}=t;")),
+                "secure={secure} must use the {expected_name} name: {cookie}"
+            );
+            assert_eq!(
+                cookie.contains("; Secure"),
+                secure,
+                "Secure must follow COOKIE_SECURE exactly (secure={secure}): {cookie}"
+            );
+            assert!(
+                cookie.contains("; Path=/"),
+                "both modes need Path=/ (the prefix requires it): {cookie}"
+            );
+            assert!(
+                !cookie.to_ascii_lowercase().contains("domain"),
+                "neither mode may carry a Domain attribute: {cookie}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_secure_default_ignores_the_pre_rename_cookie_name() {
+        // The rename is what invalidates existing browser sessions: in the
+        // Secure default the old unprefixed cookie is not a credential, so
+        // every user logs in once more.
+        let _guard = crate::config::cookie_env_test_lock();
+        let _env = crate::config::CookieSecureEnv::set(None);
+        assert_eq!(
+            extract_cookie_session(&headers_with_cookie("pd_session=old-token")),
+            None,
+            "the pre-rename cookie must be ignored in the Secure default"
+        );
+        let host_cookie = format!("{SESSION_COOKIE_NAME}=new-token");
+        assert_eq!(
+            extract_cookie_session(&headers_with_cookie(&host_cookie)).as_deref(),
+            Some("new-token"),
+            "the {SESSION_COOKIE_NAME} cookie must be the Secure-default credential"
+        );
+    }
+
+    #[test]
+    fn the_lan_opt_out_reads_the_unprefixed_cookie_it_emits() {
+        // Without this, COOKIE_SECURE=false over plain HTTP would set a cookie
+        // that no later request could present back.
+        let _guard = crate::config::cookie_env_test_lock();
+        let _env = crate::config::CookieSecureEnv::set(Some("false"));
+        assert_eq!(
+            extract_cookie_session(&headers_with_cookie("pd_session=lan-token")).as_deref(),
+            Some("lan-token"),
+            "the LAN opt-out must read the cookie it emits"
+        );
+        let host_cookie = format!("{SESSION_COOKIE_NAME}=new-token");
+        assert_eq!(
+            extract_cookie_session(&headers_with_cookie(&host_cookie)).as_deref(),
+            Some("new-token"),
+            "a leftover __Host- cookie is still a live session in LAN mode"
+        );
     }
 
     #[test]

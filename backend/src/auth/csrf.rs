@@ -21,7 +21,7 @@
 //!
 //! ## Rule
 //!
-//! A request that authenticates with the `pd_session` cookie (no
+//! A request that authenticates with the session cookie (no
 //! `Authorization` header, D2) and uses an unsafe method (POST, PUT, PATCH,
 //! DELETE) must prove its origin with either
 //!
@@ -58,7 +58,9 @@ pub fn is_unsafe_method(method: &Method) -> bool {
 }
 
 /// D1/D2 predicate: the request relies on the ambient cookie credential, i.e.
-/// it has no `Authorization` header and does present a `pd_session` cookie.
+/// it has no `Authorization` header and does present a session cookie
+/// (`__Host-pd_session`, or the unprefixed LAN name under
+/// `COOKIE_SECURE=false`).
 pub fn is_cookie_authenticated(headers: &HeaderMap) -> bool {
     !middleware::has_authorization_header(headers)
         && middleware::extract_cookie_session(headers).is_some()
@@ -167,7 +169,8 @@ mod tests {
 
     #[test]
     fn a_present_authorization_header_removes_the_cookie_from_the_check() {
-        let with_cookie = headers(&[("cookie", "pd_session=abc")]);
+        let cookie = format!("{}={}", middleware::SESSION_COOKIE_NAME, "abc");
+        let with_cookie = headers(&[("cookie", cookie.as_str())]);
         assert!(is_cookie_authenticated(&with_cookie));
         let mut with_bearer = with_cookie.clone();
         with_bearer.insert(

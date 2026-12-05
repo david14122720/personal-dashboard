@@ -61,6 +61,9 @@ pub async fn logout_handler(
     // the same attributes it was set with (Max-Age=0). The session row is
     // already revoked above; clearing without a successful revoke would hide
     // a live session behind a deleted cookie, so it is only done here.
+    // Round 3 (S3): the name follows the same mode as login
+    // (`__Host-pd_session` by default, `pd_session` under the LAN opt-out), so
+    // the clear always targets the cookie the browser actually stores.
     let secure = crate::config::cookie_secure_from_env().map_err(|_| AppError::Internal)?;
     let mut response_headers = HeaderMap::new();
     response_headers.insert(
@@ -194,18 +197,24 @@ mod tests {
 
     fn assert_cleared_cookie(cookie: &str) {
         assert!(
-            cookie.starts_with("pd_session=;"),
-            "the cleared cookie must be the empty pd_session: {cookie}"
+            cookie.starts_with("__Host-pd_session=;"),
+            "the cleared cookie must be the empty __Host-pd_session: {cookie}"
         );
-        for attribute in ["; HttpOnly", "; SameSite=Strict", "; Path=/", "; Max-Age=0"] {
+        for attribute in [
+            "; HttpOnly",
+            "; SameSite=Strict",
+            "; Path=/",
+            "; Max-Age=0",
+            "; Secure",
+        ] {
             assert!(
                 cookie.contains(attribute),
                 "the cleared cookie must keep {attribute}: {cookie}"
             );
         }
         assert!(
-            !cookie.contains("Secure"),
-            "Secure follows COOKIE_SECURE (default false): {cookie}"
+            !cookie.to_ascii_lowercase().contains("domain"),
+            "the __Host- prefix forbids a Domain attribute: {cookie}"
         );
     }
 
@@ -235,7 +244,7 @@ mod tests {
         let mut cookie_headers = HeaderMap::new();
         cookie_headers.insert(
             axum::http::header::COOKIE,
-            format!("pd_session={raw}").parse().unwrap(),
+            format!("{}={raw}", middleware::SESSION_COOKIE_NAME).parse().unwrap(),
         );
         let res = logout_handler(State(state(pool.clone())), cookie_headers)
             .await
@@ -247,6 +256,50 @@ mod tests {
             "logout must revoke the session the cookie carried"
         );
         assert_cleared_cookie(&set_cookie(&res));
+        cleanup(&pool, user_id).await;
+    }
+
+    #[tokio::test]
+    // The cookie mode is process-wide, so the env lock must span the handler
+    // call; these tests run on their own single-threaded runtime, where holding
+    // a std guard across an await cannot deadlock the worker.
+    #[allow(clippy::await_holding_lock)]
+    async fn the_lan_opt_out_clears_the_unprefixed_cookie_it_set() {
+        // The cookie name follows the mode, so a LAN session must be cleared
+        // under the unprefixed name: clearing `__Host-pd_session` here would
+        // leave the live `pd_session` cookie in the browser after logout.
+        let Some(pool) = test_pool() else {
+            eprintln!("SKIP the_lan_opt_out_clears_the_unprefixed_cookie_it_set: no DATABASE_URL");
+            return;
+        };
+        let _guard = crate::config::cookie_env_test_lock();
+        let _env = crate::config::CookieSecureEnv::set(Some("false"));
+        let (user_id, raw) = seed_user_and_session(&pool, true).await;
+        let mut cookie_headers = HeaderMap::new();
+        cookie_headers.insert(
+            axum::http::header::COOKIE,
+            format!("pd_session={raw}").parse().unwrap(),
+        );
+        let res = logout_handler(State(state(pool.clone())), cookie_headers)
+            .await
+            .expect("a LAN cookie session must log out")
+            .into_response();
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        let cookie = set_cookie(&res);
+        assert!(
+            cookie.starts_with("pd_session=;"),
+            "the LAN opt-out must clear the cookie it set: {cookie}"
+        );
+        assert!(
+            !cookie.contains("__Host-") && !cookie.contains("; Secure"),
+            "the LAN clear must stay unprefixed and non-Secure: {cookie}"
+        );
+        for attribute in ["; HttpOnly", "; SameSite=Strict", "; Path=/", "; Max-Age=0"] {
+            assert!(
+                cookie.contains(attribute),
+                "the cleared LAN cookie must keep {attribute}: {cookie}"
+            );
+        }
         cleanup(&pool, user_id).await;
     }
 
