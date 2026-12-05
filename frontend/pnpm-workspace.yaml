@@ -3,6 +3,16 @@ allowBuilds:
   msw: true
   sharp: true
 
+# Supply chain: only install a version that has been on the registry for at
+# least 24 hours (1440 minutes), for transitive dependencies too. Compromised
+# or broken releases are usually unpublished within an hour, and T1's upgraded
+# graph is pinned by pnpm-lock.yaml, so this gate is re-checked against the
+# locked versions on every `pnpm install --frozen-lockfile`. The lockfile stays
+# authoritative: when a locked version is still too young the install fails and
+# the fix is to wait, never to regenerate the lockfile past the violation.
+# Documented setting: https://pnpm.io/settings#minimumreleaseage
+minimumReleaseAge: 1440
+
 # typescript-eslint 8.74.0 cannot run under TypeScript 7, which is the compiler this
 # project uses (`pnpm exec tsc --version` still reports 7.0.2): its entrypoint reads
 # `ts.versionMajorMinor` and throws for major >= 7, and TS 7 ships no classic JS

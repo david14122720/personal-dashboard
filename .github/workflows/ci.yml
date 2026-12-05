@@ -84,6 +84,10 @@ jobs:
   # Endurecimiento S2: fail on high-severity advisories in production deps.
   # Baseline (2026-11-29): 0 high in all three; one allowed `unmaintained`
   # warning for chrono (RUSTSEC-2026-0543, no fixed version) stays visible.
+  # The frontend is deliberately stricter (S5): it audits devDependencies too
+  # and fails at `moderate`. Adopted only after the wider scan came back clean
+  # locally (2026-11-29): `pnpm audit --json` reported every severity counter
+  # at 0, so this floor adds coverage without adding a known failure.
   dependency-audit:
     runs-on: ubuntu-latest
     steps:
@@ -103,9 +107,10 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
-      - name: Frontend advisories (production deps)
+      # No --prod: devDependencies are audited too, at moderate and above.
+      - name: Frontend advisories (production and dev deps)
         working-directory: frontend
-        run: pnpm audit --prod --audit-level=high
+        run: pnpm audit --audit-level=moderate
       - name: MCP advisories (production deps)
         working-directory: mcp-dashboard
         run: npm audit --omit=dev --audit-level=high

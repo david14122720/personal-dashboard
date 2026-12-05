@@ -5,8 +5,22 @@
 
 FROM node:26-slim AS frontend
 WORKDIR /app/frontend
-# Node 26 no longer ships corepack, so pnpm is installed through npm instead.
-RUN npm install -g pnpm@11.23.0
+# Node 26 no longer ships corepack, so pnpm is installed from the exact npm
+# tarball named below after that tarball is verified against its registry
+# SHA-512: a moved, truncated or tampered artifact fails the build instead of
+# shipping an unverified toolchain. There is no dist-tag and no unverified
+# download. pnpmVersion must stay equal to the version in
+# frontend/package.json `packageManager`/the lockfile; bump pnpmVersion and
+# pnpmIntegrity together (integrity is the registry `dist.integrity` of that
+# exact version). The last step re-asserts the pin after installing.
+RUN set -eux; \
+    pnpmVersion='11.23.0'; \
+    pnpmIntegrity='sha512-8ACC5bKDoZm3Tgedoo0VXACP4jL0TIoG6n3foBTs9xn8Ni95DsxnsoEG3awq+yTEmpoHkVnaVgss59Hpjv0Rrw=='; \
+    node --input-type=module -e "import { writeFileSync } from 'node:fs'; const response = await fetch('https://registry.npmjs.org/pnpm/-/pnpm-' + process.argv[1] + '.tgz'); if (!response.ok) throw new Error('pnpm download failed: ' + response.status); writeFileSync('/tmp/pnpm.tgz', Buffer.from(await response.arrayBuffer()));" "$pnpmVersion"; \
+    node --input-type=module -e "import { createHash } from 'node:crypto'; import { readFileSync } from 'node:fs'; const actual = 'sha512-' + createHash('sha512').update(readFileSync('/tmp/pnpm.tgz')).digest('base64'); if (actual !== process.argv[1]) throw new Error('pnpm tarball integrity mismatch: expected ' + process.argv[1] + ', got ' + actual);" "$pnpmIntegrity"; \
+    npm install -g /tmp/pnpm.tgz; \
+    rm -f /tmp/pnpm.tgz; \
+    test "$(pnpm --version)" = "$pnpmVersion"
 COPY frontend/package.json frontend/pnpm-lock.yaml frontend/pnpm-workspace.yaml ./
 COPY frontend/ ./
 RUN pnpm install --frozen-lockfile --offline || pnpm install --frozen-lockfile
