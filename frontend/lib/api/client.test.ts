@@ -4,6 +4,7 @@ import { setupServer } from "msw/node";
 import {
   ApiError,
   LOGOUT_TIMEOUT_MS,
+  apiBaseUrl,
   apiGet,
   apiPatch,
   checkSession,
@@ -15,7 +16,10 @@ import {
   toApiError,
 } from "./client";
 
-process.env.NEXT_PUBLIC_API_URL = "http://test.local/api";
+// S3c: only a root-relative base is honoured, so the harness configures the
+// same `/api` prefix the app ships with. MSW handlers below are root-relative
+// too, so they match whichever document origin jsdom reports.
+process.env.NEXT_PUBLIC_API_URL = "/api";
 
 const seenAuthHeaders: (string | null)[] = [];
 const seenPatchAuth: (string | null)[] = [];
@@ -28,11 +32,11 @@ let meCalls = 0;
 const seenLogoutAuth: (string | null)[] = [];
 
 const server = setupServer(
-  http.get("http://test.local/api/secure", ({ request }) => {
+  http.get("/api/secure", ({ request }) => {
     seenAuthHeaders.push(request.headers.get("Authorization"));
     return HttpResponse.json({ ok: true });
   }),
-  http.get("http://test.local/api/me", ({ request }) => {
+  http.get("/api/me", ({ request }) => {
     meCalls += 1;
     seenAuthHeaders.push(request.headers.get("Authorization"));
     return HttpResponse.json({
@@ -42,13 +46,13 @@ const server = setupServer(
       preferences: { currency_code: "COP", locale: "es-CO", timezone: "America/Bogota" },
     });
   }),
-  http.get("http://test.local/api/expired", () => {
+  http.get("/api/expired", () => {
     return HttpResponse.json(
       { code: "UNAUTHORIZED", message: "Session expired" },
       { status: 401 },
     );
   }),
-  http.post("http://test.local/api/login", async ({ request }) => {
+  http.post("/api/login", async ({ request }) => {
     loginCalls += 1;
     const body = (await request.json()) as {
       email: string;
@@ -67,19 +71,19 @@ const server = setupServer(
       { status: 401 },
     );
   }),
-  http.patch("http://test.local/api/prefs", async ({ request }) => {
+  http.patch("/api/prefs", async ({ request }) => {
     seenPatchAuth.push(request.headers.get("Authorization"));
     seenPatchContentTypes.push(request.headers.get("Content-Type"));
     seenPatchBodies.push(await request.json());
     return HttpResponse.json({ ok: true });
   }),
-  http.patch("http://test.local/api/expired-patch", () => {
+  http.patch("/api/expired-patch", () => {
     return HttpResponse.json({ code: "UNAUTHORIZED", message: "Session expired" }, { status: 401 });
   }),
-  http.patch("http://test.local/api/invalid-patch", () => {
+  http.patch("/api/invalid-patch", () => {
     return HttpResponse.json({ code: "VALIDATION", message: "bad layout" }, { status: 422 });
   }),
-  http.post("http://test.local/api/logout", ({ request }) => {
+  http.post("/api/logout", ({ request }) => {
     logoutCalls += 1;
     seenLogoutAuth.push(request.headers.get("Authorization"));
     return HttpResponse.json({ ok: true });
@@ -183,6 +187,41 @@ describe("single-flight 401 redirect", () => {
     expect(assign).not.toHaveBeenCalled();
   });
 
+  it.each(["/login", "/login/"])(
+    "does not navigate when the exact login path is %s (S3b)",
+    async (path) => {
+      window.history.replaceState(null, "", path);
+      const assign = mockRedirect();
+
+      await expect(apiGet("/expired")).rejects.toMatchObject({ status: 401 });
+
+      expect(assign).not.toHaveBeenCalled();
+    },
+  );
+
+  it("still redirects on /login-anything, which only shares the prefix (S3b)", async () => {
+    window.history.replaceState(null, "", "/login-anything");
+    const assign = mockRedirect();
+
+    await expect(apiGet("/expired")).rejects.toMatchObject({ status: 401 });
+
+    // `startsWith("/login")` used to suppress the redirect on any sibling
+    // path; the login-route exemption must be an exact path match.
+    expect(assign).toHaveBeenCalledWith("/login/");
+  });
+
+  it.each(["/login/reset", "/login-help"])(
+    "still redirects on the nested path %s (S3b)",
+    async (path) => {
+      window.history.replaceState(null, "", path);
+      const assign = mockRedirect();
+
+      await expect(apiGet("/expired")).rejects.toMatchObject({ status: 401 });
+
+      expect(assign).toHaveBeenCalledWith("/login/");
+    },
+  );
+
   it("still redirects on a later 401 after a 401 on the login page", async () => {
     // Regression (endurecimiento fase 2 review): the login-page 401 must not
     // latch the redirect guard. After a client-side login the tab is on
@@ -272,7 +311,7 @@ describe("checkSession", () => {
 
   it("resolves false and redirects to /login/ on 401", async () => {
     server.use(
-      http.get("http://test.local/api/me", () =>
+      http.get("/api/me", () =>
         HttpResponse.json({ code: "UNAUTHORIZED" }, { status: 401 }),
       ),
     );
@@ -294,7 +333,7 @@ describe("logout revocation", () => {
   });
 
   it("still navigates when revocation fails", async () => {
-    server.use(http.post("http://test.local/api/logout", () => HttpResponse.error()));
+    server.use(http.post("/api/logout", () => HttpResponse.error()));
     const assign = mockRedirect();
     const result = await logout();
     expect(result).toEqual({ revoked: false });
@@ -317,7 +356,7 @@ describe("logout revocation", () => {
       await vi.advanceTimersByTimeAsync(LOGOUT_TIMEOUT_MS + 1);
       await expect(pending).resolves.toEqual({ revoked: false });
       expect(fetchSpy).toHaveBeenCalledWith(
-        "http://test.local/api/logout",
+        "/api/logout",
         expect.objectContaining({ method: "POST" }),
       );
       const init = fetchSpy.mock.calls.at(-1)?.[1] as RequestInit | undefined;
@@ -381,5 +420,56 @@ describe("serverMessage gate (F11.1)", () => {
   it("falls back when a gated ApiError carries an empty message", () => {
     const err = new ApiError(422, "VALIDATION_ERROR", "");
     expect(serverMessage(err, "fallback")).toBe("fallback");
+  });
+});
+
+describe("apiBaseUrl same-origin gate (S3c)", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it.each(["/api", "/v1/api"])("honours the root-relative path %s", (base) => {
+    vi.stubEnv("NEXT_PUBLIC_API_URL", base);
+    expect(apiBaseUrl()).toBe(base);
+  });
+
+  it("falls back to /api when unset", () => {
+    vi.stubEnv("NEXT_PUBLIC_API_URL", "");
+    expect(apiBaseUrl()).toBe("/api");
+  });
+
+  it.each([
+    "https://api.example.com/v1",
+    "http://test.local/api",
+    "http://192.168.50.120:3000/api",
+  ])("falls back to /api for the absolute URL %s", (value) => {
+    // CSP `connect-src 'self'` plus the same-origin CSRF policy mean an
+    // absolute base can only produce requests the browser blocks.
+    vi.stubEnv("NEXT_PUBLIC_API_URL", value);
+    expect(apiBaseUrl()).toBe("/api");
+  });
+
+  it.each(["//evil.example/api", "api", "javascript:alert(1)", "/"])(
+    "falls back to /api for the non-root-relative value %s",
+    (value) => {
+      vi.stubEnv("NEXT_PUBLIC_API_URL", value);
+      expect(apiBaseUrl()).toBe("/api");
+    },
+  );
+
+  it("strips a trailing slash so request paths stay single-slashed", () => {
+    vi.stubEnv("NEXT_PUBLIC_API_URL", "/api/");
+    expect(apiBaseUrl()).toBe("/api");
+  });
+
+  it("resolves the request against the document origin, not the rejected value", async () => {
+    vi.stubEnv("NEXT_PUBLIC_API_URL", "https://api.example.com/v1");
+    server.use(
+      http.get(`${window.location.origin}/api/origin-check`, () =>
+        HttpResponse.json({ ok: true }),
+      ),
+    );
+
+    await expect(apiGet<{ ok: boolean }>("/origin-check")).resolves.toEqual({ ok: true });
   });
 });

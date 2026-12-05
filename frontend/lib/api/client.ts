@@ -37,8 +37,23 @@ export function serverMessage(err: unknown, fallback: string): string {
   return fallback;
 }
 
+/** Base prefix for every API call.
+ *
+ * S3c: only a root-relative prefix is honoured. The shipped CSP pins
+ * `connect-src 'self'` and the backend's CSRF defence requires same-origin
+ * requests, so an absolute `NEXT_PUBLIC_API_URL` can only produce requests the
+ * browser blocks (or sends to an origin that has no session cookie). Anything
+ * that is not root-relative (`/api`), including protocol-relative `//host` and
+ * a bare `/`, falls back to the same-origin `/api` prefix. */
 export function apiBaseUrl(): string {
-  return process.env.NEXT_PUBLIC_API_URL ?? "/api";
+  const configured = process.env.NEXT_PUBLIC_API_URL;
+  if (!configured || !configured.startsWith("/") || configured.startsWith("//")) {
+    return "/api";
+  }
+  // A trailing slash would make the request path `//login`, which some proxies
+  // treat as protocol-relative.
+  const trimmed = configured.replace(/\/+$/, "");
+  return trimmed === "" ? "/api" : trimmed;
 }
 
 /** Single-flight guard: concurrent 401s trigger exactly one redirect. */
@@ -76,11 +91,15 @@ function loginPath(): string {
   return "/login/";
 }
 
+/** Exact paths that render the login screen. A prefix test (`startsWith`)
+ * would also exempt `/login-anything`, leaving a real expiry unredirected. */
+const LOGIN_PATHS = new Set(["/login", "/login/"]);
+
 /** True when the browser is already on the login route. Re-assigning
  * `/login/` from `/login/` would reload the page forever, so a 401 raised by
  * the login page's own session probe navigates nowhere. */
 function alreadyOnLoginPath(): boolean {
-  return typeof window !== "undefined" && window.location.pathname.startsWith("/login");
+  return typeof window !== "undefined" && LOGIN_PATHS.has(window.location.pathname);
 }
 
 export function handleUnauthorized(): void {

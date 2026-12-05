@@ -29,3 +29,36 @@ describe("root layout favicon", () => {
     expect(markup).not.toMatch(/favicon\.ico/);
   });
 });
+
+/** The CSP allows this one inline script by hash, so its bytes are a contract:
+ * any edit (even whitespace) silently breaks the hash and the guard stops
+ * running before paint. Pinned here verbatim. */
+const FOUC_GUARD_BODY = `(function(){try{var t=localStorage.getItem("dashboard-theme");if(t==="light"){document.documentElement.classList.add("light");}}catch(e){}})();`;
+
+describe("root layout FOUC guard (S3d)", () => {
+  it("inlines exactly one script with the pinned guard body", () => {
+    const markup = renderToStaticMarkup(
+      <RootLayout>
+        <p>contenido</p>
+      </RootLayout>,
+    );
+
+    const scripts = [...markup.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)].map(([, body]) => body);
+    expect(scripts).toEqual([FOUC_GUARD_BODY]);
+    // The guard is the only inner-HTML injection in the root layout.
+    expect(markup.match(/dangerouslySetInnerHTML/g)).toBeNull();
+  });
+
+  it("keeps the guard synchronous and free of external sources", () => {
+    const markup = renderToStaticMarkup(
+      <RootLayout>
+        <p>contenido</p>
+      </RootLayout>,
+    );
+
+    const scriptTag = markup.match(/<script[^>]*>[\s\S]*?<\/script>/)?.[0] ?? "";
+    expect(scriptTag).not.toContain("src=");
+    expect(scriptTag).toContain('localStorage.getItem("dashboard-theme")');
+    expect(scriptTag).toContain('classList.add("light")');
+  });
+});

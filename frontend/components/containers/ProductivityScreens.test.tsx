@@ -70,8 +70,17 @@ function ranged(from: string | null, to: string | null): EventWire[] {
   });
 }
 
+/** S3c: the client now sends root-relative `/api/...` URLs and MSW may hand the
+ * stub a `Request`; resolve every shape against the jsdom document origin so
+ * the recorded URL is always absolute and comparable. */
+function toUrl(input: RequestInfo | URL): URL {
+  if (typeof input === "string") return new URL(input, window.location.origin);
+  if (input instanceof URL) return input;
+  return new URL(input.url, window.location.origin);
+}
+
 const fetchMock = vi.fn((input: RequestInfo | URL) => {
-  const url = new URL(String(input));
+  const url = toUrl(input);
   requested.push(url.toString());
   if (url.pathname === "/api/events") {
     if (eventsPending) return new Promise<Response>(() => {});
@@ -83,7 +92,7 @@ const fetchMock = vi.fn((input: RequestInfo | URL) => {
 vi.stubGlobal("fetch", fetchMock);
 
 function eventsRequests(): string[] {
-  return requested.filter((url) => new URL(url).pathname === "/api/events");
+  return requested.filter((url) => toUrl(url).pathname === "/api/events");
 }
 
 function renderScreens() {

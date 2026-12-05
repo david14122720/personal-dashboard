@@ -5,7 +5,9 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import LoginPage from "./page";
 import { resetAuthRedirectForTests, setLoginNavigator } from "@/lib/api/client";
 
-process.env.NEXT_PUBLIC_API_URL = "http://test.local/api";
+// S3c: only a root-relative base is honoured; the MSW handlers below are
+// root-relative as well, so they resolve against the jsdom document origin.
+process.env.NEXT_PUBLIC_API_URL = "/api";
 
 const replace = vi.fn();
 vi.mock("next/navigation", () => ({
@@ -25,7 +27,7 @@ let meCalls = 0;
 const server = setupServer(
   // S5: the browser session is the HttpOnly cookie set by POST /login; the
   // response body carries only the expiry.
-  http.post("http://test.local/api/login", async ({ request }) => {
+  http.post("/api/login", async ({ request }) => {
     const body = (await request.json()) as LoginBody;
     loginBodies.push(body);
     if (body.email === "you@example.com" && body.password === "secret") {
@@ -39,7 +41,7 @@ const server = setupServer(
     );
   }),
   // No cookie by default in this harness: the mount probe finds no session.
-  http.get("http://test.local/api/me", () => {
+  http.get("/api/me", () => {
     meCalls += 1;
     return HttpResponse.json({ code: "UNAUTHORIZED" }, { status: 401 });
   }),
@@ -136,9 +138,44 @@ describe("login screen auth flow", () => {
     expect(replace).not.toHaveBeenCalledWith("/dashboard/");
   });
 
+  it("shows only generic copy for a 500 whose body carries internal text (S3a)", async () => {
+    server.use(
+      http.post("/api/login", () =>
+        HttpResponse.json(
+          {
+            code: "INTERNAL_ERROR",
+            message:
+              "connection to postgres://pdbuser:hunter2@192.168.50.120:5434/pdbname failed",
+          },
+          { status: 500 },
+        ),
+      ),
+    );
+    renderLogin();
+
+    submit("you@example.com", "secret");
+
+    const alert = await screen.findByRole("alert");
+    // The client's `serverMessage` gate only forwards VALIDATION_ERROR and
+    // CONFLICT copy; internal text must never reach the DOM.
+    expect(alert).toHaveTextContent("No se pudo iniciar sesión. Inténtalo de nuevo.");
+    expect(alert.textContent).not.toContain("postgres://");
+    expect(alert.textContent).not.toContain("hunter2");
+  });
+
+  it("does not echo the server's 401 message verbatim (S3a)", async () => {
+    renderLogin();
+
+    submit("you@example.com", "wrong");
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("No se pudo iniciar sesión. Inténtalo de nuevo.");
+    expect(alert.textContent).not.toContain("Invalid credentials");
+  });
+
   it("skips the form when the session cookie is already valid", async () => {
     server.use(
-      http.get("http://test.local/api/me", () => {
+      http.get("/api/me", () => {
         meCalls += 1;
         return HttpResponse.json({ id: "u1", email: "you@example.com", display_name: "You" });
       }),

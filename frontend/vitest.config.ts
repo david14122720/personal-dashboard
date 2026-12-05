@@ -9,6 +9,10 @@ export default defineConfig({
   },
   test: {
     environment: "jsdom",
+    // S3c: the API client only sends root-relative `/api/...` URLs, so the jsdom
+    // document origin is pinned to the same absolute base the suite's MSW
+    // handlers already use; MSW resolves relative requests against it.
+    environmentOptions: { jsdom: { url: "http://test.local/" } },
     globals: true,
     setupFiles: ["./vitest.setup.ts"],
     exclude: ["node_modules", "e2e/**"],

@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { checkSession, login } from "@/lib/api/client";
+import { checkSession, login, serverMessage } from "@/lib/api/client";
 import { t } from "@/lib/i18n";
 import { deck } from "@/components/ui/deckStyles";
 
@@ -102,7 +102,10 @@ export default function LoginPage() {
       await login(email.trim(), password, remember);
       router.replace("/dashboard/");
     } catch (err) {
-      setError(err instanceof Error ? err.message : t("login.error"));
+      // S3a: never surface raw server text. `serverMessage` only forwards the
+      // two Spanish-gated codes; a 500/401 body (stack traces, DSNs) becomes
+      // the generic Spanish copy.
+      setError(serverMessage(err, t("login.error")));
     } finally {
       setPending(false);
     }
