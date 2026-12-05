@@ -1,10 +1,11 @@
 import { createElement as h } from "react";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderHook } from "@testing-library/react";
 import { SWRConfig } from "swr";
 import { movementsRangeKey, useMovementsRange } from "@/lib/api/finance";
 import {
   currentPeriodRange,
+  formatMovementDate,
   normalizeManualAmount,
   toAccountCards,
   toAccountTrend,
@@ -880,5 +881,59 @@ describe("toSummaryIncomeSlices (toggle Gastos/Ingresos)", () => {
       { categoryId: "c1", name: "Sueldo", value: 999 },
       { categoryId: "c2", name: "Freelance", value: 50 },
     ]);
+  });
+});
+
+/**
+ * S9 seam: count real `Intl.DateTimeFormat` constructions without exposing the
+ * module-level cache, so a regression to per-call construction fails loudly.
+ */
+function countDateFormatConstructions(): { calls: () => number; restore: () => void } {
+  const Original = Intl.DateTimeFormat;
+  const spy = vi.spyOn(Intl, "DateTimeFormat");
+  let calls = 0;
+  function construct(locale?: string | string[], options?: Intl.DateTimeFormatOptions): Intl.DateTimeFormat {
+    calls += 1;
+    return new Original(locale, options);
+  }
+  spy.mockImplementation(construct as unknown as typeof Intl.DateTimeFormat);
+  return { calls: () => calls, restore: () => spy.mockRestore() };
+}
+
+describe("Intl formatter reuse (S9)", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("reuses the single América/Bogotá formatter for todayInBogota", () => {
+    const counter = countDateFormatConstructions();
+    todayInBogota(new Date("2026-09-24T02:00:00Z")); // warm the fixed-locale cache
+    const before = counter.calls();
+    expect(todayInBogota(new Date("2026-09-25T02:00:00Z"))).toBe("2026-09-24");
+    expect(todayInBogota(new Date("2026-09-24T05:00:00Z"))).toBe("2026-09-24");
+    expect(counter.calls()).toBe(before);
+    counter.restore();
+  });
+
+  it("constructs one formatter per movement-date locale and reuses it", () => {
+    const counter = countDateFormatConstructions();
+    const first = formatMovementDate("2026-09-24", "it-IT");
+    expect(counter.calls()).toBe(1);
+    expect(formatMovementDate("2026-09-25", "it-IT")).not.toBe("2026-09-25");
+    expect(counter.calls()).toBe(1);
+    formatMovementDate("2026-09-24", "fr-FR");
+    expect(counter.calls()).toBe(2);
+    expect(formatMovementDate("2026-09-24", "it-IT")).toBe(first);
+    expect(counter.calls()).toBe(2);
+    counter.restore();
+  });
+
+  it("keeps unparseable movement dates passing through without a new formatter", () => {
+    const counter = countDateFormatConstructions();
+    formatMovementDate("2026-09-24", "pt-PT");
+    const before = counter.calls();
+    expect(formatMovementDate("24/09/2026", "pt-PT")).toBe("24/09/2026");
+    expect(counter.calls()).toBe(before);
+    counter.restore();
   });
 });

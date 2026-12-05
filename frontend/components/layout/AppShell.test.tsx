@@ -1,6 +1,6 @@
 import { createElement as h } from "react";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 /** Mutable shell fixtures: the path, the `useHabitsToday` and the
  * `usePreferences` results per test. */
@@ -408,5 +408,39 @@ describe("AppShell collapsible rail", () => {
     } finally {
       Object.defineProperty(window, "localStorage", { configurable: true, value: original });
     }
+  });
+});
+
+// -- S9: the topbar date formatter is built once, not once per mount --
+const TOPBAR_DATE = /^\d{1,2}\s+de\s+\S+\s+de\s+\d{4}$/;
+
+describe("AppShell date formatter (S9)", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("constructs the Bogotá date formatter at most once across mounts", async () => {
+    const Original = Intl.DateTimeFormat;
+    const spy = vi.spyOn(Intl, "DateTimeFormat");
+    let calls = 0;
+    function construct(locale?: string | string[], options?: Intl.DateTimeFormatOptions): Intl.DateTimeFormat {
+      calls += 1;
+      return new Original(locale, options);
+    }
+    spy.mockImplementation(construct as unknown as typeof Intl.DateTimeFormat);
+
+    renderShell();
+    await waitFor(() => {
+      expect(screen.getAllByText(TOPBAR_DATE).length).toBeGreaterThan(0);
+    });
+    const afterFirstMount = calls;
+    expect(afterFirstMount).toBeLessThanOrEqual(1);
+
+    renderShell();
+    await waitFor(() => {
+      expect(screen.getAllByText(TOPBAR_DATE).length).toBeGreaterThan(1);
+    });
+    expect(calls).toBe(afterFirstMount);
+    spy.mockRestore();
   });
 });

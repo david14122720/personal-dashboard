@@ -1,6 +1,9 @@
 import { chartToken } from "@/lib/i18n";
 
-/** Token-driven color helper shared by all S6 charts (cero hex, var() fallback). */
+/** Token-driven color helper shared by all S6 charts (cero hex, var() fallback).
+ * `chartToken` memoizes one computed-style snapshot per root theme signature, so
+ * repeated calls in a render pass do not re-resolve CSS, while a theme-class
+ * change on the document root still yields the new palette. */
 export function chartTok(prop: `--color-${string}`): string {
   return chartToken(prop) || `var(${prop})`;
 }

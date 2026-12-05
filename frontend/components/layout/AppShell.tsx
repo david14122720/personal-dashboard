@@ -275,14 +275,18 @@ function useCollapsedSidebar(): { collapsed: boolean; toggle: () => void } {
   return { collapsed, toggle };
 }
 
-/** Bogotá date in the app's single locale (`es-CO`, short month). */
+/** Bogotá date in the app's single locale (`es-CO`, short month). The locale
+ * and zone are fixed, so the formatter is built once and reused across mounts. */
+let todayFormatter: Intl.DateTimeFormat | null = null;
+
 function formatToday(date: Date): string {
-  return new Intl.DateTimeFormat("es-CO", {
+  todayFormatter ??= new Intl.DateTimeFormat("es-CO", {
     day: "numeric",
     month: "short",
     year: "numeric",
     timeZone: BOGOTA_TZ,
-  }).format(date);
+  });
+  return todayFormatter.format(date);
 }
 
 function RailLink({

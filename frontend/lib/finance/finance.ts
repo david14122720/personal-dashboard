@@ -267,6 +267,40 @@ export interface MovementRowView {
   categoryName: string | null;
 }
 
+/**
+ * Bounded LRU for `Intl` constructors. Building a formatter is the expensive
+ * part, so one instance is reused per key. Keys here are caller-supplied
+ * locales, so the cache is capped: a hit refreshes recency and the least
+ * recently used entry is evicted on overflow. Kept local to this module (each
+ * `Intl` boundary owns its limit) instead of adding a shared util dependency.
+ */
+function memoizeFormatter<T>(limit: number): (key: string, create: () => T) => T {
+  const cache = new Map<string, T>();
+  return (key, create) => {
+    const hit = cache.get(key);
+    if (hit !== undefined) {
+      cache.delete(key);
+      cache.set(key, hit);
+      return hit;
+    }
+    const created = create();
+    if (cache.size >= limit) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
+    cache.set(key, created);
+    return created;
+  };
+}
+
+/** Movement dates render in the user locale; a handful of locales covers the
+ * preference set, so the cache stays small and bounded. */
+const DATE_FORMATTER_CACHE_LIMIT = 8;
+
+const movementDateFormatters = memoizeFormatter<Intl.DateTimeFormat>(
+  DATE_FORMATTER_CACHE_LIMIT,
+);
+
 /** The real calendar day `YYYY-MM-DD` as a Date anchored at UTC noon: the day
  * is never re-derived from a device-zone instant, so `formatMovementDate`
  * cannot shift it. */
@@ -281,18 +315,22 @@ function calendarDate(day: string): Date | null {
  * UTC, so the rendered day is always that same calendar day. (A local-midnight
  * `Date` formatted with `timeZone: "America/Bogota"` renders the previous day
  * on any device set to UTC or east of Bogotá.) Unparseable input passes
- * through. */
+ * through. The formatter is reused per locale. */
 export function formatMovementDate(occurredOn: string, locale = "es-CO"): string {
   const date = calendarDate(occurredOn);
   if (date === null) return occurredOn;
   if (Number.isNaN(date.getTime())) return occurredOn;
   try {
-    return new Intl.DateTimeFormat(locale, {
-      day: "numeric",
-      month: "short",
-      year: "numeric",
-      timeZone: "UTC",
-    }).format(date);
+    return movementDateFormatters(
+      locale,
+      () =>
+        new Intl.DateTimeFormat(locale, {
+          day: "numeric",
+          month: "short",
+          year: "numeric",
+          timeZone: "UTC",
+        }),
+    ).format(date);
   } catch {
     return occurredOn;
   }
@@ -398,14 +436,18 @@ export function toTotalBalance(
 
 /** Today in America/Bogota as `YYYY-MM-DD` (`Intl` `en-CA` yields the ISO
  * shape directly). Colombia has no DST, but the zone-aware formatter keeps
- * the boundary exact without a date library. */
+ * the boundary exact without a date library. The formatter is fixed (one
+ * locale, one zone) so it is built once and reused. */
+let bogotaTodayFormatter: Intl.DateTimeFormat | null = null;
+
 export function todayInBogota(now: Date = new Date()): string {
-  return new Intl.DateTimeFormat("en-CA", {
+  bogotaTodayFormatter ??= new Intl.DateTimeFormat("en-CA", {
     timeZone: BOGOTA_TZ,
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
-  }).format(now);
+  });
+  return bogotaTodayFormatter.format(now);
 }
 
 /** Paid-this-cycle, derived at render time (no effects, no timers): the pay
