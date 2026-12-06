@@ -18,7 +18,7 @@ pub mod tokens;
 
 use axum::{
     extract::Request,
-    http::{header, HeaderMap, HeaderValue},
+    http::{header, HeaderMap, HeaderValue, Method},
     middleware::Next,
     response::Response,
 };
@@ -147,5 +147,81 @@ pub fn parse_read_shape(raw: Option<&str>) -> Result<ReadShape, AppError> {
         Some(other) => Err(AppError::Validation(format!(
             "shape must be one of: brief (got `{other}`)"
         ))),
+    }
+}
+
+/// Optimization pass (S3): cache policy for the content-hashed Next.js export.
+/// `next build` writes these filenames with a content hash, so a byte change
+/// always produces a new URL and a year-long immutable cache is safe.
+pub const IMMUTABLE_STATIC_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
+
+/// Optimization pass (S3): cache policy for every other static response,
+/// including the SPA fallback document. Browsers may store it but must
+/// revalidate; `ServeDir` answers 304 from its ETag/Last-Modified, so the
+/// common case costs one conditional request and zero body bytes.
+pub const REVALIDATE_STATIC_CACHE_CONTROL: &str = "public, max-age=0, must-revalidate";
+
+/// The cache policy the static serving path attaches to a response for `path`.
+///
+/// `None` means "not ours": `/api` keeps the authenticated `private, no-store`
+/// policy (or no policy at all when anonymous), and the `/health`/`/ready`
+/// probes stay unstamped. Every other path is served by `ServeDir` (the SPA
+/// fallback included) and gets one of the two static policies above.
+pub fn static_cache_control_for(path: &str) -> Option<&'static str> {
+    if path == "/api" || path.starts_with("/api/") || path == "/health" || path == "/ready" {
+        return None;
+    }
+    if path.starts_with("/_next/static/") {
+        Some(IMMUTABLE_STATIC_CACHE_CONTROL)
+    } else {
+        Some(REVALIDATE_STATIC_CACHE_CONTROL)
+    }
+}
+
+/// Optimization pass (S3): attach the path-based cache policy to GET/HEAD
+/// responses produced by the static serving path. Wired once in
+/// `main.rs::assemble` on the outer router; the path check keeps `/api` and
+/// the probes untouched.
+pub async fn static_cache_control_middleware(request: Request, next: Next) -> Response {
+    let path = request.uri().path().to_owned();
+    let policy = if matches!(*request.method(), Method::GET | Method::HEAD) {
+        static_cache_control_for(&path)
+    } else {
+        None
+    };
+    let mut response = next.run(request).await;
+    if let Some(value) = policy {
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static(value));
+    }
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// S3: the policy is selected by path, with `/api` and the probes excluded.
+    #[test]
+    fn static_cache_policy_is_path_based() {
+        assert_eq!(
+            static_cache_control_for("/_next/static/chunks/app.js"),
+            Some(IMMUTABLE_STATIC_CACHE_CONTROL)
+        );
+        assert_eq!(
+            static_cache_control_for("/_next/static/media/font.woff2"),
+            Some(IMMUTABLE_STATIC_CACHE_CONTROL)
+        );
+        for path in ["/", "/dashboard/", "/asset.txt", "/favicon.ico", "/apiary"] {
+            assert_eq!(
+                static_cache_control_for(path),
+                Some(REVALIDATE_STATIC_CACHE_CONTROL),
+                "{path}"
+            );
+        }
+        for path in ["/api", "/api/me", "/api/login", "/health", "/ready"] {
+            assert_eq!(static_cache_control_for(path), None, "{path}");
+        }
     }
 }

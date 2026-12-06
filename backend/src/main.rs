@@ -401,6 +401,16 @@ fn assemble(
     // (`edge-security-headers`); the CSP below is the full policy instead of
     // the previous `frame-ancestors 'none'` placeholder.
     //
+    // General hardening pass: the cross-origin isolation headers below are
+    // app-owned (unlike `Permissions-Policy`, which the edge serves). The app
+    // is same-origin end to end — the backend serves both the exported
+    // frontend and the API, and every font is self-hosted — so `same-origin`
+    // breaks nothing, while it denies another origin the ability to embed or
+    // open our documents. `X-XSS-Protection: 0` disables the retired legacy
+    // XSS auditors, whose filters introduced their own vulnerabilities; the
+    // CSP is the real XSS defense. `X-Permitted-Cross-Domain-Policies: none`
+    // closes the legacy Flash/PDF crossdomain.xml channel.
+    //
     // CORS is deliberately absent: the browser app is served same-origin by
     // this same server, so no `Access-Control-Allow-*` header is ever emitted
     // and cross-origin reads stay blocked by the browser.
@@ -413,6 +423,22 @@ fn assemble(
     .layer(SetResponseHeaderLayer::overriding(
         HeaderName::from_static("x-frame-options"),
         HeaderValue::from_static("DENY"),
+    ))
+    .layer(SetResponseHeaderLayer::overriding(
+        HeaderName::from_static("cross-origin-opener-policy"),
+        HeaderValue::from_static("same-origin"),
+    ))
+    .layer(SetResponseHeaderLayer::overriding(
+        HeaderName::from_static("cross-origin-resource-policy"),
+        HeaderValue::from_static("same-origin"),
+    ))
+    .layer(SetResponseHeaderLayer::overriding(
+        HeaderName::from_static("x-permitted-cross-domain-policies"),
+        HeaderValue::from_static("none"),
+    ))
+    .layer(SetResponseHeaderLayer::overriding(
+        HeaderName::from_static("x-xss-protection"),
+        HeaderValue::from_static("0"),
     ))
     .layer(SetResponseHeaderLayer::overriding(
         HeaderName::from_static("referrer-policy"),
@@ -435,6 +461,12 @@ fn assemble(
     // Media streams are already compressed (MP4/MP3) and must keep their
     // Content-Length so the browser can seek; gzipping a 50 MB video burns CPU
     // and drops the length. The default predicate only skips images/fonts.
+    // Optimization pass (S3): path-based `Cache-Control` for the static
+    // serving path. Inside the compression layer so the header is set before
+    // the body is encoded, and it never touches `/api` or the probes.
+    .layer(axum::middleware::from_fn(
+        routes::static_cache_control_middleware,
+    ))
     .layer(
         CompressionLayer::new().compress_when(
             DefaultPredicate::new()
@@ -1141,9 +1173,10 @@ mod api_nest_tests {
         assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 
-    /// SEC-006: the four app-owned headers must be present with exactly these
-    /// values, and the app must not emit `Permissions-Policy` (edge-owned).
-    /// The CSP must be the full policy, not the old `frame-ancestors`-only one.
+    /// SEC-006 plus the hardening pass: the eight app-owned headers must be
+    /// present with exactly these values, and the app must not emit
+    /// `Permissions-Policy` (edge-owned). The CSP must be the full policy, not
+    /// the old `frame-ancestors`-only one.
     fn assert_security_headers(res: &axum::http::Response<Body>, context: &str) {
         let headers = res.headers();
         assert_eq!(
@@ -1210,9 +1243,41 @@ mod api_nest_tests {
             !csp.contains("unsafe-eval"),
             "{context}: CSP must not allow eval"
         );
+        assert_eq!(
+            headers
+                .get("cross-origin-opener-policy")
+                .unwrap_or_else(|| panic!("{context}: missing cross-origin-opener-policy")),
+            "same-origin",
+            "{context}: cross-origin-opener-policy"
+        );
+        assert_eq!(
+            headers
+                .get("cross-origin-resource-policy")
+                .unwrap_or_else(|| panic!("{context}: missing cross-origin-resource-policy")),
+            "same-origin",
+            "{context}: cross-origin-resource-policy"
+        );
+        assert_eq!(
+            headers
+                .get("x-permitted-cross-domain-policies")
+                .unwrap_or_else(|| panic!("{context}: missing x-permitted-cross-domain-policies")),
+            "none",
+            "{context}: x-permitted-cross-domain-policies"
+        );
+        assert_eq!(
+            headers
+                .get("x-xss-protection")
+                .unwrap_or_else(|| panic!("{context}: missing x-xss-protection")),
+            "0",
+            "{context}: x-xss-protection"
+        );
         assert!(
             headers.get("permissions-policy").is_none(),
             "{context}: the app must not emit the edge-owned Permissions-Policy"
+        );
+        assert!(
+            headers.get("access-control-allow-origin").is_none(),
+            "{context}: the app must not emit a cross-origin CORS policy"
         );
     }
 
@@ -2150,6 +2215,112 @@ mod api_nest_tests {
         assert!(String::from_utf8(bytes.to_vec())
             .unwrap()
             .contains("spa-shell"));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Optimization pass (S3): the static serving layer caches by path — the
+    /// content-hashed Next.js export under `/_next/static/` is immutable for a
+    /// year, every other static response revalidates, and `/api`,
+    /// `/health`/`/ready` stay untouched. Conditional requests keep answering
+    /// 304 from `ServeDir`'s ETag.
+    #[tokio::test]
+    async fn static_responses_cache_by_path_and_keep_conditional_requests() {
+        let dir = std::env::temp_dir().join(format!("static-cache-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("_next/static/chunks")).unwrap();
+        std::fs::write(dir.join("index.html"), "<html>spa-shell</html>").unwrap();
+        std::fs::write(dir.join("_next/static/chunks/app.js"), "console.log('app')").unwrap();
+        std::fs::write(dir.join("asset.txt"), "static-body").unwrap();
+
+        let app = build_router(lazy_state(), Some(dir.to_string_lossy().into_owned()));
+
+        // (i) Content-hashed build output under `/_next/static/`: immutable.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/_next/static/chunks/app.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            cache_control(&res).as_deref(),
+            Some("public, max-age=31536000, immutable")
+        );
+        let etag = res
+            .headers()
+            .get(axum::http::header::ETAG)
+            .cloned()
+            .expect("ServeDir keeps emitting a strong ETag");
+        assert!(
+            res.headers()
+                .get(axum::http::header::LAST_MODIFIED)
+                .is_some(),
+            "ServeDir keeps emitting Last-Modified"
+        );
+
+        // A conditional revalidation still answers 304 and keeps the policy.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/_next/static/chunks/app.js")
+                    .header(axum::http::header::IF_NONE_MATCH, etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            cache_control(&res).as_deref(),
+            Some("public, max-age=31536000, immutable")
+        );
+
+        // (ii) The SPA fallback document and non-hashed files revalidate.
+        for uri in ["/dashboard/", "/asset.txt"] {
+            let res = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "{uri}");
+            assert_eq!(
+                cache_control(&res).as_deref(),
+                Some("public, max-age=0, must-revalidate"),
+                "{uri}"
+            );
+        }
+
+        // (iii) Probes and `/api` are not stamped by the static layer.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(cache_control(&res).is_none(), "health must stay unstamped");
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/me")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            cache_control(&res).is_none(),
+            "an anonymous /api response keeps its own policy"
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }

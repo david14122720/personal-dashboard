@@ -133,31 +133,59 @@ A `TimeoutLayer` with a 15 s budget MUST be applied to the `/api` nest only. It 
 
 ### Requirement: Repo-Owned Security Headers on the Serving Path
 
-The outer router MUST set, via a response-header layer, exactly: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and the full `Content-Security-Policy` documented in `edge-security-headers`. The layer MUST cover `ServeDir` responses and API JSON responses, including error responses (401/404/422/500) and the SPA fallback document. The app MUST NOT emit `Permissions-Policy`, which stays edge-owned.
+The outer router MUST set, via a response-header layer, exactly: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Resource-Policy: same-origin`, `X-Permitted-Cross-Domain-Policies: none`, `X-XSS-Protection: 0` and the full `Content-Security-Policy` documented in `edge-security-headers`. The layer MUST cover `ServeDir` responses and API JSON responses, including error responses (401/404/422/500) and the SPA fallback document. The app MUST NOT emit `Permissions-Policy`, which stays edge-owned.
 
 #### Scenario: Headers on a static path
 
 - GIVEN `curl -sI` against a static path
 - WHEN the response headers are inspected
-- THEN all four values match exactly
+- THEN all eight values match exactly
 
 #### Scenario: Headers on an API path
 
 - GIVEN `curl -sI` against an API path
 - WHEN the response headers are inspected
-- THEN all four values match exactly
+- THEN all eight values match exactly
 
 #### Scenario: Headers on error and fallback responses
 
 - GIVEN a 401, 404, 422 or 500 response and the SPA fallback `index.html`
 - WHEN each is inspected
-- THEN each carries all four headers
+- THEN each carries all eight headers
 
-#### Scenario: No cross-origin policy and no Permissions-Policy
+#### Scenario: No CORS grant and no Permissions-Policy
 
 - GIVEN the served CSP value
 - WHEN inspected
 - THEN it is the full policy declared in `edge-security-headers`, no `Access-Control-Allow-*` header is emitted, and no `Permissions-Policy` header is emitted by the app
+
+### Requirement: Path-Based Cache Policy for Static Responses
+
+GET and HEAD responses produced outside `/api`, `/health` and `/ready` MUST carry `Cache-Control`: `public, max-age=31536000, immutable` for every path under `/_next/static/` (content-hashed build output), and `public, max-age=0, must-revalidate` for every other static response, including the SPA fallback document and non-hashed public files. `/api` responses keep the credential-dependent `private, no-store` policy untouched, and `/health`/`/ready` MUST NOT be stamped. `ServeDir` MUST keep emitting `ETag`/`Last-Modified` and answering conditional requests with 304.
+
+#### Scenario: Hashed build output is immutable
+
+- GIVEN a GET for a file under `/_next/static/`
+- WHEN the response headers are inspected
+- THEN `Cache-Control` is exactly `public, max-age=31536000, immutable`
+
+#### Scenario: HTML and non-hashed files revalidate
+
+- GIVEN a GET for the SPA fallback document or a non-hashed static file
+- WHEN the response headers are inspected
+- THEN `Cache-Control` is exactly `public, max-age=0, must-revalidate`
+
+#### Scenario: API and probes keep their own policy
+
+- GIVEN a request to `/api/*`, `/health` or `/ready`
+- WHEN the response headers are inspected
+- THEN the static cache layer added no `Cache-Control` of its own
+
+#### Scenario: Conditional revalidation still works
+
+- GIVEN a static file served with its `ETag`
+- WHEN the client repeats the request with `If-None-Match`
+- THEN the answer is `304 Not Modified` and it still carries the path's policy
 
 ### Requirement: Accepted Plaintext-LAN Exposure
 
