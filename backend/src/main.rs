@@ -297,7 +297,6 @@ fn api_routes() -> Router<AppState> {
 /// bundle). Everything else is same-origin, so a compromised third-party asset
 /// cannot pull in a remote script, frame the app, rewrite the document base or
 /// post a form outwards.
-
 /// Root router: health probes stay at `/`, the API nests under `/api`, and
 /// static assets (the exported frontend) serve same-origin with an SPA
 /// fallback to `index.html` so the client router owns non-API misses.
@@ -1803,10 +1802,12 @@ mod api_nest_tests {
 
     #[tokio::test]
     async fn public_endpoints_and_anonymous_api_reads_are_never_stamped() {
-        // S7: the policy belongs to the `/api` nest only. `/health`, `/ready`
-        // and the static export keep their own cache behaviour even when the
-        // request carries the session cookie (a browser loads the SPA shell
-        // with its cookies attached).
+        // S7: the *private* API policy belongs to credentialed `/api` traffic
+        // only. `/health` and `/ready` keep their own (absent) policy, the
+        // static export now carries its path-based static policy (optimization
+        // pass S3), and anonymous API reads are never stamped with the private
+        // one even when the request presents a session cookie (a browser loads
+        // the SPA shell with its cookies attached).
         let dir = std::env::temp_dir().join(format!("s7-public-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("index.html"), "<html>spa-shell</html>").unwrap();
@@ -1845,9 +1846,9 @@ mod api_nest_tests {
             .unwrap();
         assert_eq!(shell.status(), StatusCode::OK);
         assert_eq!(
-            cache_control(&shell),
-            None,
-            "the static SPA shell must stay cacheable by the CDN"
+            cache_control(&shell).as_deref(),
+            Some("public, max-age=0, must-revalidate"),
+            "the static shell carries the static revalidate policy, never the private API one"
         );
 
         // Anonymous API traffic keeps whatever its handler chose: no blanket

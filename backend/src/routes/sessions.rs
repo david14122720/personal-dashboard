@@ -240,8 +240,8 @@ mod tests {
             .expect("list must succeed");
         let rows = res.0;
         assert_eq!(rows.len(), 2, "both sessions belong to the caller");
-        assert_eq!(
-            rows[0].current, true,
+        assert!(
+            rows[0].current,
             "the newest row is the presenting session"
         );
         assert_eq!(rows.iter().filter(|r| r.current).count(), 1);

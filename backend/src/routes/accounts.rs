@@ -33,7 +33,6 @@ use crate::{
 
 /// Account kinds were removed with the whole credit-card layer (W1,
 /// migration 0016): no type constant, validator or enum survives here.
-
 const MAX_NAME_LEN: usize = 200;
 const MAX_NOTES_LEN: usize = 2000;
 const MAX_COLOR_LEN: usize = 32;
