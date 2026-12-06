@@ -366,6 +366,13 @@ pub async fn login_handler(
 
 #[cfg(test)]
 mod tests {
+    // The env-var tests serialize against each other with a `std::sync::Mutex`
+    // held for the whole test body, including awaits. That guard is the point:
+    // it keeps two tests from mutating the same process env at once, and it is
+    // never contended from a second task on the same runtime, so clippy's
+    // async-aware-lock advice does not apply here.
+    #![allow(clippy::await_holding_lock)]
+
     use super::*;
     use crate::auth::{
         rate_limit::{LoginRateLimiter, ThrottleScope},

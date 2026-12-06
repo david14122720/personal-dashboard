@@ -347,7 +347,8 @@ async fn post_0015_transfer_row_shape_is_check_enforced() {
 
     // (label, account, destination, category, direction). Every row violates
     // exactly one consistency CHECK.
-    let probes: Vec<(&str, uuid::Uuid, Option<uuid::Uuid>, Option<uuid::Uuid>, &str)> = vec![
+    type Probe<'a> = (&'a str, uuid::Uuid, Option<uuid::Uuid>, Option<uuid::Uuid>, &'a str);
+    let probes: Vec<Probe> = vec![
         ("expense with a destination", account_a, Some(account_b), Some(category_id), "expense"),
         ("transfer with NULL destination", account_a, None, None, "transfer"),
         ("transfer with self destination", account_a, Some(account_a), None, "transfer"),

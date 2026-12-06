@@ -3398,7 +3398,9 @@ mod tests {
         assert_eq!(account_balance(&pool, origin).await, Decimal::new(7_500_000, 2));
         assert_eq!(account_balance(&pool, destination).await, Decimal::new(7_500_000, 2));
         // Exactly one ledger row: origin -> destination, no category.
-        let rows: Vec<(Uuid, Option<Uuid>, Option<Uuid>, String, Decimal)> = sqlx::query_as(
+        // (account, transfer_account, category, direction, amount).
+        type TransferRow = (Uuid, Option<Uuid>, Option<Uuid>, String, Decimal);
+        let rows: Vec<TransferRow> = sqlx::query_as(
             "SELECT account_id, transfer_account_id, category_id, direction::text, amount FROM movements WHERE user_id=$1",
         )
         .bind(user_id)

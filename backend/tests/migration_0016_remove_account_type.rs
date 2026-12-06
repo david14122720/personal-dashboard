@@ -23,6 +23,12 @@
 //! edited here; the live section only replays it, exactly like
 //! `migration_0011_removal.rs` does for 0011.
 
+// The live-DB tests serialize against each other with a `std::sync::Mutex`
+// held for the whole test body, including awaits: that guard is the point
+// (one destructive replay at a time), and it is never contended from a second
+// task on the same runtime, so clippy's async-aware-lock advice does not apply.
+#![allow(clippy::await_holding_lock)]
+
 use std::path::PathBuf;
 
 fn migrations_dir() -> PathBuf {
