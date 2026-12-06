@@ -72,6 +72,8 @@ export default function WeeklyChart({ values, avg, best, weeks, monthLabel, repo
     if (!reportOpen) return;
     const panel = panelRef.current;
     if (!panel) return;
+    // Captured now: by cleanup time the ref could point at a different node.
+    const trigger = triggerRef.current;
     const focusables = (): HTMLElement[] =>
       Array.from(
         panel.querySelectorAll<HTMLElement>(
@@ -103,7 +105,7 @@ export default function WeeklyChart({ values, avg, best, weeks, monthLabel, repo
     document.addEventListener("keydown", onKey);
     return () => {
       document.removeEventListener("keydown", onKey);
-      triggerRef.current?.focus();
+      trigger?.focus();
     };
   }, [reportOpen]);
 

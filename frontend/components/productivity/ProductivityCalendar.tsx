@@ -208,8 +208,8 @@ function ProductivityCalendarBody() {
   );
   const tasks = useTasks();
   const events = useEvents(eventRange.from, eventRange.to);
-  const taskRows = tasks.data ?? [];
-  const eventRows = events.data ?? [];
+  const taskRows = useMemo(() => tasks.data ?? [], [tasks.data]);
+  const eventRows = useMemo(() => events.data ?? [], [events.data]);
   const isLoading = tasks.isLoading || events.isLoading;
   const failed = Boolean(tasks.error || events.error);
 

@@ -311,7 +311,9 @@ export default function HabitsDashboard({ todayYmd }: HabitsDashboardProps) {
     return () => clearTimeout(id);
   }, [toast]);
 
-  const wires = habits.data ?? [];
+  // Stable identity while SWR has no data yet, so the memos below never
+  // recompute just because `?? []` produced a fresh array.
+  const wires = useMemo(() => habits.data ?? [], [habits.data]);
   const dashHabits = useMemo(() => wires.map(toDashHabit), [wires]);
   const historyLogs = useMemo(() => (history.data ?? []).map(toDashLog), [history.data]);
   const monthFetchLogs = useMemo(() => (monthFetch.data ?? []).map(toDashLog), [monthFetch.data]);
