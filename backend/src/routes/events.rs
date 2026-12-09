@@ -116,8 +116,9 @@ pub struct CreateEventRequest {
     pub ends_at: Option<String>,
     pub all_day: Option<bool>,
     pub location: Option<String>,
-    /// Optional cross-domain links (owned → link, foreign → 422, missing →
-    /// 404; `category_id` is ownership-only → 422 when unowned/missing).
+    /// Optional cross-domain links (owned → link; foreign or absent → the
+    /// same 422, never a 404; `category_id` is ownership-only → 422 when
+    /// unowned/missing).
     pub habit_id: Option<Uuid>,
     pub goal_id: Option<Uuid>,
     pub task_id: Option<Uuid>,

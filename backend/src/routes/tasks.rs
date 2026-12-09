@@ -116,7 +116,7 @@ pub struct CreateTaskRequest {
     pub status: Option<String>,
     /// Calendar date `YYYY-MM-DD`.
     pub due_date: Option<String>,
-    /// Optional link to an owned goal (foreign → 404, missing → 422).
+    /// Optional link to an owned goal (foreign or absent → the same 422).
     pub goal_id: Option<Uuid>,
     pub category_id: Option<Uuid>,
     /// Ordering within the user's list; omitted → `MAX(sort_order) + 1`
@@ -135,7 +135,7 @@ pub struct PatchTaskRequest {
     pub status: Option<String>,
     /// Calendar date `YYYY-MM-DD`.
     pub due_date: Option<String>,
-    /// Optional link to an owned goal (foreign → 404, missing → 422).
+    /// Optional link to an owned goal (foreign or absent → the same 422).
     pub goal_id: Option<Uuid>,
     pub category_id: Option<Uuid>,
     /// Ordering within the user's list; omitted → the stored value is kept.
