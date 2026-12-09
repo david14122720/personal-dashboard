@@ -92,6 +92,8 @@ ENV NODE_ENV=production
 ENV MCP_PORT=3002
 ENV PERSONAL_DASHBOARD_API_URL=http://127.0.0.1:80/api
 ENV MCP_ALLOWED_HOSTS=192.168.50.120
+# Per-source admission budget for /mcp, spent before credential validation.
+ENV MCP_ADMISSION_PER_MINUTE=120
 USER appuser
 EXPOSE 80 3002
 # Probes both processes with Node's built-in fetch (Node 26), so the image

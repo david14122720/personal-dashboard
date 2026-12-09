@@ -162,6 +162,28 @@ The bump MUST NOT change `src/index.ts` host/origin allow-list behaviour, MUST N
 - WHEN the names are compared
 - THEN the two sets are identical
 
+### Requirement: Per-Source Admission Budget Before Authentication
+
+Every `/mcp` request MUST spend one admission from a per-source budget before the credential validator runs, in this order: Host/Origin allowlist, admission budget, JSON parser, credential validation, session lookup or creation. Above the budget the server MUST answer `429` with a `Retry-After` header and MUST NOT call the backend validator, open a session or dispatch a tool, so a source spraying random bearers cannot spend the backend's shared `/api` budget nor build up sessions. The budget MUST default to 120 admissions per source per minute, MUST be configurable through `MCP_ADMISSION_PER_MINUTE` (a non-positive or non-finite value keeps the default), MUST be enforced per process only, and MUST keep its key table bounded so distinct sources cannot grow it without limit. The existing controls MUST NOT change: host/origin allowlist before body parsing, bearer-only credential rule with no environment fallback, validated-credential-before-session, the session cap with idle TTL, and the 100 kB body limit.
+
+#### Scenario: Budget exhausted
+
+- GIVEN a source that already spent its budget inside the window
+- WHEN it sends another `/mcp` request, with any credential
+- THEN the answer is `429` with `Retry-After`, no backend validation happens, no session is opened and no tool is dispatched
+
+#### Scenario: Inside the budget
+
+- GIVEN a source under its budget
+- WHEN it completes an `initialize`
+- THEN status codes, handshake and session behaviour are unchanged
+
+#### Scenario: Window rolls forward
+
+- GIVEN a source that exhausted its budget
+- WHEN the window elapses
+- THEN it is admitted again without any operator action
+
 ## Edge cases
 
 - A client with a cached tool list will receive an unknown-tool error for removed names; this is accepted (single-user deployment) and MUST be documented rather than worked around with a stub.

@@ -29,6 +29,11 @@
 //   malformed body cannot reach it first.
 // - mcp-session-id values must be UUIDs; anything else is a 400 before any
 //   session lookup (no prototype-key games, no 500s).
+// - Every /mcp request spends a per-source admission budget before the
+//   credential is checked (hardening round 4, S2): a source that sprays random
+//   bearers answers 429 without touching the backend validator, so it cannot
+//   spend the backend's shared /api budget nor open sessions. The budget is per
+//   process and rolls over; see admission.ts.
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import express, { type Request, type Response, type NextFunction } from "express";
@@ -43,6 +48,11 @@ import {
 import { pathToFileURL } from "node:url";
 import type { RequestToken } from "./client.js";
 import { SessionRegistry } from "./sessions.js";
+import {
+  AdmissionLimiter,
+  DEFAULT_ADMISSION_PER_WINDOW,
+  DEFAULT_ADMISSION_WINDOW_MS,
+} from "./admission.js";
 import {
   createApiValidator,
   TokenValidationCache,
@@ -230,6 +240,15 @@ export interface AppOptions {
   validationTtlMs?: number;
   /** Upper bound on cached verdicts, so the cache cannot grow unbounded. */
   validationCacheSize?: number;
+  /**
+   * /mcp admissions allowed per source inside one window (hardening round 4,
+   * S2). Requests past it answer 429 before any credential validation.
+   */
+  admissionPerWindow?: number;
+  /** Admission window length in milliseconds. */
+  admissionWindowMs?: number;
+  /** Upper bound on retained admission keys, so a scan cannot grow the map. */
+  admissionMaxKeys?: number;
 }
 
 export interface McpApp {
@@ -291,6 +310,28 @@ export function createApp(options: AppOptions = {}): McpApp {
   // parser (and its error path) ahead of the allowlist check.
   app.disable("x-powered-by");
   app.use("/mcp", hostGuard);
+
+  // Hardening round 4 (S2): the admission budget runs after the Host/Origin
+  // guard and BEFORE the JSON parser and the credential validator, so an
+  // over-budget request costs one map lookup, never a body parse, a backend
+  // call or a session.
+  const admission = new AdmissionLimiter({
+    perWindow: options.admissionPerWindow ?? DEFAULT_ADMISSION_PER_WINDOW,
+    windowMs: options.admissionWindowMs ?? DEFAULT_ADMISSION_WINDOW_MS,
+    maxKeys: options.admissionMaxKeys,
+    now: options.now,
+  });
+  app.use("/mcp", (req: Request, res: Response, next: NextFunction) => {
+    const source = req.ip ?? req.socket.remoteAddress ?? "unknown";
+    const verdict = admission.admit(source);
+    if (verdict.ok) {
+      next();
+      return;
+    }
+    res.setHeader("Retry-After", String(Math.max(1, Math.ceil(verdict.retryAfterMs / 1000))));
+    replyJsonRpcError(res, 429, -32003, "Too Many Requests: admission budget exhausted");
+  });
+
   app.use(express.json({ limit: "100kb" }));
 
   // Audit F-09/S1: the credential is validated by the backend before any
@@ -438,6 +479,9 @@ export async function main(): Promise<void> {
   const { app, sessions } = createApp({
     maxSessions: Math.floor(positiveFromEnv(process.env.MCP_MAX_SESSIONS, 64)),
     ttlMs,
+    admissionPerWindow: Math.floor(
+      positiveFromEnv(process.env.MCP_ADMISSION_PER_MINUTE, DEFAULT_ADMISSION_PER_WINDOW),
+    ),
   });
   // Evict idle sessions on a timer; `unref` keeps the sweeper from pinning the
   // process open on shutdown.
