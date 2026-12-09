@@ -406,9 +406,13 @@ describe("habitos dashboard page", () => {
     renderPage();
 
     expect(await screen.findByText("Septiembre")).toBeInTheDocument();
-    // Two ranges: today-anchored history + the visible month.
-    expect(historyRanges).toContain("2025-10-01|2026-09-15");
-    expect(historyRanges).toContain("2026-09-01|2026-09-30");
+    // Two ranges: today-anchored history + the visible month. The month heading
+    // paints from state before the log fetches leave the mocked network, so wait
+    // for both ranges instead of asserting on a request not yet issued.
+    await waitFor(() => {
+      expect(historyRanges).toContain("2025-10-01|2026-09-15");
+      expect(historyRanges).toContain("2026-09-01|2026-09-30");
+    });
 
     fireEvent.click(screen.getByRole("button", { name: "Mes anterior" }));
     expect(await screen.findByText("Agosto")).toBeInTheDocument();
@@ -481,8 +485,10 @@ describe("habitos dashboard page", () => {
     await findGrid();
 
     // Current-month view: today-anchored history + the visible month.
-    expect(historyRanges).toContain("2025-10-01|2026-09-15");
-    expect(historyRanges).toContain("2026-09-01|2026-09-30");
+    await waitFor(() => {
+      expect(historyRanges).toContain("2025-10-01|2026-09-15");
+      expect(historyRanges).toContain("2026-09-01|2026-09-30");
+    });
 
     fireEvent.click(screen.getByRole("button", { name: "Mes anterior" }));
     expect(await screen.findByText("Agosto")).toBeInTheDocument();
