@@ -96,8 +96,12 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      # Pinned on purpose (hardening round 4, S3): the gate's own tool must not
+      # float, or a new cargo-audit release could change this job's verdict
+      # under an unchanged Cargo.lock. Bump it deliberately, with the run that
+      # validated the new version.
       - name: Install cargo-audit
-        run: cargo install cargo-audit --locked
+        run: cargo install cargo-audit --locked --version 0.23.0
       - name: Rust advisories (backend)
         working-directory: backend
         run: cargo audit
