@@ -6,6 +6,8 @@ mod db;
 mod error;
 mod finance;
 mod routes;
+#[cfg(test)]
+mod route_auth_guard_tests;
 mod state;
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
