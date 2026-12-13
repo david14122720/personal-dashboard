@@ -78,7 +78,18 @@ export interface PreferencesWire {
   dashboard_layout?: DashboardLayout | null;
 }
 
+/** Cache key for `GET /me`. Exported so the session gate and the preferences
+ * store (and the optimistic layout patch) share one entry instead of drifting
+ * into two strings that look alike. */
+export const ME_KEY = "dashboard/me";
+
 export interface MeWire {
+  /** Identity fields of the `MeResponse` payload. Optional because an
+   * optimistic/direct `PATCH /me/preferences` response carries only
+   * `preferences`; the session gate seeds the full body it already probed. */
+  id?: string;
+  email?: string;
+  display_name?: string;
   preferences: PreferencesWire;
 }
 
@@ -117,8 +128,18 @@ export function useAccounts() {
   );
 }
 
+/** Preferences options: `revalidateIfStale: false` is what makes the S6 seed
+ * real. With stale-while-revalidate left on (the default), a mount that already
+ * has cached `/me` data still schedules a background refetch one frame later,
+ * so a navigation would paint from the gate's seed and then pay exactly the
+ * duplicate request the seed exists to remove. Mounting with no cached value
+ * still fetches, because SWR revalidates whenever `data` is undefined — so a
+ * failed probe keeps the shell's own fetch and its retry, and an explicit
+ * `mutate(..., { revalidate: true })` still bypasses this. */
+const preferencesConfig: SWRConfiguration = { ...config, revalidateIfStale: false };
+
 export function usePreferences() {
-  return useSWR<MeWire>("dashboard/me", () => apiGet<MeWire>("/me"), config);
+  return useSWR<MeWire>(ME_KEY, () => apiGet<MeWire>("/me"), preferencesConfig);
 }
 
 /* -- p8-home-pagos PR2: wires + hooks SWR (montos string|number, coercion solo en transforms) -- */
@@ -180,7 +201,7 @@ export function useGoals(v = true) {
 export function useUpdateLayout() {
   const { mutate } = useSWRConfig();
   return async (next: DashboardLayout): Promise<void> => {
-    const key = "dashboard/me";
+    const key = ME_KEY;
     await mutate(key,
       async () => {
         const patched = await apiPatch<PreferencesWire>("/me/preferences", { dashboard_layout: next } satisfies PatchPreferencesBody);

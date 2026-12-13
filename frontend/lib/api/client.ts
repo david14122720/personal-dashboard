@@ -236,24 +236,34 @@ export async function logout(): Promise<LogoutResult> {
 export const SESSION_PROBE_TIMEOUT_MS = 8000;
 
 /** Cookie-backed session probe (S5). `GET /me` succeeds only when the
- * `pd_session` cookie resolves to a live session; a 401 already triggers the
- * single-flight login redirect inside `apiFetch`, so callers only need the
- * boolean. A transient failure (network/5xx) resolves false without
- * redirecting, and so does a probe that outlives `SESSION_PROBE_TIMEOUT_MS`
- * (S9): the request is aborted and the caller sees a failed probe instead of a
- * request that never answers. Each call owns its controller, so one timeout
- * never aborts a later probe. */
-export async function checkSession(): Promise<boolean> {
+ * `pd_session` cookie resolves to a live session, in which case the parsed
+ * payload is returned so a caller can reuse it (S6 seeds the dashboard's
+ * preferences cache with this exact body, so a navigation pays one request
+ * instead of two). A 401 already triggers the single-flight login redirect
+ * inside `apiFetch`; a transient failure (network/5xx) or a probe that
+ * outlives `SESSION_PROBE_TIMEOUT_MS` (S9) resolves `null` instead of
+ * redirecting, so the caller sees a failed probe instead of a request that
+ * never answers. Each call owns its controller, so one timeout never aborts a
+ * later probe. */
+export async function probeSession(): Promise<unknown | null> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), SESSION_PROBE_TIMEOUT_MS);
   try {
-    await apiGet<unknown>("/me", { signal: controller.signal });
-    return true;
+    return await apiGet<unknown>("/me", { signal: controller.signal });
   } catch {
-    return false;
+    return null;
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** Boolean session probe (S5). Thin wrapper over `probeSession`, so the abort
+ * bound, the central 401 redirect and the payload are shared with every
+ * caller; callers that only need "is there a live session" keep using this.
+ * A `200` carrying a JSON `null` body also reads as no session, because there
+ * is no identity to consume. */
+export async function checkSession(): Promise<boolean> {
+  return (await probeSession()) !== null;
 }
 
 export async function toApiError(res: Response): Promise<ApiError> {

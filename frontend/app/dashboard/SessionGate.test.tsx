@@ -2,9 +2,14 @@ import { createElement as h, type ReactNode } from "react";
 import { act, render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-/** The gate's only dependency; a controllable promise models a slow `GET /me`. */
+/** The gate's only dependency; a controllable promise models a slow `GET /me`.
+ * The gate probes with `probeSession`, so the factory derives it from the same
+ * spy: a resolved `true` is a payload, `false` is no identity. */
 const checkSession = vi.hoisted(() => vi.fn());
-vi.mock("@/lib/api/client", () => ({ checkSession }));
+vi.mock("@/lib/api/client", () => ({
+  checkSession,
+  probeSession: () => checkSession().then((ok: boolean) => (ok ? { id: "probe-user" } : null)),
+}));
 
 /**
  * S9: every gated route mounts its own page module, so the ordering contract
@@ -49,6 +54,8 @@ vi.mock("@/components/finance/TrendPeriodSelector", () => ({
 // the route renderable without a network and without the real client module
 // (which this file replaces with the `checkSession` spy).
 vi.mock("@/lib/api/dashboard", () => ({
+  // The gate seeds this key; the stubs below are what the routes render.
+  ME_KEY: "dashboard/me",
   useAccounts: () => ({ data: undefined }),
   usePreferences: () => ({ data: undefined }),
 }));
