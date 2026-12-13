@@ -44,6 +44,28 @@ The system MUST expose `GET /ready` that executes `SELECT 1` with a bounded time
 - WHEN `GET /ready`
 - THEN it runs without auth and is not counted toward login rate limit
 
+### Requirement: Readiness Probe Cannot Starve the Pool
+
+`GET /ready` is unauthenticated, so any client that can open a socket may call it, while the pool it borrows from has five connections shared with authenticated traffic. Concurrent probes MUST share a single in-flight `SELECT 1` instead of taking one pool waiter each, and a successful result MUST be reused for a short window configured by `READY_PROBE_CACHE_SECONDS` (default 5 s, clamped to 60 s, a non-numeric or negative value keeping the default). A failed or timed-out probe MUST NOT be cached, so recovery is immediate. The response contract MUST NOT change: 200 `{ status: "ready" }` on success, 503 `{ status: "not-ready" }` otherwise, both with `x-request-id`, both unauthenticated, both outside the `/api` timeout, and neither stamped with a cache policy. The pool's connection count and acquire timeout MUST NOT change.
+
+#### Scenario: A burst shares one query
+
+- GIVEN many concurrent requests to `GET /ready`
+- WHEN they arrive while no successful answer is cached
+- THEN exactly one `SELECT 1` runs and every caller receives that same result
+
+#### Scenario: A stale in-flight probe cannot block the endpoint
+
+- GIVEN a probe that was abandoned without finishing (panic or shutdown)
+- WHEN a later request arrives after the bounded wait
+- THEN it starts its own probe and answers normally
+
+#### Scenario: Failure stays uncached
+
+- GIVEN the database is unreachable
+- WHEN `GET /ready` is called twice
+- THEN each call attempts its own probe and both answer 503
+
 ### Requirement: Probes Exempt from the API Request Timeout
 
 `GET /health` and `GET /ready` MUST remain outside the `/api` request timeout. Their existing contracts are unchanged: liveness returns 200 without touching the database, readiness returns 200/503 within its own ≤ 2 s `SELECT 1` budget, and neither probe MUST be answered with a timeout status introduced by the API layer.
