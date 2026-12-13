@@ -87,7 +87,7 @@ Método: skill `.agents/skills/security-audit/` (6 fases: recon → caza → val
 
 ## F-07 · `--create-user` con la password por argv — BAJO
 
-`backend/src/main.rs:337-380` toma la password de `std::env::args()` (`let password = args[3]`), sin alternativa por stdin o entorno: queda visible en `ps`, en el historial del shell y en los logs del sistema mientras corre. Carry-over del A9 del audit previo (aceptado). **Fix:** leerla de stdin o de una variable de entorno.
+`backend/src/main.rs:337-380` toma la password de `std::env::args()` (`let password = <DB_PASSWORD> sin alternativa por stdin o entorno: queda visible en `ps`, en el historial del shell y en los logs del sistema mientras corre. Carry-over del A9 del audit previo (aceptado). **Fix:** leerla de stdin o de una variable de entorno.
 
 ---
 
