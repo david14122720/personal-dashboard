@@ -184,6 +184,28 @@ Every `/mcp` request MUST spend one admission from a per-source budget before th
 - WHEN the window elapses
 - THEN it is admitted again without any operator action
 
+### Requirement: Bounded Outbound Backend Calls
+
+Every outbound HTTP call this server makes to the backend MUST carry a deadline, so a backend that accepts a connection and then stalls cannot park admitted `/mcp` requests: each one holds a socket and a pending promise with no server-side cancellation. The deadline MUST apply to the whole exchange including the response body, MUST be configurable through `PERSONAL_DASHBOARD_API_TIMEOUT_MS`, MUST default to 10 000 ms, and MUST be clamped to 15 000 ms — the backend's own `/api` timeout — so a deadline can never outlive the call it guards. A value the operator cannot mean (empty, non-numeric, zero, negative, fractional) MUST keep the default instead of disabling the bound. A breach MUST surface as a distinct timeout error, never as a credential rejection: the credential validator treats it as an undetermined verdict, so a timeout neither authenticates nor pins a valid token as invalid. A response inside the deadline MUST behave exactly as before.
+
+#### Scenario: Backend stalls
+
+- GIVEN a backend that accepts the request and never answers
+- WHEN an admitted `/mcp` request needs a backend call
+- THEN the call fails at the configured deadline with a timeout error that names the call, and no request stays parked
+
+#### Scenario: Timeout does not become a verdict
+
+- GIVEN a credential validation whose backend call times out
+- WHEN the verdict cache records the result
+- THEN nothing is cached, so the next attempt retries instead of treating the token as rejected
+
+#### Scenario: Operator raises the deadline past the ceiling
+
+- GIVEN `PERSONAL_DASHBOARD_API_TIMEOUT_MS` above 15 000
+- WHEN a call runs
+- THEN the applied deadline is 15 000 ms
+
 ## Edge cases
 
 - A client with a cached tool list will receive an unknown-tool error for removed names; this is accepted (single-user deployment) and MUST be documented rather than worked around with a stub.

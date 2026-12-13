@@ -10,10 +10,37 @@
 // request without a credential is never authenticated and concurrent MCP
 // clients cannot leak credentials into each other (audit F-10).
 //
+// Every call is bounded (hardening round 5, spec S2): a backend that accepts
+// a connection and then stalls must not park admitted `/mcp` requests, because
+// each one holds a socket and a pending promise with no server-side
+// cancellation. Undici's own bound is ~300 s, which is not the backend's 15 s.
+//
 // Env:
 //   PERSONAL_DASHBOARD_API_URL default http://localhost:3001/api
+//   PERSONAL_DASHBOARD_API_TIMEOUT_MS default 10000, clamped to 15000
 
 const DEFAULT_API_URL = "http://localhost:3001/api";
+
+/** Ceiling for an outbound call: the backend answers `/api` within 15 s. */
+export const MAX_API_TIMEOUT_MS = 15_000;
+/** Default deadline, comfortably inside the backend's own ceiling. */
+export const DEFAULT_API_TIMEOUT_MS = 10_000;
+
+const TIMEOUT_ENV = "PERSONAL_DASHBOARD_API_TIMEOUT_MS";
+
+/**
+ * The configured deadline in milliseconds. A value the operator cannot mean
+ * (empty, non-numeric, zero, negative, fractional) falls back to the default
+ * instead of disabling the bound, and a larger value is clamped to the
+ * backend's own timeout so a deadline can never outlive the call it guards.
+ */
+export function resolveTimeoutMs(): number {
+  const raw = process.env[TIMEOUT_ENV]?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return DEFAULT_API_TIMEOUT_MS;
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) return DEFAULT_API_TIMEOUT_MS;
+  return Math.min(parsed, MAX_API_TIMEOUT_MS);
+}
 
 /** Explicit per-request token. `undefined` means "send no credential". */
 export type RequestToken = string | undefined;
@@ -42,6 +69,26 @@ export class ApiError extends Error {
     this.status = status;
     this.body = body;
   }
+}
+
+/**
+ * The call did not finish inside its deadline. Distinguished from `ApiError`
+ * on purpose: a timeout says nothing about the credential, so `auth.ts` must
+ * keep treating it as an undetermined verdict instead of a rejection.
+ */
+export class ApiTimeoutError extends Error {
+  readonly path: string;
+  readonly timeoutMs: number;
+  constructor(path: string, timeoutMs: number) {
+    super(`personal-dashboard API ${path} timed out after ${timeoutMs} ms`);
+    this.name = "ApiTimeoutError";
+    this.path = path;
+    this.timeoutMs = timeoutMs;
+  }
+}
+
+function isTimeoutError(err: unknown): boolean {
+  return err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
 }
 
 type FetchInit = {
@@ -78,12 +125,22 @@ export async function apiFetch<T>(path: string, init: FetchInit): Promise<T> {
     const token = resolveToken(init.token);
     if (token) headers["Authorization"] = `Bearer ${token}`;
   }
-  const res = await fetch(url, {
-    method: init.method,
-    headers,
-    body: init.body === undefined ? undefined : JSON.stringify(init.body),
-  });
-  const text = await res.text();
+  const timeoutMs = resolveTimeoutMs();
+  let res: Response;
+  let text: string;
+  try {
+    // The signal covers the body read too: a stalled body is the same stall.
+    res = await fetch(url, {
+      method: init.method,
+      headers,
+      body: init.body === undefined ? undefined : JSON.stringify(init.body),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    text = await res.text();
+  } catch (err) {
+    if (isTimeoutError(err)) throw new ApiTimeoutError(path, timeoutMs);
+    throw err;
+  }
   if (!res.ok) {
     throw new ApiError(res.status, text.length > 0 ? text : res.statusText);
   }
