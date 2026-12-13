@@ -4,7 +4,7 @@ import dynamic from "next/dynamic";
 import { useMemo, useState } from "react";
 import { useSWRConfig } from "swr";
 import { t, type EsKey } from "@/lib/i18n";
-import { usePreferences } from "@/lib/api/dashboard";
+import { ME_KEY, usePreferences } from "@/lib/api/dashboard";
 import { useCategories, useMovementsSummary } from "@/lib/api/finance";
 import {
   currentPeriodRange,
@@ -124,7 +124,7 @@ function ExpensePiePanel({ period, mode }: { period: TrendPeriod; mode: PieMode 
           onClick={() => {
             void mutate((key) => typeof key === "string" && key.startsWith("finance/movements"));
             void mutate("finance/categories");
-            void mutate("dashboard/me");
+            void mutate(ME_KEY);
           }}
           className="inline-flex min-h-[44px] items-center rounded-md border border-hair px-4 py-2 font-display text-xs transition-colors hover:border-signal hover:text-signal focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-signal"
         >

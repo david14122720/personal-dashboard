@@ -20,6 +20,7 @@ import UpcomingSubs from "@/components/dashboard/widgets/UpcomingSubs";
 import {
   buildNextLayout,
   isWidgetVisible,
+  ME_KEY,
   resolveDashboardLayout,
   useAccounts,
   usePreferences,
@@ -144,7 +145,7 @@ export default function DashboardHome() {
    * no-op for a failed subscriptions read (JD item 6). */
   const retryKpiRow = () => {
     void mutate("dashboard/accounts");
-    void mutate("dashboard/me");
+    void mutate(ME_KEY);
     void mutate(SUBSCRIPTIONS_KEY);
   };
 

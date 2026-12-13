@@ -4,7 +4,7 @@ import dynamic from "next/dynamic";
 import { useMemo, useState } from "react";
 import { useSWRConfig } from "swr";
 import { t } from "@/lib/i18n";
-import { usePreferences } from "@/lib/api/dashboard";
+import { ME_KEY, usePreferences } from "@/lib/api/dashboard";
 import { useMovementsSummary } from "@/lib/api/finance";
 import { formatMoney } from "@/lib/api/money";
 import { currentPeriodRange, toSummaryTrend, type TrendPeriod } from "@/lib/finance/finance";
@@ -81,7 +81,7 @@ function TotalTrendPanel({ period }: { period: TrendPeriod }) {
           type="button"
           onClick={() => {
             void mutate((key) => typeof key === "string" && key.startsWith("finance/movements"));
-            void mutate("dashboard/me");
+            void mutate(ME_KEY);
           }}
           className="inline-flex min-h-[44px] items-center rounded-md border border-hair px-4 py-2 font-display text-xs transition-colors hover:border-signal hover:text-signal focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-signal"
         >
