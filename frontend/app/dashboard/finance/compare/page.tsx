@@ -35,11 +35,22 @@ const selectClass = deck.filterField;
  * reached only through the chart button — there is intentionally no nav entry.
  *
  * S9: the shell is gated on the `pd_session` probe like /dashboard/, so an
- * anonymous visit never paints the deck. The reads stay in this component (not
- * in a child of the gate) so the category pickers load while the probe is in
- * flight — same timing as before the gate, only the paint waits.
+ * anonymous visit never paints the deck.
+ *
+ * S2 (round 6): the reads live in a child of the gate, so the
+ * `usePreferences` call no longer fires while the gate probes `/api/me`. The
+ * gate seeds that payload into the cache before rendering, so the page costs a
+ * single request instead of two — the ordering every other gated route uses.
  */
 export default function ComparePage() {
+  return (
+    <SessionGate>
+      <CompareScreen />
+    </SessionGate>
+  );
+}
+
+function CompareScreen() {
   const [first, setFirst] = useState("");
   const [second, setSecond] = useState("");
   const [period, setPeriod] = useState<TrendPeriod>("month");
@@ -119,76 +130,74 @@ export default function ComparePage() {
   const showHint = first !== "" && first === second;
 
   return (
-    <SessionGate>
-      <AppShell>
-        <div className="mx-auto flex w-full max-w-3xl flex-col gap-6">
-          <header>
-            <h1 className="font-display text-2xl font-semibold tracking-wide">{t("compare.title")}</h1>
-            <p className="mt-1 text-sm text-instrument/70">{t("compare.hint")}</p>
-          </header>
-          <SectionShell title={t("compare.title")} span="">
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <label className="flex flex-col gap-1 text-xs text-instrument/60">
-                {t("compare.selectA")}
-                <select
-                  aria-label={t("compare.selectA")}
-                  className={selectClass}
-                  value={first}
-                  onChange={(e) => setFirst(e.target.value)}
-                >
-                  <option value="">{t("finance.selectCategory")}</option>
-                  {options.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="flex flex-col gap-1 text-xs text-instrument/60">
-                {t("compare.selectB")}
-                <select
-                  aria-label={t("compare.selectB")}
-                  className={selectClass}
-                  value={second}
-                  onChange={(e) => setSecond(e.target.value)}
-                >
-                  <option value="">{t("finance.selectCategory")}</option>
-                  {options.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
-            <div className="mt-4">
-              <TrendPeriodSelector value={period} onChange={setPeriod} />
-            </div>
-            <div className="mt-4">
-              {showHint ? (
-                <p className="text-xs text-signal">{t("compare.sameHint")}</p>
-              ) : first && second ? (
-                <CategoryTrendChart
-                  data={rows}
-                  series={series}
-                  locale={locale}
-                  currency={currency}
-                />
-              ) : (
-                <p className="text-xs text-instrument/60">{t("finance.chartEmptyHint")}</p>
-              )}
-            </div>
-          </SectionShell>
-          <div>
-            <Link
-              href="/dashboard/finance/"
-              className={deck.headerAction}
-            >
-              {t("compare.backToFinance")}
-            </Link>
+    <AppShell>
+      <div className="mx-auto flex w-full max-w-3xl flex-col gap-6">
+        <header>
+          <h1 className="font-display text-2xl font-semibold tracking-wide">{t("compare.title")}</h1>
+          <p className="mt-1 text-sm text-instrument/70">{t("compare.hint")}</p>
+        </header>
+        <SectionShell title={t("compare.title")} span="">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <label className="flex flex-col gap-1 text-xs text-instrument/60">
+              {t("compare.selectA")}
+              <select
+                aria-label={t("compare.selectA")}
+                className={selectClass}
+                value={first}
+                onChange={(e) => setFirst(e.target.value)}
+              >
+                <option value="">{t("finance.selectCategory")}</option>
+                {options.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="flex flex-col gap-1 text-xs text-instrument/60">
+              {t("compare.selectB")}
+              <select
+                aria-label={t("compare.selectB")}
+                className={selectClass}
+                value={second}
+                onChange={(e) => setSecond(e.target.value)}
+              >
+                <option value="">{t("finance.selectCategory")}</option>
+                {options.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            </label>
           </div>
+          <div className="mt-4">
+            <TrendPeriodSelector value={period} onChange={setPeriod} />
+          </div>
+          <div className="mt-4">
+            {showHint ? (
+              <p className="text-xs text-signal">{t("compare.sameHint")}</p>
+            ) : first && second ? (
+              <CategoryTrendChart
+                data={rows}
+                series={series}
+                locale={locale}
+                currency={currency}
+              />
+            ) : (
+              <p className="text-xs text-instrument/60">{t("finance.chartEmptyHint")}</p>
+            )}
+          </div>
+        </SectionShell>
+        <div>
+          <Link
+            href="/dashboard/finance/"
+            className={deck.headerAction}
+          >
+            {t("compare.backToFinance")}
+          </Link>
         </div>
-      </AppShell>
-    </SessionGate>
+      </div>
+    </AppShell>
   );
 }

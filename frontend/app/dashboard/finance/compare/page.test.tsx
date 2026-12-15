@@ -36,9 +36,11 @@ function movement(id: string, overrides: Partial<MovementWire> = {}): MovementWi
 
 const categoryUrls: string[] = [];
 const movementUrls: string[] = [];
+let meFetches = 0;
 
 const server = setupServer(
   http.get("http://test.local/api/me", () => {
+    meFetches += 1;
     return HttpResponse.json({ preferences: { currency_code: "COP", locale: "es-CO" } });
   }),
   http.get("http://test.local/api/categories", ({ request }) => {
@@ -72,6 +74,7 @@ afterEach(() => {
   server.resetHandlers();
   categoryUrls.length = 0;
   movementUrls.length = 0;
+  meFetches = 0;
 });
 afterAll(() => server.close());
 
@@ -84,7 +87,11 @@ function renderPage() {
 }
 
 async function pickCategories() {
-  fireEvent.change(await screen.findByLabelText("Categoría A"), { target: { value: "c1" } });
+  const selectA = await screen.findByLabelText("Categoría A");
+  // The reads now mount under the gate, so the options arrive after the probe
+  // answers; pick only once the picker has them (S2).
+  await within(selectA).findByRole("option", { name: "Comida" });
+  fireEvent.change(selectA, { target: { value: "c1" } });
   fireEvent.change(screen.getByLabelText("Categoría B"), { target: { value: "c2" } });
 }
 
@@ -95,9 +102,17 @@ function renderedPeriodLabels(container: HTMLElement, period: "day" | "month") {
 }
 
 describe("compare page (movement split)", () => {
+  it("costs one GET /api/me on a cold visit (S2)", async () => {
+    renderPage();
+    await screen.findByLabelText("Categoría A");
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    expect(meFetches).toBe(1);
+  });
+
   it("warns when both picks are the same category", async () => {
     renderPage();
     const selectA = await screen.findByLabelText("Categoría A");
+    await within(selectA).findByRole("option", { name: "Comida" });
     fireEvent.change(selectA, { target: { value: "c1" } });
     fireEvent.change(screen.getByLabelText("Categoría B"), { target: { value: "c1" } });
     expect(await screen.findByText("Elegí dos categorías distintas para compararlas.")).toBeInTheDocument();
@@ -149,6 +164,7 @@ describe("compare page (movement split)", () => {
     const selectA = await screen.findByLabelText("Categoría A");
     // Sin las dos categorías no hay comparación: la ventana no se descarga.
     expect(movementUrls).toHaveLength(0);
+    await within(selectA).findByRole("option", { name: "Comida" });
     fireEvent.change(selectA, { target: { value: "c1" } });
     expect(movementUrls).toHaveLength(0);
     fireEvent.change(screen.getByLabelText("Categoría B"), { target: { value: "c2" } });
