@@ -102,7 +102,7 @@ export default function MovementsSnapshot({ className }: { className?: string } 
                   row.direction === "expense" ? "-" : row.direction === "income" ? "+" : "";
                 return (
                   <li key={row.id} className={deck.listRow}>
-                    <div className="flex items-start gap-3 sm:items-center">
+                    <div className="flex min-w-0 flex-1 items-start gap-3 sm:items-center">
                       <span className={`${deck.rowIconTile} ${TILE_CLASS[row.direction] ?? TILE_CLASS.transfer}`}>
                         {row.direction === "expense" ? (
                           <ExpenseRowIcon className="h-4 w-4" />
@@ -112,17 +112,22 @@ export default function MovementsSnapshot({ className }: { className?: string } 
                           <TransferRowIcon className="h-4 w-4" />
                         )}
                       </span>
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <h3 className="truncate text-sm font-semibold text-slate-200">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <h3
+                            className="min-w-0 truncate text-sm font-semibold text-slate-200"
+                            title={`${directionLabel}${row.description ? ` · ${row.description}` : ""}`}
+                          >
                             {directionLabel}
                             {row.description ? ` · ${row.description}` : ""}
                           </h3>
                           {row.categoryName ? (
-                            <span className={deck.rowChip}>{row.categoryName}</span>
+                            <span className={`${deck.rowChip} shrink-0`}>
+                              {row.categoryName}
+                            </span>
                           ) : null}
                         </div>
-                        <p className="mt-0.5 text-xs text-muted">
+                        <p className="mt-0.5 break-words text-xs text-muted">
                           {row.displayDate}
                           {row.direction === "transfer"
                             ? ` · ${t("finance.movementTransferRoute", {
@@ -137,9 +142,9 @@ export default function MovementsSnapshot({ className }: { className?: string } 
                         </p>
                       </div>
                     </div>
-                    <div className="flex items-center justify-between text-left sm:flex-col sm:items-end sm:justify-center sm:text-right">
+                    <div className="flex shrink-0 items-center justify-between text-left sm:flex-col sm:items-end sm:justify-center sm:text-right">
                       <span
-                        className={`font-mono text-sm font-bold ${
+                        className={`whitespace-nowrap font-mono text-sm font-bold ${
                           AMOUNT_CLASS[row.direction] ?? AMOUNT_CLASS.transfer
                         }`}
                       >

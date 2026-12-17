@@ -53,7 +53,7 @@ export default function UpcomingPayments({
             <ul className="flex flex-col gap-2.5">
               {items.map((item) => (
                 <li key={item.id} className={deck.listRow}>
-                  <div className="flex items-start gap-3 sm:items-center">
+                  <div className="flex min-w-0 flex-1 items-start gap-3 sm:items-center">
                     <span
                       className={`${deck.rowIconTile} border-emerald-500/20 bg-emerald-500/10 text-emerald-400`}
                     >
@@ -63,7 +63,7 @@ export default function UpcomingPayments({
                       {item.title}
                     </span>
                   </div>
-                  <span className="shrink-0 font-mono text-xs tabular-nums text-slate-400">
+                  <span className="shrink-0 whitespace-nowrap font-mono text-xs tabular-nums text-slate-400">
                     {item.due}
                   </span>
                 </li>

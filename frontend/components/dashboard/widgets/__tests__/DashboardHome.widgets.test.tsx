@@ -587,3 +587,63 @@ describe("calendar dates are device-zone independent (JD item 1)", () => {
     expect(await screen.findByText(expected)).toBeInTheDocument();
   });
 });
+
+/**
+ * Round 8 layout regression: a long description/title used to keep the row's
+ * text column at its max-content width (no flex-1/min-w-0), so the amount or
+ * due date was pushed past the row/card on desktop (see the «Últimos
+ * movimientos» screenshot with the long "Pago de la profe…" row). The
+ * structural classes below are what keep the row inside its card at every
+ * width: the text column shrinks, the title truncates, and the amount/date
+ * never shrinks nor wraps.
+ */
+describe("dashboard widget rows contain long text (round 8 layout fix)", () => {
+  it("Últimos movimientos: the text column shrinks and the amount stays inside the card", async () => {
+    accounts = [{ id: "a1", name: "Efectivo", currency: "COP", balance: "1000.00" }];
+    movements = [
+      {
+        id: "m-long",
+        direction: "income",
+        amount: "150000.00",
+        occurred_on: "2026-12-11",
+        description: "Pago de la profe de los días que le fui a sacar las copias",
+        account_id: "a1",
+        transfer_account_id: null,
+        category_id: null,
+        created_at: "2026-12-11T10:00:00Z",
+        updated_at: "2026-12-11T10:00:00Z",
+      },
+    ];
+    render(<DashboardHome />);
+    const card = await screen.findByRole("region", { name: "Últimos movimientos" });
+    const title = within(card).getByRole("heading", { name: /Pago de la profe/ });
+    expect(title).toHaveClass("truncate", "min-w-0");
+    expect(title.parentElement).toHaveClass("min-w-0");
+    const textColumn = title.closest("div.min-w-0.flex-1");
+    expect(textColumn).not.toBeNull();
+    const row = title.closest("li");
+    expect(row).not.toBeNull();
+    expect(row!.firstElementChild).toHaveClass("min-w-0", "flex-1");
+    const amount = within(card).getByText("+$ 150.000");
+    expect(amount).toHaveClass("whitespace-nowrap");
+    expect(amount.parentElement).toHaveClass("shrink-0");
+    expect(title.parentElement!.parentElement).not.toHaveClass("flex-wrap");
+  });
+
+  it("Próximos pagos: a long title truncates and the due date never shrinks", async () => {
+    const longTitle =
+      "Arriendo de la casa de la playa con los servicios incluidos y administración";
+    events = [
+      { id: "e-long", title: longTitle, kind: "payment_due", starts_at: day(2) },
+    ];
+    render(<DashboardHome />);
+    const card = await screen.findByRole("region", { name: "Próximos pagos" });
+    const title = within(card).getByText(longTitle, { exact: false });
+    expect(title).toHaveClass("min-w-0", "truncate");
+    const row = title.closest("li");
+    expect(row).not.toBeNull();
+    expect(row!.firstElementChild).toHaveClass("min-w-0", "flex-1");
+    const due = within(card).getByText(day(2), { exact: true });
+    expect(due).toHaveClass("shrink-0", "whitespace-nowrap");
+  });
+});
