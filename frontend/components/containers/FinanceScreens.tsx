@@ -7,10 +7,6 @@ import AppShell from "@/components/layout/AppShell";
 import DeckCard, { DeckEmptyState } from "@/components/dashboard/DeckCard";
 import FinanceKpis from "@/components/finance/FinanceKpis";
 import {
-  CalendarActionIcon,
-  SubscriptionsIcon,
-} from "@/components/dashboard/icons";
-import {
   AddCircleIcon,
   ArrowRightIcon,
   PaymentsIcon,
@@ -29,24 +25,19 @@ import {
   useCategories,
   useHistoryCategories,
   useMovementsSummary,
-  useSubscriptions,
   type MovementWire,
 } from "@/lib/api/finance";
 import {
   currentPeriodRange,
-  isPaidThisCycle,
   toAccountCards,
   toAccountOptions,
   toCategoryOptions,
   toSummaryExpenseSlices,
   toSummaryExpenseTotal,
   toTotalBalance,
-  todayInBogota,
   type AccountCardView,
 } from "@/lib/finance/finance";
 import { formatMoney } from "@/lib/api/money";
-import { toMonthlyCost } from "@/lib/dashboard/transforms";
-import { SubscriptionRow } from "@/components/finance/SubscriptionForms";
 import {
   MovementModal,
   TransferModal,
@@ -64,9 +55,9 @@ import { AssetEditForm, AssetValuationForm } from "@/components/finance/AssetFor
  * every rendered block reads a surviving endpoint.
  *
  * T4 layout (canonical `finanzas-desktop.html` + `finanzas-mobile.html`):
- * header (title, currency chip, sync pill, real-action toolbar) → four KPI
+ * header (title, currency chip, sync pill, real-action toolbar) → three KPI
  * tiles → `lg:grid-cols-12` with the accounts/movements/assets column (7) and
- * the subscriptions/chart/quick-links column (5). Below `md` the header and
+ * the chart/quick-links column (5). Below `md` the header and
  * the KPI grid hand their children back to the page flex container, so the
  * phone order is title → balance tile → quick bar → cards, with no duplicated
  * control and one accessible name per operation.
@@ -91,7 +82,7 @@ const ghostBtn =
  * account filter no longer re-renders them, while a new read (amount, currency,
  * categories, locale) still does, because their props change with the data.
  *
- * The KPI row takes flat primitives: `FinanceKpis` needs four nested objects,
+ * The KPI row takes flat primitives: `FinanceKpis` needs three nested objects,
  * and building those in the parent would defeat the shallow comparison; they
  * are built inside the memoized row, which only renders when a displayed value
  * changes.
@@ -105,9 +96,6 @@ const FinanceKpiRow = memo(function FinanceKpiRow({
   spendDisplay,
   cycleFooter,
   cycleTone,
-  subsDisplay,
-  subsFooter,
-  subsTone,
 }: {
   currency: string;
   balanceDisplay: string;
@@ -117,9 +105,6 @@ const FinanceKpiRow = memo(function FinanceKpiRow({
   spendDisplay: string;
   cycleFooter: string;
   cycleTone: "ok" | "empty" | "loading" | "error";
-  subsDisplay: string;
-  subsFooter: string;
-  subsTone: "ok" | "empty" | "loading" | "error";
 }) {
   return (
     <FinanceKpis
@@ -131,7 +116,6 @@ const FinanceKpiRow = memo(function FinanceKpiRow({
         footer: accountsFooter,
       }}
       spend={{ display: spendDisplay, footer: cycleFooter, tone: cycleTone }}
-      subscriptions={{ display: subsDisplay, footer: subsFooter, tone: subsTone }}
     />
   );
 });
@@ -342,7 +326,6 @@ export default function FinanceScreens() {
   const { mutate } = useSWRConfig();
 
   const accounts = useAccounts();
-  const subscriptions = useSubscriptions();
   const prefs = usePreferences();
   const allCategories = useCategories();
   const historyCategories = useHistoryCategories();
@@ -353,8 +336,7 @@ export default function FinanceScreens() {
   const cycleRange = currentPeriodRange("month");
   const cycleSummary = useMovementsSummary({ ...cycleRange, group: "month" });
 
-  // S-C movements UI: account-click filter + add/edit modal state. The
-  // subscription-pay wiring belongs to S-D and chart props to S-E.
+  // S-C movements UI: account-click filter + add/edit modal state.
   const [activeAccountId, setActiveAccountId] = useState<string | null>(null);
   const [movementModal, setMovementModal] = useState<MovementModalMode | null>(null);
   const [transferModal, setTransferModal] = useState<{ fromAccountId: string } | null>(null);
@@ -384,7 +366,7 @@ export default function FinanceScreens() {
     setReconcileToken((token) => token + 1);
   }
 
-  const queries = [accounts, subscriptions, prefs];
+  const queries = [accounts, prefs];
   const isLoading = queries.some((q) => q.isLoading);
   const failed = queries.filter((q) => q.error);
 
@@ -501,52 +483,12 @@ export default function FinanceScreens() {
               : cycleChips.join(" + ")
             : t("dashboard.kpiCycleSpendUncategorized");
 
-  // Monthly-equivalent total over same-currency subscriptions only (foreign
-  // ones are excluded and stated, never converted — same rule as the balance).
-  const subsInCurrency = (subscriptions.data ?? []).filter((sub) => sub.currency === currency);
-  const excludedSubs = (subscriptions.data ?? []).length - subsInCurrency.length;
-  const monthlyCost = toMonthlyCost(subsInCurrency);
-  const today = todayInBogota();
-  const pendingCharges = (subscriptions.data ?? []).filter(
-    (sub) =>
-      sub.is_active === true &&
-      sub.next_billing_on !== null &&
-      sub.next_billing_on !== undefined &&
-      !isPaidThisCycle(
-        { last_paid_on: sub.last_paid_on ?? null, next_billing_on: sub.next_billing_on },
-        today,
-      ),
-  ).length;
-  const subsTone: "ok" | "empty" | "loading" | "error" = subscriptions.error
-    ? "error"
-    : subscriptions.isLoading
-      ? "loading"
-      : pendingCharges === 0
-        ? "ok"
-        : "empty";
-  const subsPendingCopy =
-    subsTone === "error"
-      ? t("dashboard.sectionLoadFailed")
-      : subsTone === "loading"
-        ? t("common.loading")
-        : pendingCharges === 0
-          ? t("dashboard.kpiSubsNone")
-          : pendingCharges === 1
-            ? t("dashboard.kpiSubsPendingOne")
-            : t("dashboard.kpiSubsPending", { n: pendingCharges });
-  const subsFooter =
-    excludedSubs > 0
-      ? `${subsPendingCopy} · ${t("dashboard.kpiBalanceExcluded", { n: excludedSubs })}`
-      : subsPendingCopy;
-
   // S10: the KPI row receives only displayed strings/counts, so a local dialog
   // or filter change leaves them equal and the memoized row skips the render;
   // every real read still changes at least one of them.
   const accountCount = cards.length;
   const balanceDisplay = fmt(totalBalance);
   const spendDisplay = cycleTone === "error" || cycleTone === "loading" ? "—" : fmt(cycleSpend);
-  const subscriptionsDisplay =
-    subsTone === "error" || subsTone === "loading" ? "—" : fmt(monthlyCost);
 
   /** Revalidate every read the page owns (retry + «Actualizar saldos»). */
   const revalidateAll = () =>
@@ -555,7 +497,6 @@ export default function FinanceScreens() {
         typeof key === "string" && (key.startsWith("finance/") || key.startsWith("dashboard/")),
     );
 
-  const subsData = subscriptions.data ?? [];
   const assetsData = assets.data ?? [];
   const firstAsset = assetsData[0];
   const assetNameById = new Map(movementAccountOptions.map((option) => [option.id, option.name]));
@@ -641,13 +582,10 @@ export default function FinanceScreens() {
             spendDisplay={spendDisplay}
             cycleFooter={cycleFooter}
             cycleTone={cycleTone}
-            subsDisplay={subscriptionsDisplay}
-            subsFooter={subsFooter}
-            subsTone={subsTone}
           />
 
           {/* 3. Main grid: left column (accounts, movements, assets) and right
-              column (subscriptions, chart, quick links). Below `lg` both
+              column (chart, quick links). Below `lg` both
               wrappers become `display: contents`, so the `order-*` classes
               drive the phone sequence of the mobile prototype. */}
           <div className="max-md:order-4 grid grid-cols-1 gap-gutter-desktop lg:grid-cols-12 lg:items-start">
@@ -827,69 +765,12 @@ export default function FinanceScreens() {
                 <MemoAccountChartSection locale={locale} currency={currency} />
               </div>
 
-              <div className="max-lg:order-5">
-                <DeckCard
-                  title={t("finance.manageSubs")}
-                  hint={t("finance.subscriptionsHint")}
-                  headerClassName={deck.sectionHeaderWrap}
-                  meta={
-                    subsData.length > 0 ? (
-                      <span className={deck.countPill}>
-                        {t("dashboard.recordsMeta", { n: subsData.length })}
-                      </span>
-                    ) : null
-                  }
-                >
-                  {subsData.length === 0 ? (
-                    <>
-                      <DeckEmptyState
-                        icon={<CalendarActionIcon className="h-5 w-5 text-sky-400/70" />}
-                        title={t("finance.noSubscriptions")}
-                        hint={t("finance.noSubscriptionsHint")}
-                      />
-                      <div className="mt-3 flex justify-center">
-                        <Link href="/dashboard/ajustes/" className={deck.cardFooterLink}>
-                          <PlusIcon className="h-4 w-4" />
-                          {t("finance.newSubscriptionCta")}
-                        </Link>
-                      </div>
-                    </>
-                  ) : (
-                    <div className="flex flex-col gap-2">
-                      {subsData.map((sub) => (
-                        <SubscriptionRow key={sub.id} sub={sub} />
-                      ))}
-                    </div>
-                  )}
-                  {subsData.length > 0 ? (
-                    <div className={deck.cardFooterRow}>
-                      <Link href="/dashboard/ajustes/" className={deck.cardFooterLink}>
-                        <PlusIcon className="h-4 w-4" />
-                        {t("finance.manageInSettings")}
-                      </Link>
-                    </div>
-                  ) : null}
-                </DeckCard>
-              </div>
-
-              {/* Quick links to real routes: Ajustes owns the create/edit
-                  paths, Progreso owns the read-only patrimonio view. */}
+              {/* Quick link to a real route: Progreso owns the read-only
+                  patrimonio view. */}
               <nav
                 aria-label={t("finance.quickActionsLabel")}
-                className="max-lg:order-6 grid grid-cols-1 gap-3 sm:grid-cols-2"
+                className="max-lg:order-5 grid grid-cols-1 gap-3"
               >
-                <Link href="/dashboard/ajustes/" className={deck.quickCard}>
-                  <span className="flex items-center justify-between">
-                    <span className={deck.quickCardIcon}>
-                      <SubscriptionsIcon className="h-4 w-4" />
-                    </span>
-                    <ArrowRightIcon className="h-4 w-4 text-faint transition-transform group-hover:translate-x-1 group-hover:text-sky-400" />
-                  </span>
-                  <span className="min-w-0">
-                    <span className={deck.quickCardTitle}>{t("finance.subscriptions")}</span>
-                    <span className={deck.quickCardCopy}>{t("finance.subscriptionSettingsHint")}</span>
-                  </span>
-                </Link>
                 <Link href="/dashboard/progreso/" className={deck.quickCard}>
                   <span className="flex items-center justify-between">
                     <span className={deck.quickCardIcon}>

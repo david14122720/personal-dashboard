@@ -12,11 +12,9 @@ import {
   toCategoryMovementTotals,
   toCategoryTrend,
   toExpenseByCategory,
-  toMonthlyPrice,
   toPeriodRange,
   toSummaryExpenseSlices,
   toSummaryIncomeSlices,
-  toSubscriptionRows,
   toTotalTrend,
   todayInBogota,
   TREND_BUCKETS,
@@ -29,7 +27,6 @@ import type { CategoryWire, MovementWire, MovementSummaryWire } from "@/lib/api/
 describe("finance transforms", () => {
   it("returns empty rows for nullish input", () => {
     expect(toAccountCards(null)).toEqual([]);
-    expect(toSubscriptionRows(undefined)).toEqual([]);
   });
 
   it("coerces the type-free account wire to the view model", () => {
@@ -55,22 +52,6 @@ describe("finance transforms", () => {
     }
   });
 
-  it("keeps active subscriptions with monthly price and next billing date only", () => {
-    const subs = toSubscriptionRows([
-      { id: "s1", name: "Music", price: "9.99", currency: "USD", frequency: "monthly", next_billing_on: "2026-10-01", is_active: true },
-      { id: "s2", name: "Old", price: "5.00", currency: "USD", frequency: "monthly", next_billing_on: null, is_active: false },
-      { id: "s3", name: "Annual", price: "120.00", currency: "USD", frequency: "annual", next_billing_on: "2026-12-01", is_active: true },
-    ]);
-    expect(subs.map((s) => s.id)).toEqual(["s1", "s3"]);
-    expect(subs[0].detail).toBe("2026-10-01");
-    expect(subs[0].amount).toBeCloseTo(9.99, 6);
-    expect(subs[1].amount).toBeCloseTo(10, 6);
-  });
-
-  it("converts unknown frequencies at face value", () => {
-    expect(toMonthlyPrice("100", "mystery")).toBe(100);
-    expect(toMonthlyPrice("120", "annual")).toBe(10);
-  });
 });
 
 // -- PR-3 S6 puros: toPeriodRange survives for the reports PeriodSelector --

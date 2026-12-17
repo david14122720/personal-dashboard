@@ -7,6 +7,7 @@ import { ExpenseRowIcon } from "@/components/dashboard/icons";
 import { deck } from "@/components/ui/deckStyles";
 import { t } from "@/lib/i18n";
 import { ApiError, serverMessage } from "@/lib/api/client";
+import { HISTORY_CATEGORIES_KEY } from "@/lib/api/keys";
 import {
   createCategory,
   deleteCategory,
@@ -20,11 +21,13 @@ import {
 
 type MutateFn = ReturnType<typeof useSWRConfig>["mutate"];
 
-/** Both sources must be revalidated: this section reads the finance-filtered
- * key while the Finanzas pickers/charts read the kind-free one. */
+/** Every category source must be revalidated: this section reads the
+ * finance-filtered key, the Finanzas pickers/charts read the kind-free one,
+ * and history views read the archived-inclusive key. */
 function revalidateCategorySources(mutate: MutateFn): void {
   void mutate("finance/categories-finance");
   void mutate("finance/categories");
+  void mutate(HISTORY_CATEGORIES_KEY);
 }
 
 /**
@@ -35,10 +38,11 @@ function revalidateCategorySources(mutate: MutateFn): void {
  * Eliminar button can never target another module's category. Writes are
  * name-only `finance` rows (`POST /categories`, `DELETE /categories/{id}`).
  *
- * After create, delete and the legacy migration loop, both
- * `finance/categories-finance` (this section) and `finance/categories` (the
- * kind-free source of the Finanzas pickers/charts) are revalidated, so a
- * category created here still appears in the movement selects.
+ * After create, delete and the legacy migration loop,
+ * `finance/categories-finance` (this section), `finance/categories` (the
+ * kind-free source of the Finanzas pickers/charts) and the archived-inclusive
+ * history key are revalidated, so a category created here still appears in
+ * the movement selects and history views.
  *
  * One-time migration, resolved per row: rows left in the legacy
  * `pd-custom-categories` localStorage key are POSTed as `finance`. A row

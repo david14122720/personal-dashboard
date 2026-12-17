@@ -54,9 +54,6 @@ const server = setupServer(
     const rows = kind ? categories.filter((row) => row.kind === kind) : categories;
     return HttpResponse.json(rows);
   }),
-  // Subscriptions are read by the Suscripciones section; with no rows it
-  // renders the create form, which owns the category picker under test.
-  http.get("http://test.local/api/subscriptions", () => HttpResponse.json([])),
   http.post("http://test.local/api/categories", async ({ request }) => {
     const body = (await request.json()) as { name: string; kind?: string };
     const row = categoryRow(`c-${++categorySeq}`, body.name, body.kind ?? "finance");
@@ -119,22 +116,6 @@ describe("ajustes page", () => {
     expect(within(section).queryByText("Ingreso")).not.toBeInTheDocument();
     fireEvent.click(within(section).getByRole("button", { name: "Eliminar: Comida" }));
     await waitFor(() => expect(within(section).queryByText("Comida")).not.toBeInTheDocument());
-  });
-
-  it("offers only finance categories in the subscriptions create picker", async () => {
-    // Both rows are served by the same category store; the unfiltered read
-    // offers them all, the finance-filtered read only `Comida`. A habit
-    // category in this picker is the C4-adjacent defect this test pins.
-    categories.push(
-      categoryRow("c-fin", "Comida"),
-      categoryRow("c-habit", "Salud", "habit"),
-    );
-    renderPage();
-
-    const section = await screen.findByRole("region", { name: "Suscripciones" });
-    const picker = await within(section).findByLabelText("Categoría");
-    await waitFor(() => expect(picker.querySelector("option[value=c-fin]")).not.toBeNull());
-    expect(picker.querySelector("option[value=c-habit]")).toBeNull();
   });
 
   it("shows an error with retry when the accounts fetch fails", async () => {

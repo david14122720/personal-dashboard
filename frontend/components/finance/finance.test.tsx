@@ -27,19 +27,6 @@ const server = setupServer(
       },
     ]);
   }),
-  http.get("http://test.local/api/subscriptions", () => {
-    return HttpResponse.json([
-      {
-        id: "s1",
-        name: "Music",
-        price: "9.99",
-        currency: "USD",
-        frequency: "monthly",
-        next_billing_on: "2026-10-01",
-        is_active: true,
-      },
-    ]);
-  }),
   http.get("http://test.local/api/me", () => {
     return HttpResponse.json({ preferences: { currency_code: "COP", locale: "es-CO" } });
   }),
@@ -151,11 +138,9 @@ describe("finance screens", () => {
     expect(within(accounts).queryByText(/25\.0%/)).not.toBeInTheDocument();
   });
 
-  it("renders subscriptions with money detail and no debts/savings sections", async () => {
+  it("renders no debts/savings sections", async () => {
     renderScreens();
-    // PR-3 FIX A: SubscriptionRow duplica el nombre (lectura + gestión); ambas visibles.
-    expect((await screen.findAllByText("Music")).length).toBeGreaterThanOrEqual(1);
-    expect(await screen.findByText("Cargos recurrentes activos.")).toBeInTheDocument();
+    await screen.findByRole("region", { name: "Cuentas" });
     // S-F: the Savings and Debts sections, controls and placeholders are gone.
     expect(screen.queryByRole("region", { name: "Deudas" })).not.toBeInTheDocument();
     expect(screen.queryByRole("region", { name: "Ahorros" })).not.toBeInTheDocument();
@@ -287,7 +272,6 @@ describe("finance screens", () => {
   it("shows empty states when every surviving finance endpoint returns nothing", async () => {
     server.use(
       http.get("http://test.local/api/accounts", () => HttpResponse.json([])),
-      http.get("http://test.local/api/subscriptions", () => HttpResponse.json([])),
       http.get("http://test.local/api/movements", () => HttpResponse.json([])),
     );
     render(
@@ -296,7 +280,6 @@ describe("finance screens", () => {
       </SWRConfig>,
     );
     expect(await screen.findByText("Sin cuentas aún")).toBeInTheDocument();
-    expect(await screen.findByText("Sin suscripciones activas")).toBeInTheDocument();
     expect(await screen.findByText("Sin movimientos aún")).toBeInTheDocument();
     expect(await screen.findByText("Sin movimientos en esta categoría aún")).toBeInTheDocument();
   });
@@ -329,7 +312,6 @@ describe("finance T4 body", () => {
     expect(within(kpis).getByText("Saldo Total Consolidado")).toBeInTheDocument();
     expect(within(kpis).getByText("Cuentas & Billeteras")).toBeInTheDocument();
     expect(within(kpis).getByText("Gastos del Período")).toBeInTheDocument();
-    expect(within(kpis).getByText("Suscripciones Recurrentes")).toBeInTheDocument();
     // D10: the prototype's figures never render.
     expect(within(kpis).queryByText(/2\.620\.900/)).not.toBeInTheDocument();
     expect(within(kpis).queryByText(/5\.2%/)).not.toBeInTheDocument();
@@ -538,7 +520,7 @@ describe("finance T4 body", () => {
     expect(within(panel).getByLabelText("Tipo")).toHaveValue("expense");
   });
 
-  it("links the chart footer and the quick access cards to real routes", async () => {
+  it("links the chart footer and the quick access card to real routes", async () => {
     renderScreens();
     const chart = await screen.findByRole("region", { name: "Gastos e ingresos por categoría" });
     // Next normalizes the rendered href (no trailing slash).
@@ -547,22 +529,9 @@ describe("finance T4 body", () => {
       "/dashboard/finance/compare",
     );
     const quick = screen.getByRole("navigation", { name: "Acciones rápidas" });
-    expect(within(quick).getByRole("link", { name: /Suscripciones/ })).toHaveAttribute(
-      "href",
-      "/dashboard/ajustes",
-    );
     expect(within(quick).getByRole("link", { name: /Progreso/ })).toHaveAttribute(
       "href",
       "/dashboard/progreso",
-    );
-  });
-
-  it("routes the subscriptions card to the real create/edit path in Ajustes", async () => {
-    renderScreens();
-    const subs = await screen.findByRole("region", { name: "Suscripciones: crear y gestionar" });
-    expect(within(subs).getByRole("link", { name: "Gestionar en Ajustes" })).toHaveAttribute(
-      "href",
-      "/dashboard/ajustes",
     );
   });
 });
@@ -570,23 +539,16 @@ describe("finance T4 body", () => {
 // -- S5 escritura superviviente (RED: mutadores + forms por dominio, montos string) --
 import {
   createBankAccount,
-  createSubscription,
   createValuation,
-  deleteSubscription,
   patchAsset,
-  setSubscriptionActive,
 } from "@/lib/api/finance";
-import { SubscriptionRow } from "@/components/finance/SubscriptionForms";
 import { AssetEditForm, AssetValuationForm } from "@/components/finance/AssetForms";
 
 describe("finance S5 mutators", () => {
   let accountsPostBody: unknown = null;
 
-  it("subs/assets/bank-accounts usan endpoints PR-1 con montos string", async () => {
+  it("assets/bank-accounts usan endpoints PR-1 con montos string", async () => {
     server.use(
-      http.post("http://test.local/api/subscriptions", () => HttpResponse.json({ id: "s9" })),
-      http.patch("http://test.local/api/subscriptions/s1", () => HttpResponse.json({ id: "s1" })),
-      http.delete("http://test.local/api/subscriptions/s1", () => new HttpResponse(null, { status: 204 })),
       http.post("http://test.local/api/accounts", async ({ request }) => {
         accountsPostBody = await request.json();
         return HttpResponse.json({ id: "a9" });
@@ -594,9 +556,6 @@ describe("finance S5 mutators", () => {
       http.patch("http://test.local/api/assets/a1", () => HttpResponse.json({ id: "a1" })),
       http.post("http://test.local/api/assets/a1/valuations", () => HttpResponse.json({ id: "v1" })),
     );
-    await createSubscription({ name: "Streaming", price: "19900" });
-    await setSubscriptionActive("s1", false);
-    await deleteSubscription("s1");
     await createBankAccount("Cuenta nueva");
     // W1: the create payload is the name only — no type, no card field.
     expect(accountsPostBody).toEqual({ name: "Cuenta nueva" });
@@ -608,34 +567,8 @@ describe("finance S5 mutators", () => {
 describe("finance S5 forms", () => {
   const accs = [{ id: "a1", name: "Billetera" }];
 
-  it("SubscriptionRow muestra precio y cancela/reactiva por PATCH widened (crear/editar vive en Ajustes)", async () => {
-    server.use(
-      http.patch("http://test.local/api/subscriptions/s1", () => HttpResponse.json({ id: "s1" })),
-    );
-    render(
-      <SWRConfig value={{ provider: () => new Map(), dedupingInterval: 0 }}>
-        <SubscriptionRow sub={{ id: "s1", name: "Música", price: "19900.00", currency: "COP", frequency: "monthly", next_billing_on: null, is_active: true }} />
-      </SWRConfig>,
-    );
-    // Row shows the COP price; the create/edit form is no longer Finance-resident.
-    expect(screen.getByText(/19\.900/)).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /Crear suscripción/ })).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Cancelar/ })).toBeInTheDocument();
-  });
-
   it("la sección de tarjetas fue eliminada de Finanzas", () => {
     expect(screen.queryByRole("button", { name: /Crear tarjeta/ })).not.toBeInTheDocument();
-  });
-
-  it("la shell de suscripciones muestra filas con Pay y sin formulario residente (crear vive en Ajustes)", async () => {
-    renderScreens();
-    const subs = await screen.findByRole("region", { name: "Suscripciones: crear y gestionar" });
-    // Rows (with Pay) survive; the create/edit form — and its kind-split
-    // category select — moved to Settings in S-D.
-    expect(await within(subs).findByText("Music")).toBeInTheDocument();
-    expect(await within(subs).findByRole("button", { name: "Pagar" })).toBeInTheDocument();
-    expect(within(subs).queryByLabelText("Categoría")).not.toBeInTheDocument();
-    expect(within(subs).queryByRole("button", { name: /Crear suscripción/ })).not.toBeInTheDocument();
   });
 
   it("AssetForms editan allowlist real y valúan con fecha posterior", async () => {
@@ -659,12 +592,3 @@ describe("finance S5 forms", () => {
   });
 });
 
-// -- PR-3 FIX A (GREEN: SubscriptionRow cancelar/reactivar/eliminar + Pay) --
-describe("finance PR-3 FIX A", () => {
-  it("monta SubscriptionRow cancelar/reactivar/eliminar con Pay en su lista", async () => {
-    renderScreens();
-    expect(await screen.findByRole("button", { name: /Cancelar/ })).toBeInTheDocument();
-    expect((await screen.findAllByRole("button", { name: "Eliminar" })).length).toBeGreaterThanOrEqual(1);
-    expect((await screen.findAllByRole("button", { name: "Pagar" })).length).toBeGreaterThanOrEqual(1);
-  });
-});

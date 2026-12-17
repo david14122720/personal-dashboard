@@ -1,10 +1,10 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
 import { SWRConfig } from "swr";
 import CustomCategoriesSection from "@/components/settings/CustomCategoriesSection";
-import { useCategories, type CategoryWire } from "@/lib/api/finance";
+import { useCategories, useHistoryCategories, type CategoryWire } from "@/lib/api/finance";
 import {
   CUSTOM_CATEGORIES_KEY,
   listCustomCategories,
@@ -75,6 +75,11 @@ const server = setupServer(
     }
     return new HttpResponse("boom", { status: 500 });
   }),
+  http.delete("http://test.local/api/categories/:id", ({ params }) => {
+    const index = categories.findIndex((row) => row.id === params.id);
+    if (index >= 0) categories.splice(index, 1);
+    return new HttpResponse(null, { status: 204 });
+  }),
 );
 
 beforeAll(() => server.listen());
@@ -111,11 +116,25 @@ function KindFreeConsumer() {
   );
 }
 
+function HistoryConsumer() {
+  const { data } = useHistoryCategories();
+  return (
+    <section aria-label="Consumidor de historial">
+      <ul>
+        {(data ?? []).map((row) => (
+          <li key={row.id}>{row.name}</li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
 function SharedHarness() {
   return (
     <SWRConfig value={{ provider: () => new Map(), dedupingInterval: 0 }}>
       <CustomCategoriesSection />
       <KindFreeConsumer />
+      <HistoryConsumer />
     </SWRConfig>
   );
 }
@@ -220,5 +239,18 @@ describe("CustomCategoriesSection finance-only", () => {
     fireEvent.click(screen.getByRole("button", { name: "Crear categoría" }));
 
     await waitFor(() => expect(within(consumer).getByText("Nueva")).toBeInTheDocument());
+  });
+
+  it("revalidates the archived-inclusive history read after create and delete", async () => {
+    window.confirm = vi.fn(() => true);
+    render(<SharedHarness />);
+    const history = await screen.findByRole("region", { name: "Consumidor de historial" });
+
+    fireEvent.change(screen.getByLabelText("Nombre"), { target: { value: "Nueva" } });
+    fireEvent.click(screen.getByRole("button", { name: "Crear categoría" }));
+    await waitFor(() => expect(within(history).getByText("Nueva")).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole("button", { name: "Eliminar: Nueva" }));
+    await waitFor(() => expect(within(history).queryByText("Nueva")).not.toBeInTheDocument());
   });
 });

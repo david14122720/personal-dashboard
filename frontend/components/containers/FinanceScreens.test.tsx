@@ -113,7 +113,6 @@ vi.mock("@/lib/api/dashboard", async (importOriginal) => {
 });
 
 vi.mock("@/lib/api/finance", async (importOriginal) => {
-  const subscriptions = { data: [], error: undefined, isLoading: false };
   const categories = {
     data: [
       { id: "c1", kind: "finance", name: "Comida", is_archived: false },
@@ -125,7 +124,6 @@ vi.mock("@/lib/api/finance", async (importOriginal) => {
   const assets = { data: [], error: undefined, isLoading: false };
   return {
     ...(await importOriginal<typeof import("@/lib/api/finance")>()),
-    useSubscriptions: () => subscriptions,
     useCategories: () => categories,
     useHistoryCategories: () => categories,
     useAssets: () => assets,

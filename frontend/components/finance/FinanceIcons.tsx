@@ -103,7 +103,7 @@ export function QueryStatsIcon({ className }: IconProps) {
   );
 }
 
-/** `account_balance_wallet`: «Cuentas & Billeteras» / quick-access «Suscripciones». */
+/** `account_balance_wallet`: «Cuentas & Billeteras» / quick-access «Progreso». */
 export function WalletIcon({ className }: IconProps) {
   return (
     <Svg className={className}>

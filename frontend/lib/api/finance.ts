@@ -76,25 +76,6 @@ export function deleteAccount(id: string): Promise<void> {
   return apiDelete(`/accounts/${id}`);
 }
 
-export function createSubscription(input: Record<string, unknown>) { return apiPost("/subscriptions", input); }
-export function setSubscriptionActive(id: string, is_active: boolean) { return apiPatch(`/subscriptions/${id}`, { is_active }); }
-export function deleteSubscription(id: string): Promise<void> { return apiDelete(`/subscriptions/${id}`); }
-
-/** Widened subscription metadata write (S-D owns the tests): exactly
- * `name|price|next_billing_on|is_active`, omitted fields keep their value. */
-export function patchSubscription(
-  id: string,
-  body: { name?: string; price?: string; next_billing_on?: string; is_active?: boolean },
-): Promise<SubscriptionWire> {
-  return apiPatch<SubscriptionWire>(`/subscriptions/${id}`, body);
-}
-
-/** Pay action (S-D owns the tests): debits the account, inserts the audit
- * movement and advances the cycle. The body carries only `{account_id}`. */
-export function paySubscription(id: string, accountId: string): Promise<SubscriptionWire> {
-  return apiPost<SubscriptionWire>(`/subscriptions/${id}/pay`, { account_id: accountId });
-}
-
 // -- Movements ledger (S-C): expense/income records with atomic balance effect --
 
 /** Direction of a ledger row: an expense or income movement, or a transfer
