@@ -46,7 +46,7 @@ The system MUST expose user-scoped movement endpoints with `deny_unknown_fields`
 
 Responses MUST serialize `amount` as a decimal string and `occurred_on` as `YYYY-MM-DD`, and MUST include `id`, `direction`, `amount`, `occurred_on`, `description`, `account_id`, `category_id`, `subscription_id`, `created_at`, `updated_at`. Violations MUST be Spanish: 401 without a token; 404 for a foreign or missing URL-addressed movement id (never 403); 422 for a missing required field, an unknown field, a non-string or out-of-range amount, an unparseable date, a referenced foreign or missing body `account_id`, and an unowned or missing body `category_id`.
 
-The persisted `category_id` stays nullable per D4 (so a database-level category deletion cannot orphan or block a movement), while the create contract requires it; rows that end up without a category are excluded from category aggregates (see "Movement Category Aggregation").
+The persisted `category_id` stays nullable per D4 (so a database-level category deletion cannot orphan or block a movement), while the create contract requires it; rows that end up without a category are excluded from category aggregates (see "Movement Category Aggregation"). `DELETE /api/categories/{id}` archives the category instead of hard-deleting it, so the endpoint never nulls a saved movement's `category_id`; `GET /api/categories` keeps hiding archived rows by default and accepts `?include_archived=true` for historical name lookups.
 
 #### Scenario: Create an expense against an owned account
 - GIVEN an authenticated user owning account `A` and category `C`

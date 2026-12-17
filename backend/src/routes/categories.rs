@@ -3,11 +3,15 @@
 //!
 //! The `categories` table already exists (`user_id, kind, name` with a
 //! `UNIQUE(user_id, kind, name)` guard and `category_kind` enum
-//! `finance|habit|goal|task|subscription`). This module only READS: it lists
-//! the caller's non-archived categories ordered by name, optionally filtered
-//! by `?kind=`. Reads validate `kind` against the same enum values and
-//! return 422 for unknown kinds (writes use the ownership-only
-//! `ensure_owned_category` from `crate::finance::validation`). All queries scope by `user_id` so foreign ids never leak.
+//! `finance|habit|goal|task|subscription`). This module lists, creates and
+//! archives categories: the list hides archived rows by default
+//! (`?include_archived=true` returns them so historical views can resolve
+//! names), ordered by name and optionally filtered by `?kind=`. Reads
+//! validate `kind` against the same enum values and return 422 for unknown
+//! kinds (writes use the ownership-only `ensure_owned_category` from
+//! `crate::finance::validation`). All queries scope by `user_id` so foreign
+//! ids never leak. Deleting archives, never hard-deletes, so every saved
+//! `category_id` keeps its category.
 //! Since S3a (migration 0011) `kind='finance'` is intentionally orphaned:
 //! it stays accepted and stored (existing rows keep working) but no finance
 //! writer consumes it.
@@ -34,13 +38,21 @@ pub const CATEGORY_KINDS: &[&str] = &["finance", "habit", "goal", "task", "subsc
 /// `validate_account_name` shape: trimmed, length-capped, no null bytes).
 const MAX_CATEGORY_NAME_LEN: usize = 80;
 
-const LIST_CATEGORIES_SQL: &str = "SELECT id, kind::text, name, color, icon, is_archived, created_at FROM categories WHERE user_id=$1 AND ($2::category_kind IS NULL OR kind=$2::category_kind) AND NOT is_archived ORDER BY name ASC";
-/// Brief shape (`?shape=brief`): exactly the three fields the browser views
-/// read from a category. The full list stays available for the MCP.
+const LIST_CATEGORIES_SQL: &str = "SELECT id, kind::text, name, color, icon, is_archived, created_at FROM categories WHERE user_id=$1 AND ($2::category_kind IS NULL OR kind=$2::category_kind) AND ($3::boolean OR NOT is_archived) ORDER BY name ASC";
+/// Brief shape (`?shape=brief`): the fields the browser views read from a
+/// category, including `is_archived` so history lookups can resolve archived
+/// rows while pickers keep offering active ones only. The full list stays
+/// available for the MCP.
 const LIST_CATEGORIES_BRIEF_SQL: &str =
-    "SELECT id, name, kind::text FROM categories WHERE user_id=$1 AND ($2::category_kind IS NULL OR kind=$2::category_kind) AND NOT is_archived ORDER BY name ASC";
-const CREATE_CATEGORY_SQL: &str = "INSERT INTO categories (user_id, kind, name) VALUES ($1,$2::category_kind,$3) RETURNING id, kind::text, name, color, icon, is_archived, created_at";
-const DELETE_CATEGORY_SQL: &str = "DELETE FROM categories WHERE id=$1 AND user_id=$2";
+    "SELECT id, name, kind::text, is_archived FROM categories WHERE user_id=$1 AND ($2::category_kind IS NULL OR kind=$2::category_kind) AND ($3::boolean OR NOT is_archived) ORDER BY name ASC";
+/// Create, or revive a same-name archived row (the UNIQUE is total, so a
+/// hidden archived name still occupies the namespace). An active duplicate
+/// yields no row; the handler maps that to the same 409 as before.
+const CREATE_CATEGORY_SQL: &str = "INSERT INTO categories (user_id, kind, name) VALUES ($1,$2::category_kind,$3) ON CONFLICT (user_id, kind, name) DO UPDATE SET is_archived = FALSE WHERE categories.is_archived RETURNING id, kind::text, name, color, icon, is_archived, created_at";
+/// Delete = archive: the row stays so every `category_id` reference keeps the
+/// category it was saved with (`ON DELETE SET NULL` never fires).
+const DELETE_CATEGORY_SQL: &str =
+    "UPDATE categories SET is_archived = TRUE WHERE id=$1 AND user_id=$2 AND NOT is_archived";
 
 type CategoryRow = (
     Uuid,
@@ -52,13 +64,15 @@ type CategoryRow = (
     DateTime<Utc>,
 );
 
-/// Brief category row: id, name, kind.
-type CategoryBriefRow = (Uuid, String, String);
+/// Brief category row: id, name, kind, is_archived.
+type CategoryBriefRow = (Uuid, String, String, bool);
 
 #[derive(Debug, Deserialize)]
 pub struct ListCategoriesQuery {
     pub kind: Option<String>,
     pub shape: Option<String>,
+    #[serde(default)]
+    pub include_archived: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -97,17 +111,23 @@ impl From<CategoryRow> for CategoryResponse {
     }
 }
 
-/// Brief category response (`?shape=brief`): id, name, kind.
+/// Brief category response (`?shape=brief`): id, name, kind, is_archived.
 #[derive(Debug, Serialize)]
 pub struct CategoryBriefResponse {
     pub id: Uuid,
     pub name: String,
     pub kind: String,
+    pub is_archived: bool,
 }
 
 impl From<CategoryBriefRow> for CategoryBriefResponse {
-    fn from((id, name, kind): CategoryBriefRow) -> Self {
-        Self { id, name, kind }
+    fn from((id, name, kind, is_archived): CategoryBriefRow) -> Self {
+        Self {
+            id,
+            name,
+            kind,
+            is_archived,
+        }
     }
 }
 
@@ -145,10 +165,12 @@ pub async fn list_categories_handler(
     let user_id = require_user_id(&headers, &state.pool).await?;
     let kind = validate_category_kind(params.kind.as_deref())?;
     let shape = parse_read_shape(params.shape.as_deref())?;
+    let include_archived = params.include_archived.unwrap_or(false);
     if shape.is_brief() {
         let rows = sqlx::query_as::<_, CategoryBriefRow>(LIST_CATEGORIES_BRIEF_SQL)
             .bind(user_id)
             .bind(kind)
+            .bind(include_archived)
             .fetch_all(&state.pool)
             .await
             .map_err(|_| AppError::Internal)?;
@@ -159,6 +181,7 @@ pub async fn list_categories_handler(
     let rows = sqlx::query_as::<_, CategoryRow>(LIST_CATEGORIES_SQL)
         .bind(user_id)
         .bind(kind)
+        .bind(include_archived)
         .fetch_all(&state.pool)
         .await
         .map_err(|_| AppError::Internal)?;
@@ -207,9 +230,10 @@ fn map_category_db_err(e: sqlx::Error) -> AppError {
     AppError::Internal
 }
 
-/// Create an owned category (201). Every `category_id` FK in the schema
-/// (`movements`, `subscriptions`, habits/goals/tasks/calendar) is
-/// `ON DELETE SET NULL`, so a plain delete later is always safe.
+/// Create an owned category (201). A name whose only row is archived revives
+/// that row (same id, so historical references keep resolving); an active
+/// duplicate stays 409. Deleting later archives instead of removing the row,
+/// so every `category_id` reference keeps its category.
 pub async fn create_category_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -222,15 +246,20 @@ pub async fn create_category_handler(
         .bind(user_id)
         .bind(&kind)
         .bind(&name)
-        .fetch_one(&state.pool)
+        .fetch_optional(&state.pool)
         .await
         .map_err(map_category_db_err)?;
+    let Some(row) = row else {
+        return Err(AppError::Conflict(
+            "ya existe una categoría con ese nombre".into(),
+        ));
+    };
     Ok((StatusCode::CREATED, Json(CategoryResponse::from(row))))
 }
 
-/// Delete an owned category (204). Missing/foreign ids resolve to 404
-/// without leaking existence; referencing rows keep their audit
-/// (`category_id` SET NULL, never cascaded).
+/// Delete an owned category (204) by archiving it. Missing, foreign or
+/// already-archived ids resolve to 404 without leaking existence; the row
+/// survives so every saved `category_id` keeps resolving to its category.
 pub async fn delete_category_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -295,25 +324,25 @@ mod tests {
     }
 
     #[test]
-    fn brief_sql_selects_only_id_name_kind() {
+    fn brief_sql_selects_only_id_name_kind_and_archived() {
         assert!(
             LIST_CATEGORIES_BRIEF_SQL.contains("user_id"),
             "brief SQL must scope by user_id, got: {LIST_CATEGORIES_BRIEF_SQL}"
         );
-        // The brief projection drops the browser-unread columns (S12);
-        // only the SELECT list is checked because the WHERE clause keeps
-        // `NOT is_archived` verbatim.
+        // The brief projection drops the browser-unread columns; only the
+        // SELECT list is checked because the WHERE clause keeps the archived
+        // filter verbatim.
         let select = LIST_CATEGORIES_BRIEF_SQL
             .split("FROM")
             .next()
             .expect("brief SQL has a FROM clause");
-        for dropped in ["color", "icon", "is_archived", "created_at"] {
+        for dropped in ["color", "icon", "created_at"] {
             assert!(
                 !select.contains(dropped),
                 "brief SELECT must not carry `{dropped}`, got: {select}"
             );
         }
-        for kept in ["id", "name", "kind"] {
+        for kept in ["id", "name", "kind", "is_archived"] {
             assert!(
                 select.contains(kept),
                 "brief SELECT must keep `{kept}`, got: {select}"
@@ -438,6 +467,7 @@ mod tests {
         let q = Query(ListCategoriesQuery {
             kind: Some("finance".into()),
             shape: None,
+            include_archived: None,
         });
         let body = list_categories_handler(State(state.clone()), headers.clone(), q)
             .await
@@ -463,6 +493,7 @@ mod tests {
         let q = Query(ListCategoriesQuery {
             kind: Some("money".into()),
             shape: None,
+            include_archived: None,
         });
         let err = list_categories_handler(State(state.clone()), headers, q)
             .await
@@ -494,6 +525,7 @@ mod tests {
         let q = Query(ListCategoriesQuery {
             kind: Some("finance".into()),
             shape: None,
+            include_archived: None,
         });
         let body = list_categories_handler(State(state_b.clone()), headers_b, q)
             .await
@@ -653,9 +685,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_category_nulls_movement_category_id() {
+    async fn delete_category_archives_and_keeps_movement_category() {
         let Some(pool) = test_pool() else {
-            eprintln!("SKIP delete_category_nulls_movement_category_id: no DATABASE_URL");
+            eprintln!("SKIP delete_category_archives_and_keeps_movement_category: no DATABASE_URL");
             return;
         };
         let (state, headers, user_id) = db_state(&pool).await;
@@ -691,7 +723,136 @@ mod tests {
                 .fetch_one(&pool)
                 .await
                 .expect("read movement");
-        assert_eq!(category_id, None, "delete must SET NULL, not erase the movement");
+        assert_eq!(
+            category_id,
+            Some(body.id),
+            "archiving a category must keep the movement's category attribution"
+        );
+        let archived: bool = sqlx::query_scalar("SELECT is_archived FROM categories WHERE id=$1")
+            .bind(body.id)
+            .fetch_one(&pool)
+            .await
+            .expect("category row survives");
+        assert!(archived, "the category row stays archived, never hard-deleted");
+        cleanup_user(&pool, user_id).await;
+    }
+
+    #[tokio::test]
+    async fn list_excludes_archived_by_default_and_includes_with_param() {
+        let Some(pool) = test_pool() else {
+            eprintln!("SKIP list_excludes_archived_by_default_and_includes_with_param: no DATABASE_URL");
+            return;
+        };
+        let (state, headers, user_id) = db_state(&pool).await;
+        let archived_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO categories (user_id, kind, name, is_archived) VALUES ($1,'finance','Vieja',TRUE) RETURNING id",
+        )
+        .bind(user_id)
+        .fetch_one(&pool)
+        .await
+        .expect("seed archived category");
+        sqlx::query("INSERT INTO categories (user_id, kind, name) VALUES ($1,'finance','Activa')")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .expect("seed active category");
+        let default_q = Query(ListCategoriesQuery {
+            kind: None,
+            shape: None,
+            include_archived: None,
+        });
+        let CategoriesResponse::Full(default_body) =
+            list_categories_handler(State(state.clone()), headers.clone(), default_q)
+                .await
+                .expect("list is 200")
+                .0
+        else {
+            panic!("default list must serve the full shape");
+        };
+        assert!(
+            default_body.iter().all(|c| c.name != "Vieja"),
+            "archived categories stay hidden by default"
+        );
+        let all_q = Query(ListCategoriesQuery {
+            kind: None,
+            shape: None,
+            include_archived: Some(true),
+        });
+        let CategoriesResponse::Full(all_body) =
+            list_categories_handler(State(state.clone()), headers.clone(), all_q)
+                .await
+                .expect("list is 200")
+                .0
+        else {
+            panic!("default list must serve the full shape");
+        };
+        let archived_row = all_body
+            .iter()
+            .find(|c| c.id == archived_id)
+            .expect("include_archived must return the archived row");
+        assert!(archived_row.is_archived);
+        cleanup_user(&pool, user_id).await;
+    }
+
+    #[tokio::test]
+    async fn brief_list_carries_is_archived() {
+        let Some(pool) = test_pool() else {
+            eprintln!("SKIP brief_list_carries_is_archived: no DATABASE_URL");
+            return;
+        };
+        let (state, headers, user_id) = db_state(&pool).await;
+        sqlx::query(
+            "INSERT INTO categories (user_id, kind, name, is_archived) VALUES ($1,'finance','Vieja',TRUE)",
+        )
+        .bind(user_id)
+        .execute(&pool)
+        .await
+        .expect("seed archived category");
+        let q = Query(ListCategoriesQuery {
+            kind: None,
+            shape: Some("brief".into()),
+            include_archived: Some(true),
+        });
+        let CategoriesResponse::Brief(body) =
+            list_categories_handler(State(state.clone()), headers, q)
+                .await
+                .expect("list is 200")
+                .0
+        else {
+            panic!("brief shape must serve the brief shape");
+        };
+        assert_eq!(body.len(), 1);
+        assert!(body[0].is_archived, "brief rows must say whether they are archived");
+        cleanup_user(&pool, user_id).await;
+    }
+
+    #[tokio::test]
+    async fn create_category_revives_archived_same_name() {
+        let Some(pool) = test_pool() else {
+            eprintln!("SKIP create_category_revives_archived_same_name: no DATABASE_URL");
+            return;
+        };
+        let (state, headers, user_id) = db_state(&pool).await;
+        let (_, created) = create_category_handler(
+            State(state.clone()),
+            headers.clone(),
+            create_req("Mercado", None),
+        )
+        .await
+        .expect("create is 201");
+        delete_category_handler(State(state.clone()), headers.clone(), Path(created.id))
+            .await
+            .expect("delete is 204");
+        let (status, revived) = create_category_handler(
+            State(state.clone()),
+            headers.clone(),
+            create_req("Mercado", None),
+        )
+        .await
+        .expect("reusing a hidden name must not be 409");
+        assert_eq!(status, axum::http::StatusCode::CREATED);
+        assert_eq!(revived.id, created.id, "the archived row is revived, keeping its id");
+        assert!(!revived.is_archived);
         cleanup_user(&pool, user_id).await;
     }
 }
