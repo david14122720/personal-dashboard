@@ -44,6 +44,10 @@ packageExtensions:
       typescript: "6.0.3"
 
 overrides:
+  # GHSA-rfgr-cjwv-66j6: semver <6.3.2 ReDoS, reached transitively through
+  # next>styled-jsx>@babel/core and eslint-config-next. Patch-only bump; the
+  # 6.3.2 release is past the 24h minimumReleaseAge gate.
+  "semver@6.3.1": "6.3.2"
   "typescript-eslint>typescript@>=4.8.4 <6.0.0": "-"
   "@typescript-eslint/parser>typescript@>=4.8.4 <6.0.0": "-"
   "@typescript-eslint/typescript-estree>typescript@>=4.8.4 <6.0.0": "-"
