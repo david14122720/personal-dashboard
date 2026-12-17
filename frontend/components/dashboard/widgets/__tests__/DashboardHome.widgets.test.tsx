@@ -57,6 +57,7 @@ vi.mock("@/lib/api/finance", async (importOriginal) => {
         recent_total: 0,
       }),
     useCategories: () => q(categories),
+    useHistoryCategories: () => q(categories),
   };
 });
 // The «Hoy» widget reads its Bogotá day's real logs through `apiGet` → `fetch`

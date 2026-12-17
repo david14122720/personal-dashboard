@@ -400,6 +400,56 @@ describe("MovementModal", () => {
     expect(onClose).not.toHaveBeenCalled();
   });
 
+  it("nunca ofrece una categoría archivada en el selector de crear o editar (S3)", () => {
+    const mixedCategories = [
+      { id: "c1", name: "Mercado" },
+      { id: "c-arch", name: "Comida vieja", isArchived: true },
+    ];
+    const view = render(
+      <SWRConfig value={{ provider: () => new Map(), dedupingInterval: 0 }}>
+        <MovementModal
+          mode={{ kind: "create", direction: "expense" }}
+          accounts={accounts}
+          categories={mixedCategories}
+          onClose={() => undefined}
+        />
+      </SWRConfig>,
+    );
+    const createSelect = screen.getByLabelText("Categoría");
+    expect(within(createSelect).getByRole("option", { name: "Mercado" })).toBeInTheDocument();
+    expect(
+      within(createSelect).queryByRole("option", { name: "Comida vieja" }),
+    ).not.toBeInTheDocument();
+    view.unmount();
+
+    render(
+      <SWRConfig value={{ provider: () => new Map(), dedupingInterval: 0 }}>
+        <MovementModal
+          mode={{
+            kind: "edit",
+            movement: {
+              id: "m1",
+              direction: "expense",
+              amount: "25000.00",
+              occurred_on: "2026-09-24",
+              description: null,
+              account_id: "a1",
+              category_id: "c1",
+            },
+          }}
+          accounts={accounts}
+          categories={mixedCategories}
+          onClose={() => undefined}
+        />
+      </SWRConfig>,
+    );
+    const editSelect = screen.getByLabelText("Categoría");
+    expect(within(editSelect).getByRole("option", { name: "Mercado" })).toBeInTheDocument();
+    expect(
+      within(editSelect).queryByRole("option", { name: "Comida vieja" }),
+    ).not.toBeInTheDocument();
+  });
+
   it("keeps the edit modal two-directional even for a stored transfer row", () => {
     render(
       <SWRConfig value={{ provider: () => new Map(), dedupingInterval: 0 }}>

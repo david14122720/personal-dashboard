@@ -136,11 +136,13 @@ describe("S1 transforms (números solo en la frontera)", () => {
           id: "2",
           kind: "finance",
           name: "Transporte",
+          is_archived: false,
         },
         {
           id: "1",
           kind: "finance",
           name: "Alimentación",
+          is_archived: false,
         },
       ]).map((row) => row.name),
     ).toEqual(["Alimentación", "Transporte"]);

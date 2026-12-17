@@ -27,6 +27,7 @@ import {
   patchAccount,
   useAssets,
   useCategories,
+  useHistoryCategories,
   useMovementsSummary,
   useSubscriptions,
   type MovementWire,
@@ -344,6 +345,7 @@ export default function FinanceScreens() {
   const subscriptions = useSubscriptions();
   const prefs = usePreferences();
   const allCategories = useCategories();
+  const historyCategories = useHistoryCategories();
   const assets = useAssets();
   // Cycle KPI only: the server summary already applies the single-currency
   // rule and keeps transfers out of the sums (S1). The ledger itself stays in
@@ -390,11 +392,19 @@ export default function FinanceScreens() {
   const currency = prefs.data?.preferences.currency_code ?? "COP";
   const cards = toAccountCards(accounts.data);
 
-  // Single unfiltered category set (S-C kind-free, S-E chart/compare):
-  // every owned category together for the movement modals and the chart.
+  // Create/edit pickers keep active categories only; history views and
+  // selectors (ledger, chart, cycle chips) use the archived-inclusive read so
+  // saved movements keep their category name (S3).
   const movementCategoryOptions = useMemo(
-    () => toCategoryOptions(allCategories.data ?? []),
+    () =>
+      toCategoryOptions(
+        (allCategories.data ?? []).filter((row) => !row.is_archived),
+      ),
     [allCategories.data],
+  );
+  const historyCategoryOptions = useMemo(
+    () => toCategoryOptions(historyCategories.data ?? []),
+    [historyCategories.data],
   );
   // Shared, UNFILTERED account options: the movement history filter, the asset
   // account labels and the asset form all read this list, so nothing here may
@@ -466,7 +476,7 @@ export default function FinanceScreens() {
   // Truncated to two chips plus an honest `+N más` marker: the KPI keeps summing
   // every category, so folding one silently would leave the breakdown
   // unreconcilable with the figure above it (same rule as the Resumen tile).
-  const cycleSlices = toSummaryExpenseSlices(cycleSummary.data, allCategories.data);
+  const cycleSlices = toSummaryExpenseSlices(cycleSummary.data, historyCategories.data);
   const cycleChips = cycleSlices
     .slice(0, 2)
     .map((slice) => t("dashboard.kpiCycleChip", { name: slice.name, amount: fmt(slice.value) }));
@@ -731,7 +741,7 @@ export default function FinanceScreens() {
                 >
                   <MovementHistory
                     accounts={movementAccountOptions}
-                    categories={movementCategoryOptions}
+                    categories={historyCategoryOptions}
                     locale={locale}
                     currency={currency}
                     activeAccountId={activeAccountId}
@@ -803,7 +813,7 @@ export default function FinanceScreens() {
             <div className="max-lg:contents lg:col-span-5 lg:flex lg:flex-col lg:gap-gutter-desktop">
               <div className="max-lg:order-2">
                 <MemoCategoryChartSection
-                  categories={movementCategoryOptions}
+                  categories={historyCategoryOptions}
                   locale={locale}
                   currency={currency}
                 />

@@ -248,6 +248,7 @@ vi.mock("@/lib/api/finance", async (importOriginal) => {
       return summaryResult();
     },
     useCategories: () => loadedData.categories,
+    useHistoryCategories: () => loadedData.categories,
     // S-F: the removed debt/savings ledgers have no hooks left to mock —
     // any regression reintroducing a /debts or /savings-goals read fails
     // the type check instead.

@@ -104,6 +104,9 @@ export function MovementModal({
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState<"created" | "updated" | "deleted" | null>(null);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
+  // Create/edit pickers offer active categories only; archived rows remain
+  // readable in history but can never be selected for a new movement.
+  const activeCategories = categories.filter((category) => !category.isArchived);
 
   const amountRef = useRef<HTMLInputElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -305,7 +308,7 @@ export function MovementModal({
                 className={fieldClass}
               >
                 <option value="">{t("finance.selectCategory")}</option>
-                {categories.map((c) => (
+                {activeCategories.map((c) => (
                   <option key={c.id} value={c.id}>
                     {c.name}
                   </option>

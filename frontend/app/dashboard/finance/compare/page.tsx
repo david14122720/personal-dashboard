@@ -56,7 +56,9 @@ function CompareScreen() {
   const [period, setPeriod] = useState<TrendPeriod>("month");
 
   const prefs = usePreferences();
-  const categories = useCategories();
+  // Historical selector: archived categories included, same read as the
+  // history views (distinct SWR key from the active-only default).
+  const categories = useCategories({ includeArchived: true });
   const range = useMemo(() => trendRange(period), [period]);
   // A null range keeps SWR idle until both categories are selected.
   const movements = useMovementsRange(first && second ? range : null);
@@ -65,8 +67,8 @@ function CompareScreen() {
   const locale = prefs.data?.preferences.locale ?? "es-CO";
   const currency = prefs.data?.preferences.currency_code ?? "COP";
 
-  // Single unfiltered category set: every owned category together, no
-  // kind split, no badge, no filter.
+  // Single unfiltered category set: every owned category together (archived
+  // rows included so past periods stay comparable), no kind split, no badge.
   const options = useMemo(
     () => toCategoryOptions(categories.data ?? []),
     [categories.data],

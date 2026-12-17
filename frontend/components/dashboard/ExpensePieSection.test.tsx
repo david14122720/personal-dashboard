@@ -36,6 +36,7 @@ vi.mock("@/lib/api/finance", async (importOriginal) => ({
   useMovementsRange: (range: unknown) => mock.movementsRange(range),
   useMovementsSummary: (query: unknown) => mock.summary(query),
   useCategories: () => mock.categories(),
+  useHistoryCategories: () => mock.categories(),
 }));
 
 vi.mock("@/lib/api/dashboard", async (importOriginal) => ({
@@ -74,11 +75,12 @@ function movement(overrides: Partial<MovementWire> = {}): MovementWire {
   };
 }
 
-function category(id: string, name: string): CategoryWire {
+function category(id: string, name: string, is_archived = false): CategoryWire {
   return {
     id,
     kind: "finance",
     name,
+    is_archived,
   };
 }
 
@@ -334,7 +336,7 @@ describe("ExpensePieSection", () => {
     expect(revalidateMovements("finance/movements-summary:2026-10-01:2026-10-31:month")).toBe(true);
     expect(revalidateMovements("finance/movements")).toBe(true);
     expect(revalidateMovements("dashboard/accounts")).toBe(false);
-    expect(mock.mutate).toHaveBeenCalledWith("finance/categories");
+    expect(mock.mutate).toHaveBeenCalledWith("finance/categories-history");
     expect(mock.mutate).toHaveBeenCalledWith("dashboard/me");
   });
 
@@ -443,6 +445,47 @@ describe("ExpensePieSection", () => {
     render(<MovementsSnapshot />);
     expect(mock.movements).toHaveBeenCalled();
     expect(mock.summary).not.toHaveBeenCalled();
+  });
+
+  it("conserva la rebanada de una categoría archivada con su nombre (S3)", () => {
+    mock.categories.mockReturnValue({
+      data: [category("c1", "Comida"), category("c-arch", "Comida vieja", true)],
+      error: undefined,
+      isLoading: false,
+    });
+    mock.summary.mockReturnValue({
+      data: summary({
+        totals: { expense: "150.00", income: "0.00", count: 2 },
+        by_category: [
+          { category_id: "c1", expense: "100.00", income: "0.00" },
+          { category_id: "c-arch", expense: "50.00", income: "0.00" },
+        ],
+        recent_total: 2,
+      }),
+      error: undefined,
+      isLoading: false,
+    });
+    renderOpen();
+    expect(mock.chart.current?.data).toEqual([
+      { categoryId: "c1", name: "Comida", value: 100 },
+      { categoryId: "c-arch", name: "Comida vieja", value: 50 },
+    ]);
+  });
+
+  it("MovementsSnapshot resuelve el nombre de una categoría archivada, nunca el UUID (S3)", () => {
+    mock.categories.mockReturnValue({
+      data: [category("c1", "Comida"), category("c-arch", "Comida vieja", true)],
+      error: undefined,
+      isLoading: false,
+    });
+    mock.movements.mockReturnValue({
+      data: [movement({ id: "m1", category_id: "c-arch" })],
+      error: undefined,
+      isLoading: false,
+    });
+    render(<MovementsSnapshot />);
+    expect(screen.getByText("Comida vieja")).toBeInTheDocument();
+    expect(screen.queryByText("c-arch")).not.toBeInTheDocument();
   });
 
   it("el render del summary coincide con la agregación cliente anterior (pin S1)", () => {

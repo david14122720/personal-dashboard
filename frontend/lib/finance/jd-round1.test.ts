@@ -87,6 +87,7 @@ describe("JD-W2 una dirección desconocida nunca se cuenta como ingreso", () => 
             id: "c1",
             kind: "finance",
             name: "Comida",
+            is_archived: false,
           },
         ],
         currencyByAccountId: byAccount,

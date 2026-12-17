@@ -19,6 +19,10 @@
 /** `GET /subscriptions?shape=brief` — dashboard widgets, finance screen and settings. */
 export const SUBSCRIPTIONS_KEY = "finance/subscriptions";
 
+/** `GET /categories?shape=brief&include_archived=true` — history/read views
+ * (movement names, pie, charts, compare) so archived categories keep names. */
+export const HISTORY_CATEGORIES_KEY = "finance/categories-history";
+
 /** `GET /habits/today` — dashboard «Hoy», shell rail count and productivity screens. */
 export const HABITS_TODAY_KEY = "productivity/habits-today";
 

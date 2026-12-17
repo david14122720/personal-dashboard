@@ -10,7 +10,8 @@ import {
 } from "@/components/dashboard/icons";
 import { deck } from "@/components/ui/deckStyles";
 import { useAccounts } from "@/lib/api/dashboard";
-import { useCategories, useMovements } from "@/lib/api/finance";
+import { useHistoryCategories, useMovements } from "@/lib/api/finance";
+import { HISTORY_CATEGORIES_KEY } from "@/lib/api/keys";
 import { formatMoney } from "@/lib/api/money";
 import {
   toAccountOptions,
@@ -44,7 +45,7 @@ const AMOUNT_CLASS: Record<string, string> = {
 export default function MovementsSnapshot({ className }: { className?: string } = {}) {
   const movements = useMovements();
   const accounts = useAccounts();
-  const categories = useCategories();
+  const categories = useHistoryCategories();
   const { mutate } = useSWRConfig();
 
   const allRows = toMovementRows(
@@ -77,7 +78,7 @@ export default function MovementsSnapshot({ className }: { className?: string } 
           onRetry={() => {
             void mutate("finance/movements");
             void mutate("dashboard/accounts");
-            void mutate("finance/categories");
+            void mutate(HISTORY_CATEGORIES_KEY);
           }}
         />
       ) : (

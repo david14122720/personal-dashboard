@@ -5,7 +5,8 @@ import { useMemo, useState } from "react";
 import { useSWRConfig } from "swr";
 import { t, type EsKey } from "@/lib/i18n";
 import { ME_KEY, usePreferences } from "@/lib/api/dashboard";
-import { useCategories, useMovementsSummary } from "@/lib/api/finance";
+import { useHistoryCategories, useMovementsSummary } from "@/lib/api/finance";
+import { HISTORY_CATEGORIES_KEY } from "@/lib/api/keys";
 import {
   currentPeriodRange,
   toSummaryExpenseSlices,
@@ -92,12 +93,13 @@ const ExpenseCategoryPieChart = dynamic(
 /** SWR reads live in this panel only, so nothing fetches or mounts until the
  * disclosure is open. The server summary already returns the current window's
  * per-category expenses with the single-currency rule applied (S1); this panel
- * only joins the API-backed category names (`finance/categories`), so
- * local-only ids never render and nothing is re-filtered or converted. */
+ * only joins the API-backed category names (`finance/categories-history`,
+ * archived rows included so old slices never drop), so local-only ids never
+ * render and nothing is re-filtered or converted. */
 function ExpensePiePanel({ period, mode }: { period: TrendPeriod; mode: PieMode }) {
   const range = useMemo(() => currentPeriodRange(period), [period]);
   const summary = useMovementsSummary({ ...range, group: period });
-  const categories = useCategories();
+  const categories = useHistoryCategories();
   const prefs = usePreferences();
   const reduced = usePrefersReducedMotion();
   const { mutate } = useSWRConfig();
@@ -123,7 +125,7 @@ function ExpensePiePanel({ period, mode }: { period: TrendPeriod; mode: PieMode 
           type="button"
           onClick={() => {
             void mutate((key) => typeof key === "string" && key.startsWith("finance/movements"));
-            void mutate("finance/categories");
+            void mutate(HISTORY_CATEGORIES_KEY);
             void mutate(ME_KEY);
           }}
           className="inline-flex min-h-[44px] items-center rounded-md border border-hair px-4 py-2 font-display text-xs transition-colors hover:border-signal hover:text-signal focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-signal"

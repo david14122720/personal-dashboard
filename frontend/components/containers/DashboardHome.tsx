@@ -28,7 +28,7 @@ import {
   type DashboardLayout,
 } from "@/lib/api/dashboard";
 import {
-  useCategories,
+  useHistoryCategories,
   useMovementsSummary,
   useSubscriptions as useFinanceSubscriptions,
 } from "@/lib/api/finance";
@@ -51,7 +51,7 @@ import {
  * Dashboard home container. Home-level SWR reads fire in parallel and coercion
  * happens at the boundary; `components/ui/*` stay pure. The cycle KPI reads the
  * server summary for the current month (`GET /movements/summary`, S1) and joins
- * its category ids to the `finance/categories` read; the other tiles keep their
+ * its category ids to the `finance/categories-history` read; the other tiles keep their
  * `finance/*` and `dashboard/*` keys (accounts, preferences, subscriptions,
  * habits). No write path. The two movement chart sections keep their lazily
  * mounted panels, and the app-only widgets (tareas, eventos, metas,
@@ -128,7 +128,7 @@ export default function DashboardHome() {
   // whole ledger in the browser (S1). The ledger reads stay in the widgets.
   const cycleRange = currentPeriodRange("month");
   const cycleSummary = useMovementsSummary({ ...cycleRange, group: "month" });
-  const categories = useCategories();
+  const categories = useHistoryCategories();
   const updateLayout = useUpdateLayout();
   const baseLayout = resolveDashboardLayout(prefs.data);
   const layout = layoutOverride ?? baseLayout;

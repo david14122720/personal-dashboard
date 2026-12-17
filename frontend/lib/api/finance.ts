@@ -10,7 +10,7 @@
 
 import useSWR, { type SWRConfiguration } from "swr";
 import { apiDelete, apiGet, apiPatch, apiPost } from "@/lib/api/client";
-import { SUBSCRIPTIONS_KEY } from "@/lib/api/keys";
+import { HISTORY_CATEGORIES_KEY, SUBSCRIPTIONS_KEY } from "@/lib/api/keys";
 
 const financeConfig: SWRConfiguration = { revalidateOnFocus: false };
 
@@ -46,15 +46,25 @@ export interface CategoryWire {
   id: string;
   kind: string;
   name: string;
+  /** Archive state from the brief shape; optional so older fixtures that do
+   * not build a full wire stay assignable. */
+  is_archived?: boolean;
 }
 
-/** Fetch finance categories ordered by name (GET /categories?kind=finance). */
-export function fetchFinanceCategories(): Promise<CategoryWire[]> {
-  return apiGet<CategoryWire[]>("/categories?kind=finance&shape=brief");
+/** Brief category wire actually served by `GET /categories`: every row carries
+ * its archive state (`is_archived`) so history views can tell active rows from
+ * archived ones. */
+export interface BriefCategoryWire extends CategoryWire {
+  is_archived: boolean;
+}
+
+/** Fetch active finance categories ordered by name (GET /categories?kind=finance). */
+export function fetchFinanceCategories(): Promise<BriefCategoryWire[]> {
+  return apiGet<BriefCategoryWire[]>("/categories?kind=finance&shape=brief");
 }
 
 export function useFinanceCategories() {
-  return useSWR<CategoryWire[]>(
+  return useSWR<BriefCategoryWire[]>(
     "finance/categories-finance",
     fetchFinanceCategories,
     financeConfig,
@@ -291,29 +301,48 @@ export function deleteMovement(id: string): Promise<void> {
 
 // -- Kind-free categories (S-C): one unfiltered set for every picker/chart --
 
-/** Fetch every owned category in one unfiltered set (`GET /categories`,
- * no `kind` param), ordered by name. */
-export function fetchCategories(): Promise<CategoryWire[]> {
-  return apiGet<CategoryWire[]>("/categories?shape=brief");
+export interface CategoriesOptions {
+  /** Include archived rows for historical reads (default: active only). */
+  includeArchived?: boolean;
 }
 
-export function useCategories() {
-  return useSWR<CategoryWire[]>(
-    "finance/categories",
-    fetchCategories,
+/** Fetch every active owned category in one unfiltered set (`GET /categories`,
+ * no `kind` param), ordered by name. Archived rows stay hidden by default; the
+ * history read opts in with `include_archived=true`. */
+export function fetchCategories(options: CategoriesOptions = {}): Promise<BriefCategoryWire[]> {
+  const params = new URLSearchParams({ shape: "brief" });
+  if (options.includeArchived) params.set("include_archived", "true");
+  return apiGet<BriefCategoryWire[]>(`/categories?${params.toString()}`);
+}
+
+export function useCategories(options: CategoriesOptions = {}) {
+  const includeArchived = options.includeArchived === true;
+  return useSWR<BriefCategoryWire[]>(
+    includeArchived ? HISTORY_CATEGORIES_KEY : "finance/categories",
+    () => fetchCategories(includeArchived ? { includeArchived: true } : undefined),
     financeConfig,
   );
+}
+
+/** Historical/read lookup: includes archived categories so saved movements and
+ * aggregates keep resolving their category name (S3). */
+export function fetchHistoryCategories(): Promise<BriefCategoryWire[]> {
+  return fetchCategories({ includeArchived: true });
+}
+
+export function useHistoryCategories() {
+  return useCategories({ includeArchived: true });
 }
 
 /** Create a finance category (`POST /categories { name, kind: "finance" }`).
  * Ajustes-created categories are always `finance`; the backend trims and
  * validates the name (1-80 chars) and answers 409 on duplicates. */
-export function createCategory(name: string): Promise<CategoryWire> {
-  return apiPost<CategoryWire>("/categories", { name, kind: "finance" });
+export function createCategory(name: string): Promise<BriefCategoryWire> {
+  return apiPost<BriefCategoryWire>("/categories", { name, kind: "finance" });
 }
 
-/** Delete an owned category (`DELETE /categories/{id}`). Referencing
- * movements keep their audit (`category_id` SET NULL server-side). */
+/** Delete an owned category (`DELETE /categories/{id}`). The backend archives
+ * the row so referencing movements keep their `category_id` and history. */
 export function deleteCategory(id: string): Promise<void> {
   return apiDelete(`/categories/${id}`);
 }

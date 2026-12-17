@@ -407,6 +407,111 @@ describe("finance T4 body", () => {
     ).toBeInTheDocument();
   });
 
+  it("conserva el nombre archivado en historial, chips, filtros y gráfico, pero no en el picker (S3)", async () => {
+    const day = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "America/Bogota",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(new Date());
+    const rows = [
+      {
+        id: "c1",
+        kind: "finance",
+        name: "Alimentación",
+        color: null,
+        icon: null,
+        is_archived: false,
+        created_at: "2026-09-01T00:00:00Z",
+      },
+      {
+        id: "c-arch",
+        kind: "finance",
+        name: "Comida vieja",
+        color: null,
+        icon: null,
+        is_archived: true,
+        created_at: "2026-09-01T00:00:00Z",
+      },
+    ];
+    const categoryUrls: string[] = [];
+    server.use(
+      http.get("http://test.local/api/categories", ({ request }) => {
+        categoryUrls.push(request.url);
+        const includeArchived =
+          new URL(request.url).searchParams.get("include_archived") === "true";
+        return HttpResponse.json(
+          includeArchived ? rows : rows.filter((row) => !row.is_archived),
+        );
+      }),
+      http.get("http://test.local/api/movements", () =>
+        HttpResponse.json([
+          {
+            id: "m-arch",
+            direction: "expense",
+            amount: "50000.00",
+            occurred_on: day,
+            description: "Gasto viejo",
+            account_id: "a1",
+            category_id: "c-arch",
+            subscription_id: null,
+            created_at: day,
+            updated_at: day,
+          },
+        ]),
+      ),
+      http.get("http://test.local/api/movements/summary", () =>
+        HttpResponse.json({
+          totals: { expense: "50000.00", income: "0.00", count: 1 },
+          by_account: [{ account_id: "a1", expense: "50000.00", income: "0.00" }],
+          by_category: [{ category_id: "c-arch", expense: "50000.00", income: "0.00" }],
+          buckets: [],
+          recent: [],
+          recent_total: 1,
+        }),
+      ),
+    );
+    renderScreens();
+
+    const history = await screen.findByRole("region", { name: "Movimientos" });
+    expect(await within(history).findByText(/Gasto · Comida vieja/)).toBeInTheDocument();
+    expect(within(history).queryByText(/c-arch/)).not.toBeInTheDocument();
+    const historyFilter = within(history).getByLabelText("Categoría");
+    expect(
+      within(historyFilter).getByRole("option", { name: "Comida vieja" }),
+    ).toBeInTheDocument();
+
+    const chart = screen.getByRole("region", { name: "Gastos e ingresos por categoría" });
+    const chartSelect = within(chart).getByLabelText("Categoría");
+    expect(within(chartSelect).getByRole("option", { name: "Comida vieja" })).toBeInTheDocument();
+
+    const kpis = screen.getByRole("region", { name: "Métricas de finanzas" });
+    expect(await within(kpis).findByText(/Comida vieja \(\$ 50\.000\)/)).toBeInTheDocument();
+
+    fireEvent.click(within(history).getByRole("button", { name: "Agregar gasto" }));
+    let dialog = await screen.findByRole("dialog");
+    const createSelect = within(dialog).getByLabelText("Categoría");
+    expect(within(createSelect).getByRole("option", { name: "Alimentación" })).toBeInTheDocument();
+    expect(
+      within(createSelect).queryByRole("option", { name: "Comida vieja" }),
+    ).not.toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancelar" }));
+
+    fireEvent.click(within(history).getByRole("button", { name: /Editar movimiento/ }));
+    dialog = await screen.findByRole("dialog");
+    const editSelect = within(dialog).getByLabelText("Categoría");
+    expect(within(editSelect).getByRole("option", { name: "Alimentación" })).toBeInTheDocument();
+    expect(
+      within(editSelect).queryByRole("option", { name: "Comida vieja" }),
+    ).not.toBeInTheDocument();
+
+    expect(
+      categoryUrls.some(
+        (url) => new URL(url).searchParams.get("include_archived") === "true",
+      ),
+    ).toBe(true);
+  });
+
   it("opens the transfer modal from the header toolbar without a preselected origin", async () => {
     renderScreens();
     const toolbarButton = await screen.findByRole("button", { name: "Mover dinero" });

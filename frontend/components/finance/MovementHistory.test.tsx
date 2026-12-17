@@ -433,6 +433,22 @@ describe("MovementHistory", () => {
     expect(screen.getByText(/Transferencia: Cuenta principal → Bolsillo/)).toBeInTheDocument();
   });
 
+  it("resuelve el nombre y ofrece en el filtro una categoría archivada sin caer al UUID (S3)", async () => {
+    movements = [wire("m1", { category_id: "c-arch" })];
+    renderHistory({
+      categories: [
+        ...categories,
+        { id: "c-arch", name: "Comida vieja" },
+      ],
+    });
+    expect(await screen.findByText(/Gasto · Comida vieja/)).toBeInTheDocument();
+    expect(screen.queryByText(/c-arch/)).not.toBeInTheDocument();
+    const categorySelect = screen.getByLabelText("Categoría") as HTMLSelectElement;
+    expect(within(categorySelect).getByRole("option", { name: "Comida vieja" })).toBeInTheDocument();
+    fireEvent.change(categorySelect, { target: { value: "c-arch" } });
+    await waitFor(() => expect(screen.getByText(/desc-m1/)).toBeInTheDocument());
+  });
+
   it("labels the expense meta with the payment method and the income meta with its account", async () => {
     movements = [
       wire("e1", { direction: "expense", account_id: "a1" }),

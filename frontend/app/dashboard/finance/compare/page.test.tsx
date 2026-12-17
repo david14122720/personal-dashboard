@@ -50,6 +50,7 @@ const server = setupServer(
       { id: "c2", kind: "finance", name: "Sueldo", color: null, icon: null, is_archived: false, created_at: "2026-09-01T00:00:00Z" },
       { id: "c3", kind: "subscription", name: "Streaming", color: null, icon: null, is_archived: false, created_at: "2026-09-01T00:00:00Z" },
       { id: "c4", kind: "habit", name: "Ejercicio", color: null, icon: null, is_archived: false, created_at: "2026-09-01T00:00:00Z" },
+      { id: "c5", kind: "finance", name: "Comida vieja", color: null, icon: null, is_archived: true, created_at: "2026-09-01T00:00:00Z" },
     ]);
   }),
   http.get("http://test.local/api/movements", ({ request }) => {
@@ -157,6 +158,19 @@ describe("compare page (movement split)", () => {
     for (const url of categoryUrls) {
       expect(new URL(url).searchParams.has("kind")).toBe(false);
     }
+  });
+
+  it("incluye categorías archivadas en los selectores y pide include_archived=true (S3)", async () => {
+    renderPage();
+    const selectA = await screen.findByLabelText("Categoría A");
+    expect(await within(selectA).findByRole("option", { name: "Comida vieja" })).toBeInTheDocument();
+    expect(within(screen.getByLabelText("Categoría B")).getByRole("option", { name: "Comida vieja" })).toBeInTheDocument();
+    expect(categoryUrls.length).toBeGreaterThan(0);
+    expect(
+      categoryUrls.every(
+        (url) => new URL(url).searchParams.get("include_archived") === "true",
+      ),
+    ).toBe(true);
   });
 
   it("no pide el ledger hasta que ambas categorías están elegidas (S1)", async () => {

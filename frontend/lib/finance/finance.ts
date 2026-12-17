@@ -92,6 +92,8 @@ export interface NamedOption {
   /** Backend category kind (`finance`, `subscription`, …). Preserved so
    * callers can filter defensively; never sent back to the API. */
   kind?: string;
+  /** Archived categories belong to history/filters, never to write pickers. */
+  isArchived?: boolean;
 }
 
 /** Accounts/categories as name-sorted selector options (never raw UUID inputs). */
@@ -109,7 +111,12 @@ export function toCategoryOptions(
 ): NamedOption[] {
   if (!rows) return [];
   return [...rows]
-    .map((row) => ({ id: row.id, name: row.name, kind: row.kind }))
+    .map((row) => ({
+      id: row.id,
+      name: row.name,
+      kind: row.kind,
+      isArchived: row.is_archived === true,
+    }))
     .sort((a, b) => a.name.localeCompare(b.name, "es"));
 }
 

@@ -542,6 +542,7 @@ function financeCategory(id: string, name: string): CategoryWire {
     id,
     kind: "finance",
     name,
+    is_archived: false,
   };
 }
 
@@ -842,8 +843,8 @@ describe("movementsRangeKey (T2)", () => {
 
 describe("toSummaryIncomeSlices (toggle Gastos/Ingresos)", () => {
   const categories: CategoryWire[] = [
-    { id: "c1", kind: "finance", name: "Sueldo" },
-    { id: "c2", kind: "finance", name: "Freelance" },
+    { id: "c1", kind: "finance", name: "Sueldo", is_archived: false },
+    { id: "c2", kind: "finance", name: "Freelance", is_archived: false },
   ];
   // c2 keeps a positive income so the descending assertion can see two rows;
   // c3 is intentionally absent from `categories` (local-only id).
