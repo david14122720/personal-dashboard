@@ -36,15 +36,6 @@ export function AccountsIcon({ className }: IconProps) {
   );
 }
 
-/** `event_repeat`: KPI tile «Suscripciones». */
-export function SubscriptionsIcon({ className }: IconProps) {
-  return (
-    <Svg className={className}>
-      <path d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />
-    </Svg>
-  );
-}
-
 /** `savings`: KPI tile «Saldo Total». */
 export function BalanceIcon({ className }: IconProps) {
   return (
@@ -90,7 +81,7 @@ export function TransferRowIcon({ className }: IconProps) {
   );
 }
 
-/** `event_available`: dashed empty state of «Próximas suscripciones». */
+/** `event_available`: dashed empty state of the category/account charts. */
 export function CalendarActionIcon({ className }: IconProps) {
   return (
     <Svg className={className}>

@@ -4,10 +4,8 @@ import {
   ledDotClass,
   monthsAgoStart,
   toFinanceScore,
-  toFinanceSnapshot,
   toGoalProgress,
   toISODate,
-  toMonthlyCost,
   toNotificationCount,
   toNotificationItems,
   toOverdueItems,
@@ -38,51 +36,6 @@ describe("dashboard transforms", () => {
   });
 });
 
-describe("toMonthlyCost (S3b)", () => {
-  const sub = (frequency: string, price: string | number = "12000.00", is_active = true) => ({
-    price,
-    frequency,
-    is_active,
-  });
-
-  it.each([
-    ["daily", 30],
-    ["weekly", 52 / 12],
-    ["biweekly", 26 / 12],
-    ["monthly", 1],
-    ["quarterly", 1 / 3],
-    ["semiannual", 1 / 6],
-    ["annual", 1 / 12],
-  ])("converts %s with its factor", (frequency, factor) => {
-    expect(toMonthlyCost([sub(frequency, 1200)])).toBeCloseTo(1200 * (factor as number), 6);
-  });
-
-  it("excludes inactive subscriptions", () => {
-    expect(toMonthlyCost([sub("monthly", "5000", false)])).toBe(0);
-    expect(toMonthlyCost([sub("monthly", "5000", false), sub("monthly", "3000")])).toBe(3000);
-  });
-
-  it("excludes unknown frequencies instead of assuming 1x", () => {
-    expect(toMonthlyCost([sub("fortnightly", "9999")])).toBe(0);
-    expect(toMonthlyCost([sub("monthly", "1000"), sub("mystery", "9999")])).toBe(1000);
-  });
-
-  it("returns 0 for empty, null or undefined", () => {
-    expect(toMonthlyCost([])).toBe(0);
-    expect(toMonthlyCost(null)).toBe(0);
-    expect(toMonthlyCost(undefined)).toBe(0);
-  });
-});
-
-describe("toFinanceSnapshot (S-H: net worth + sub cost only)", () => {
-  it("passes the two surviving values through with no period window", () => {
-    expect(toFinanceSnapshot({ netWorth: 80, monthlySubsCost: 10 })).toEqual({
-      netWorth: 80,
-      monthlySubsCost: 10,
-    });
-  });
-});
-
 describe("toFinanceScore (S-H: net-worth-only)", () => {
   it("returns 100 when net worth is greater than zero", () => {
     expect(toFinanceScore({ netWorth: 80 })).toBe(100);
@@ -100,7 +53,7 @@ describe("toFinanceScore (S-H: net-worth-only)", () => {
   });
 });
 
-describe("upcoming payments 7d union (S-H: subs + events, no debts)", () => {
+describe("upcoming payments 7d (events only)", () => {
   const now = new Date(2026, 8, 7, 12, 0, 0);
   const isoDay = (offset: number) => {
     const d = new Date(2026, 8, 7 + offset);
@@ -109,40 +62,34 @@ describe("upcoming payments 7d union (S-H: subs + events, no debts)", () => {
     return `${d.getFullYear()}-${m}-${day}`;
   };
 
-  it("unions subs+payment_due ordered event > sub on a tie", () => {
-    const subs = [{ id: "s1", name: "Netflix", price: "15000.00", is_active: true, next_billing_on: isoDay(2) }];
+  it("includes payment_due events ordered by due ascending", () => {
     const events = [
-      // Local midnight of the same day: a true tie, broken events > subs.
-      { id: "e1", title: "Cuota", kind: "payment_due", starts_at: new Date(2026, 8, 9, 0, 0, 0).toISOString() },
+      { id: "e2", title: "Tarde", kind: "payment_due", starts_at: isoDay(3) },
+      { id: "e1", title: "Temprano", kind: "payment_due", starts_at: new Date(2026, 8, 8, 10, 0, 0).toISOString() },
     ];
-    const items = toUpcomingPayments(subs, events, now);
-    expect(items.map((i) => i.id)).toEqual(["e1", "s1"]);
-    expect(items[0]).toMatchObject({ kind: "event" });
-    expect(items[1]).toMatchObject({ kind: "subscription" });
+    const items = toUpcomingPayments(events, now);
+    expect(items.map((i) => i.id)).toEqual(["e1", "e2"]);
+    expect(items[0]).toMatchObject({ kind: "event", source: "event" });
   });
 
   it("includes today and hoy+7, excludes hoy+8", () => {
-    const subs = [
-      { id: "today", name: "Hoy", price: 10, is_active: true, next_billing_on: isoDay(0) },
-      { id: "plus7", name: "+7", price: 10, is_active: true, next_billing_on: isoDay(7) },
-      { id: "plus8", name: "+8", price: 10, is_active: true, next_billing_on: isoDay(8) },
+    const events = [
+      { id: "today", title: "Hoy", kind: "payment_due", starts_at: isoDay(0) },
+      { id: "plus7", title: "+7", kind: "payment_due", starts_at: isoDay(7) },
+      { id: "plus8", title: "+8", kind: "payment_due", starts_at: isoDay(8) },
     ];
-    const items = toUpcomingPayments(subs, [], now);
+    const items = toUpcomingPayments(events, now);
     expect(items.map((i) => i.id).sort()).toEqual(["plus7", "today"]);
   });
 
-  it("excludes inactive subs and dateless subs", () => {
-    const subs = [
-      { id: "off", name: "Off", price: 10, is_active: false, next_billing_on: isoDay(2) },
-      { id: "nodate", name: "Sin fecha", price: 10, is_active: true, next_billing_on: null },
-    ];
-    expect(toUpcomingPayments(subs, [], now)).toEqual([]);
+  it("excludes dateless events", () => {
+    const events = [{ id: "nodate", title: "Sin fecha", kind: "payment_due", starts_at: null }];
+    expect(toUpcomingPayments(events, now)).toEqual([]);
   });
 
   it("ignores non-payment_due events and invalid dates", () => {
     const good = new Date(2026, 8, 10, 15, 30, 0).toISOString();
     const items = toUpcomingPayments(
-      [],
       [
         { id: "good", title: "OK", kind: "payment_due", starts_at: good },
         { id: "bad", title: "Bad", kind: "payment_due", starts_at: "not-a-date" },
@@ -206,7 +153,7 @@ describe("payment_due hoy sin doble conteo (JD-A-001)", () => {
       it("evento hoy 09:00 (ya pasó la hora, no el día) no cae en Vencidas; badge total = 1", () => {
         const e = event("e1", atToday(9));
         const overdue = toOverdueItems([], [e], now);
-        const upcoming = toUpcomingPayments([], [e], now);
+        const upcoming = toUpcomingPayments([e], now);
         expect(overdue).toEqual([]);
         expect(upcoming.map((i) => i.id)).toEqual(["e1"]);
         const items = toNotificationItems(overdue, upcoming);
@@ -217,13 +164,13 @@ describe("payment_due hoy sin doble conteo (JD-A-001)", () => {
       it("evento de ayer 23:00 (día anterior) sigue en Vencidas", () => {
         const e = event("e2", new Date(2026, 8, 6, 23, 0, 0).toISOString());
         expect(toOverdueItems([], [e], now).map((i) => i.id)).toEqual(["e2"]);
-        expect(toUpcomingPayments([], [e], now)).toEqual([]);
+        expect(toUpcomingPayments([e], now)).toEqual([]);
       });
 
       it("evento hoy 23:59 futuro queda solo en Próximos", () => {
         const e = event("e3", atToday(23, 59));
         expect(toOverdueItems([], [e], now)).toEqual([]);
-        expect(toUpcomingPayments([], [e], now).map((i) => i.id)).toEqual(["e3"]);
+        expect(toUpcomingPayments([e], now).map((i) => i.id)).toEqual(["e3"]);
       });
     });
 
@@ -250,7 +197,7 @@ describe("pending lists + goal progress + notifications (S-H)", () => {
       { id: "e10", title: "Lejano", kind: "event", starts_at: new Date(2026, 8, 17, 10, 0, 0).toISOString() },
     ];
     expect(toUpcomingEvents(events, now).map((e) => e.id)).toEqual(["e10"]);
-    expect(toUpcomingPayments([], [{ id: "e10", title: "Lejano", kind: "event", starts_at: events[0].starts_at }], now)).toEqual([]);
+    expect(toUpcomingPayments([{ id: "e10", title: "Lejano", kind: "event", starts_at: events[0].starts_at }], now)).toEqual([]);
   });
 
   it("computes the metas-only goal segment, no savings segment", () => {
@@ -272,12 +219,13 @@ describe("pending lists + goal progress + notifications (S-H)", () => {
       { id: "b", kind: "task" as const, title: "B", due: isoDay(-2), source: "task" },
     ];
     const upcoming = [
-      { id: "c", kind: "subscription" as const, title: "C", due: isoDay(1), source: "subscription" },
+      { id: "c", kind: "event" as const, title: "C", due: isoDay(1), source: "event" },
       { id: "d", kind: "event" as const, title: "D", due: isoDay(2), source: "event" },
     ];
     const items = toNotificationItems(overdue, upcoming);
     expect(items).toHaveLength(4);
     expect(toNotificationCount(items, { c: true }, null)).toBe(3);
-    expect(toNotificationCount(items, {}, new Set(["event", "task"]))).toBe(3);
+    expect(toNotificationCount(items, {}, new Set(["event"]))).toBe(3);
+    expect(toNotificationCount(items, {}, new Set(["task"]))).toBe(1);
   });
 });

@@ -11,7 +11,7 @@ import DashboardHome from "./DashboardHome";
 /** Every mutable global the SWR mock reads; cleared before each test so a
  * failure in one test can never leak a fixture into the next. */
 function clearMockGlobals(): void {
-  for (const key of ["__DH__", "__LAYOUT__", "__HABITS__", "__MOV__", "__MOVS__", "__SUBS__", "__SUMMARY__"]) {
+  for (const key of ["__DH__", "__LAYOUT__", "__HABITS__", "__MOV__", "__MOVS__", "__SUMMARY__"]) {
     delete (globalThis as Record<string, unknown>)[key];
   }
 }
@@ -118,16 +118,6 @@ vi.mock("@/components/dashboard/ExpensePieSection", async (importOriginal) => {
 const q = (data: unknown) => ({ data, error: undefined, isLoading: false });
 const err = () => ({ data: undefined, error: new Error("boom"), isLoading: false });
 
-/** `next_billing_on` is the only field the widget compares against its own
- * clock (`UpcomingSubs` filters `next_billing_on >= todayInBogota()`), so the
- * upcoming/past fixture dates must come from that same clock; a static date
- * rots the moment the calendar passes it. */
-function daysFromToday(offset: number): string {
-  const date = new Date(`${todayInBogota()}T00:00:00Z`);
-  date.setUTCDate(date.getUTCDate() + offset);
-  return date.toISOString().slice(0, 10);
-}
-
 const loadedData = {
   netWorth: q({ per_currency: [{ currency: "COP", assets: "100", debts: "20", net_worth: "80" }] }),
   habits: q([]),
@@ -137,18 +127,13 @@ const loadedData = {
     { id: "a3", name: "Exterior", type: "bank", currency: "USD", balance: "2000.00" },
   ]),
   prefs: q({ preferences: { currency_code: "COP", locale: "es-CO" } }),
-  financeSubs: q([
-    { id: "s1", name: "Music", price: "12000.00", currency: "COP", frequency: "monthly", next_billing_on: daysFromToday(2), is_active: true, last_paid_on: "2026-09-05" },
-    { id: "s2", name: "Vencida", price: "5000.00", currency: "COP", frequency: "monthly", next_billing_on: daysFromToday(-10), is_active: true, last_paid_on: null },
-    { id: "s3", name: "Off", price: "7000.00", currency: "COP", frequency: "monthly", next_billing_on: daysFromToday(3), is_active: false, last_paid_on: null },
-  ]),
   movements: q([
-    { id: "m6", direction: "expense", amount: "6000.00", occurred_on: "2026-09-06", description: "Sexto", account_id: "a1", category_id: "c1", subscription_id: null, created_at: "2026-09-06", updated_at: "2026-09-06" },
-    { id: "m5", direction: "income", amount: "5000.00", occurred_on: "2026-09-05", description: "Quinto", account_id: "a2", category_id: "c2", subscription_id: null, created_at: "2026-09-05", updated_at: "2026-09-05" },
-    { id: "m4", direction: "expense", amount: "4000.00", occurred_on: "2026-09-04", description: "Cuarto", account_id: "a1", category_id: "c1", subscription_id: null, created_at: "2026-09-04", updated_at: "2026-09-04" },
-    { id: "m3", direction: "expense", amount: "3000.00", occurred_on: "2026-09-03", description: "Tercero", account_id: "a1", category_id: "c1", subscription_id: null, created_at: "2026-09-03", updated_at: "2026-09-03" },
-    { id: "m2", direction: "expense", amount: "2000.00", occurred_on: "2026-09-02", description: "Segundo", account_id: "a1", category_id: "c1", subscription_id: null, created_at: "2026-09-02", updated_at: "2026-09-02" },
-    { id: "m1", direction: "expense", amount: "1000.00", occurred_on: "2026-09-01", description: "Viejo", account_id: "a1", category_id: "c1", subscription_id: null, created_at: "2026-09-01", updated_at: "2026-09-01" },
+    { id: "m6", direction: "expense", amount: "6000.00", occurred_on: "2026-09-06", description: "Sexto", account_id: "a1", category_id: "c1", created_at: "2026-09-06", updated_at: "2026-09-06" },
+    { id: "m5", direction: "income", amount: "5000.00", occurred_on: "2026-09-05", description: "Quinto", account_id: "a2", category_id: "c2", created_at: "2026-09-05", updated_at: "2026-09-05" },
+    { id: "m4", direction: "expense", amount: "4000.00", occurred_on: "2026-09-04", description: "Cuarto", account_id: "a1", category_id: "c1", created_at: "2026-09-04", updated_at: "2026-09-04" },
+    { id: "m3", direction: "expense", amount: "3000.00", occurred_on: "2026-09-03", description: "Tercero", account_id: "a1", category_id: "c1", created_at: "2026-09-03", updated_at: "2026-09-03" },
+    { id: "m2", direction: "expense", amount: "2000.00", occurred_on: "2026-09-02", description: "Segundo", account_id: "a1", category_id: "c1", created_at: "2026-09-02", updated_at: "2026-09-02" },
+    { id: "m1", direction: "expense", amount: "1000.00", occurred_on: "2026-09-01", description: "Viejo", account_id: "a1", category_id: "c1", created_at: "2026-09-01", updated_at: "2026-09-01" },
   ]),
   categories: q([
     { id: "c1", kind: "finance", name: "Comida", color: null, icon: null, is_archived: false, created_at: "2026-01-01" },
@@ -169,7 +154,7 @@ vi.mock("@/lib/api/dashboard", async (importOriginal) => {
       ? { data: undefined, error: undefined, isLoading: true }
       : loadedData.accounts,
   usePreferences: () => (globalThis as Record<string, unknown>).__LAYOUT__ ?? loadedData.prefs,
-  useSubscriptions: () => q([]), useTasks: () => q([]), useEvents: () => q([]), useGoals: () => q([]),
+  useTasks: () => q([]), useEvents: () => q([]), useGoals: () => q([]),
   useUpdateLayout: () => async () => {},
   };
 });
@@ -240,7 +225,6 @@ vi.mock("@/lib/api/finance", async (importOriginal) => {
   const mod = await importOriginal<typeof import("@/lib/api/finance")>();
   return {
     ...mod,
-    useSubscriptions: () => (globalThis as Record<string, unknown>).__SUBS__ ?? loadedData.financeSubs,
     useMovements: () => movementsResult(),
     useMovementsRange: () => movementsResult(),
     useMovementsSummary: (query: unknown) => {
@@ -266,19 +250,19 @@ describe("DashboardHome ES copy", () => {
     expect(screen.getAllByRole("button", { name: "Reintentar" }).length).toBeGreaterThanOrEqual(1);
     // El resto (widgets, secciones) sigue vivo.
     expect(screen.getByRole("heading", { name: "Dashboard" })).toBeInTheDocument();
-    expect(screen.getByText("Telemetría en vivo de tus cuentas, suscripciones y hábitos.")).toBeInTheDocument();
+    expect(screen.getByText("Telemetría en vivo de tus cuentas y hábitos.")).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Próximos pagos" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Hoy" })).toBeInTheDocument();
     delete (globalThis as Record<string, unknown>).__DH__;
   });
 
-  it("renders the 4 KPI tiles with no patrimonio, no debts/savings KPIs and no removed requests", () => {
+  it("renders the 3 KPI tiles with no patrimonio, no debts/savings KPIs and no removed requests", () => {
     render(<DashboardHome />);
     expect(screen.queryByText("Patrimonio neto")).not.toBeInTheDocument();
     expect(screen.getByText("Cuentas")).toBeInTheDocument();
-    expect(screen.getByText("Suscripciones")).toBeInTheDocument();
     expect(screen.getByText("Saldo total")).toBeInTheDocument();
     expect(screen.getByText("Gasto del Ciclo")).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Resumen de métricas" }).children).toHaveLength(3);
     // Removed strip items are gone (no /debts or /savings-goals hook
     // exists anymore — reintroducing one fails the type check).
     expect(screen.queryByText("Deudas")).not.toBeInTheDocument();
@@ -305,14 +289,6 @@ describe("DashboardHome ES copy", () => {
     expect(screen.getAllByText(/Billetera/).length).toBeGreaterThanOrEqual(1);
   });
 
-  it("renders upcoming subscriptions filtered and ascending, past/inactive excluded", () => {
-    render(<DashboardHome />);
-    expect(screen.getByRole("heading", { name: "Próximas suscripciones" })).toBeInTheDocument();
-    expect(screen.getByText("Music")).toBeInTheDocument();
-    expect(screen.queryByText("Vencida")).not.toBeInTheDocument();
-    expect(screen.queryByText("Off")).not.toBeInTheDocument();
-  });
-
   it("movements error is independent: retry shows and the strip keeps rendering", () => {
     (globalThis as Record<string, unknown>).__MOV__ = "error";
     render(<DashboardHome />);
@@ -325,27 +301,24 @@ describe("DashboardHome ES copy", () => {
       screen.getAllByRole("button", { name: "Reintentar" }).length,
     ).toBeGreaterThanOrEqual(1);
     expect(screen.getByText("Saldo total")).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "Próximas suscripciones" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Próximos pagos" })).toBeInTheDocument();
   });
 
-  it("KPI row retry revalidates the subscriptions read too, not only the dashboard/ prefix (JD item 6)", () => {
-    // Only the subscriptions read fails: the KPI row (accounts + prefs + subs)
-    // enters its error state, and so does «Próximas suscripciones», which reads
-    // the same SWR key. The KPI row's panel is the first one in document order.
-    (globalThis as Record<string, unknown>).__SUBS__ = err();
+  it("KPI row retry revalidates the accounts and preferences reads (JD item 6)", () => {
+    // Only the accounts read fails: the KPI row (accounts + prefs) enters its
+    // error state. Its panel is the first one in document order.
+    (globalThis as Record<string, unknown>).__DH__ = "error";
     render(<DashboardHome />);
     const alerts = screen.getAllByRole("alert");
-    expect(alerts.length).toBeGreaterThanOrEqual(2);
+    expect(alerts.length).toBeGreaterThanOrEqual(1);
     const kpiAlert = alerts[0];
     expect(within(kpiAlert).getByText("No se pudo cargar esta sección")).toBeInTheDocument();
 
     fireEvent.click(within(kpiAlert).getByRole("button", { name: "Reintentar" }));
 
-    // A `dashboard/`-only prefix walk made this a no-op; the retry must reach
-    // the finance key that actually failed it.
-    expect(revalidates("finance/subscriptions")).toBe(true);
     expect(revalidates("dashboard/accounts")).toBe(true);
     expect(revalidates("dashboard/me")).toBe(true);
+    delete (globalThis as Record<string, unknown>).__DH__;
   });
 
   it("renders Spanish widget shells and overview copy without removed charts", () => {
@@ -356,7 +329,7 @@ describe("DashboardHome ES copy", () => {
       "href",
       "/dashboard/finance/",
     );
-    expect(screen.getByText("Telemetría en vivo de tus cuentas, suscripciones y hábitos.")).toBeInTheDocument();
+    expect(screen.getByText("Telemetría en vivo de tus cuentas y hábitos.")).toBeInTheDocument();
     expect(screen.queryByText("Flujo mensual")).not.toBeInTheDocument();
     expect(screen.queryByText("Gasto por categoría")).not.toBeInTheDocument();
     expect(screen.getByText("Hoy")).toBeInTheDocument();
@@ -411,8 +384,7 @@ describe("DashboardHome ES copy", () => {
     expect(screen.queryByRole("switch", { name: "Ocultar bloque: budgets" })).not.toBeInTheDocument();
     // The retired pending-debts entry renders no block, no error.
     expect(screen.queryByRole("heading", { name: "Deudas pendientes" })).not.toBeInTheDocument();
-    // The active-subscriptions widget retired by the consolidation is ignored too.
-    expect(screen.queryByText("Suscripciones activas")).not.toBeInTheDocument();
+    // Retired widget ids render no block, no error and no switch.
     expect(screen.queryByRole("switch", { name: /active-subs/ })).not.toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Dashboard" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Últimos movimientos" })).toBeInTheDocument();
@@ -457,31 +429,6 @@ describe("DashboardHome T3 KPI tiles (real data only)", () => {
     expect(within(kpis).getByText("Billetera, Banco, Exterior")).toBeInTheDocument();
   });
 
-  it("shows the real monthly subscription total and the real pending charges", () => {
-    render(<DashboardHome />);
-    // 12.000 + 5.000 monthly; the inactive one is excluded.
-    expect(screen.getByText("$ 17.000")).toBeInTheDocument();
-    // Only «Vencida» is unpaid this cycle (Music carries last_paid_on).
-    expect(screen.getByText("1 cargo pendiente este ciclo")).toBeInTheDocument();
-  });
-
-  it("subscription tile sums same-currency only and states the excluded count", () => {
-    const billingDay = daysFromToday(2);
-    (globalThis as Record<string, unknown>).__SUBS__ = q([
-      { id: "s1", name: "Music", price: "12000.00", currency: "COP", frequency: "monthly", next_billing_on: billingDay, is_active: true, last_paid_on: "2026-09-05" },
-      { id: "s4", name: "Cloud", price: "9.99", currency: "USD", frequency: "monthly", next_billing_on: billingDay, is_active: true, last_paid_on: null },
-    ]);
-    render(<DashboardHome />);
-    // The COP total never absorbs the USD price (no conversion exists).
-    const kpis = screen.getByRole("region", { name: "Resumen de métricas" });
-    expect(within(kpis).getByText("$ 12.000")).toBeInTheDocument();
-    expect(within(kpis).queryByText("$ 12.010")).not.toBeInTheDocument();
-    expect(
-      within(kpis).getByText("1 cargo pendiente este ciclo · excluye 1 en otra moneda"),
-    ).toBeInTheDocument();
-    delete (globalThis as Record<string, unknown>).__SUBS__;
-  });
-
   it("never hides a real cycle category: two chips plus an honest +N más marker", () => {
     const day = todayInBogota();
     const expense = (id: string, amount: string, categoryId: string) => ({
@@ -492,7 +439,6 @@ describe("DashboardHome T3 KPI tiles (real data only)", () => {
       description: null,
       account_id: "a1",
       category_id: categoryId,
-      subscription_id: null,
       created_at: day,
       updated_at: day,
     });
@@ -567,16 +513,6 @@ describe("DashboardHome T3 KPI tiles (real data only)", () => {
     expect(screen.queryByText("Sincronización activa")).not.toBeInTheDocument();
     expect(screen.queryByText("Sincronizando…")).not.toBeInTheDocument();
     expect(screen.queryByText("Sin sincronizar")).not.toBeInTheDocument();
-  });
-
-  it("renders the prototype empty state when no subscription is upcoming", () => {
-    (globalThis as Record<string, unknown>).__SUBS__ = q([]);
-    render(<DashboardHome />);
-    expect(screen.getByText("Sin próximas suscripciones")).toBeInTheDocument();
-    expect(
-      screen.getByText("Los cargos recurrentes aparecerán aquí cuando estén programados."),
-    ).toBeInTheDocument();
-    delete (globalThis as Record<string, unknown>).__SUBS__;
   });
 
   it("keeps the cycle spend honest when the movements read fails", () => {
@@ -725,17 +661,27 @@ describe("S10 re-render budget de KPIs y gráficos (React Profiler)", () => {
   });
 
   it("una actualización real de datos sigue llegando al KPI (el memo no la bloquea)", () => {
+    (globalThis as Record<string, unknown>).__SUMMARY__ = {
+      ...EMPTY_SUMMARY,
+      totals: { expense: "25000.00", income: "0.00", count: 1 },
+      by_category: [{ category_id: "c1", expense: "25000.00", income: "0.00" }],
+      recent_total: 1,
+    } satisfies MovementSummaryWire;
     const view = render(<DashboardHome />);
     const kpis = screen.getByRole("region", { name: "Resumen de métricas" });
-    expect(within(kpis).getByText("$ 17.000")).toBeInTheDocument();
+    expect(within(kpis).getByText("$ 25.000")).toBeInTheDocument();
     probe.reset();
 
-    (globalThis as Record<string, unknown>).__SUBS__ = q([
-      { id: "s1", name: "Music", price: "12000.00", currency: "COP", frequency: "monthly", next_billing_on: daysFromToday(2), is_active: true, last_paid_on: "2026-09-05" },
-    ]);
+    (globalThis as Record<string, unknown>).__SUMMARY__ = {
+      ...EMPTY_SUMMARY,
+      totals: { expense: "30000.00", income: "0.00", count: 1 },
+      by_category: [{ category_id: "c1", expense: "30000.00", income: "0.00" }],
+      recent_total: 1,
+    } satisfies MovementSummaryWire;
     view.rerender(<DashboardHome />);
 
-    expect(within(kpis).getByText("$ 12.000")).toBeInTheDocument();
+    expect(within(kpis).getByText("$ 30.000")).toBeInTheDocument();
     expect(probe.updates()).toEqual({ "dashboard-kpis": 1 });
+    delete (globalThis as Record<string, unknown>).__SUMMARY__;
   });
 });

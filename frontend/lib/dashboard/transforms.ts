@@ -7,8 +7,6 @@
  * receive numbers only — they never parse strings themselves.
  */
 
-import { toNumber } from "@/lib/api/money";
-
 /**
  * Telemetry LED status values accepted by the shared mapper:
  * { ok, warn, over, high }. Unknown or absent values render neutral.
@@ -53,57 +51,6 @@ export function toISODate(date: Date = new Date()): string {
 
 /* -- S3b: finance snapshot transforms (surviving sources only) -- */
 
-export interface SubscriptionCostLike {
-  price?: string | number | null;
-  frequency?: string | null;
-  is_active?: boolean | null;
-}
-
-/**
- * Monthly-equivalent cost of active subscriptions. Frequency catalog mirrors
- * backend SUBSCRIPTION_FREQUENCIES: daily×30, weekly×52/12, biweekly×26/12,
- * monthly×1, quarterly÷3, semiannual÷6, annual÷12. Inactive subscriptions are
- * excluded; unknown frequencies are excluded (never a silent 1× assumption).
- * Empty/undefined → 0.
- */
-export function toMonthlyCost(subs: SubscriptionCostLike[] | null | undefined): number {
-  if (!subs) return 0;
-  let total = 0;
-  for (const sub of subs) {
-    if (sub.is_active !== true) continue;
-    const factor =
-      sub.frequency === "daily" ? 30
-      : sub.frequency === "weekly" ? 52 / 12
-      : sub.frequency === "biweekly" ? 26 / 12
-      : sub.frequency === "monthly" ? 1
-      : sub.frequency === "quarterly" ? 1 / 3
-      : sub.frequency === "semiannual" ? 1 / 6
-      : sub.frequency === "annual" ? 1 / 12
-      : null;
-    if (factor === null) continue;
-    total += toNumber(sub.price) * factor;
-  }
-  return total;
-}
-
-export interface FinanceSnapshotInput {
-  netWorth: number;
-  monthlySubsCost: number;
-}
-
-export interface FinanceSnapshot {
-  netWorth: number;
-  monthlySubsCost: number;
-}
-
-/** Reports finance snapshot: two current values, no period window. */
-export function toFinanceSnapshot(input: FinanceSnapshotInput): FinanceSnapshot {
-  return {
-    netWorth: input.netWorth,
-    monthlySubsCost: input.monthlySubsCost,
-  };
-}
-
 export interface FinanceScoreInput {
   /** Net worth, or null/undefined when no net-worth data is available. */
   netWorth: number | null | undefined;
@@ -127,14 +74,6 @@ export function toFinanceScore(input: FinanceScoreInput): number | null {
 export const UPCOMING_PAYMENTS_WINDOW_DAYS = 7;
 export const UPCOMING_EVENTS_WINDOW_DAYS = 14;
 
-export interface UpcomingSubLike {
-  id: string;
-  name?: string | null;
-  price?: string | number | null;
-  is_active?: boolean | null;
-  next_billing_on?: string | null;
-}
-
 export interface UpcomingEventLike {
   id: string;
   title?: string | null;
@@ -151,7 +90,7 @@ export interface OverdueTaskLike {
 
 export interface UpcomingPaymentItem {
   id: string;
-  kind: "event" | "subscription";
+  kind: "event";
   title: string;
   due: string;
   amount?: number;
@@ -198,38 +137,20 @@ function parseDueDate(raw: string | null | undefined): Date | null {
 
 function upcomingRank(kind: UpcomingPaymentItem["kind"] | OverdueItem["kind"]): number {
   if (kind === "event") return 0;
-  if (kind === "subscription") return 1;
-  return 2;
+  return 1;
 }
 
 /**
- * Union 7d `[hoy00:00, hoy+7 23:59]` local `es-CO`: subs + `payment_due`
- * events, orden asc + desempate events>subs.
+ * Próximos pagos 7d `[hoy00:00, hoy+7 23:59]` local `es-CO`: `payment_due`
+ * events, orden asc.
  */
 export function toUpcomingPayments(
-  subs: UpcomingSubLike[] | null | undefined,
   events: UpcomingEventLike[] | null | undefined,
   now: Date = new Date(),
 ): UpcomingPaymentItem[] {
   const start = startOfDayLocal(now);
   const end = endOfWindowLocal(start, UPCOMING_PAYMENTS_WINDOW_DAYS);
   const out: Array<UpcomingPaymentItem & { dueTime: number }> = [];
-
-  for (const sub of subs ?? []) {
-    if (sub.is_active !== true) continue;
-    const at = parseDueDate(sub.next_billing_on);
-    if (!at) continue;
-    if (at < start || at > end) continue;
-    out.push({
-      id: sub.id,
-      kind: "subscription",
-      title: sub.name?.trim() || sub.id,
-      due: (sub.next_billing_on as string).trim(),
-      amount: sub.price === undefined || sub.price === null ? undefined : toNumber(sub.price),
-      source: "subscription",
-      dueTime: at.getTime(),
-    });
-  }
 
   for (const event of events ?? []) {
     if (event.kind !== "payment_due") continue;
@@ -333,7 +254,7 @@ export interface GoalProgress {
 
 export interface NotificationItem {
   id: string;
-  kind: "task" | "event" | "subscription";
+  kind: "task" | "event";
   title: string;
   due: string;
   amount?: number;

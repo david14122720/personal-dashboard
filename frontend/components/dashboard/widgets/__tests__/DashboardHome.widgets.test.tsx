@@ -14,7 +14,6 @@ let netWorthCalls = 0;
 const seenPatch: unknown[] = [];
 let layoutWidgets: Array<{ id: string; type: string; order: number; size: string }> | null = null;
 const day = (off: number) => { const d = new Date(); d.setDate(d.getDate() + off); return `${d.getFullYear()}-${`${d.getMonth() + 1}`.padStart(2, "0")}-${`${d.getDate()}`.padStart(2, "0")}`; };
-let subs: unknown[] = [{ id: "s1", name: "Música", price: "9.99", is_active: true, next_billing_on: "__S5__" }];
 let tasks: unknown[] = [{ id: "t1", title: "Tarea", status: "pending", due_date: "__T1__" }];
 let events: unknown[] = [{ id: "e1", title: "Cobro", kind: "payment_due", starts_at: "__E2__" }, { id: "e10", title: "Agenda", kind: "event", starts_at: "__E10__" }];
 let goals: unknown[] = [{ id: "g1", name: "Correr", progress: 60, status: "active" }];
@@ -25,12 +24,12 @@ let habitsToday: unknown[] = [];
  * keeps the auxiliary read unanswered so the boundary tests can pin it. */
 let habitDayLogs: unknown[] | undefined = [];
 const categories: unknown[] = [];
-const fixDates = () => { subs = [{ id: "s1", name: "Música", price: "9.99", is_active: true, next_billing_on: day(5) }, { id: "sx", name: "Off", price: "5", is_active: false, next_billing_on: day(1) }]; tasks = [{ id: "t1", title: "Tarea", status: "pending", due_date: day(1) }]; events = [{ id: "e1", title: "Cobro", kind: "payment_due", starts_at: day(2) }, { id: "e10", title: "Agenda", kind: "event", starts_at: day(10) }]; };
+const fixDates = () => { tasks = [{ id: "t1", title: "Tarea", status: "pending", due_date: day(1) }]; events = [{ id: "e1", title: "Cobro", kind: "payment_due", starts_at: day(2) }, { id: "e10", title: "Agenda", kind: "event", starts_at: day(10) }]; };
 let accounts: unknown[] = [];
 vi.mock("@/lib/api/dashboard", async (importOriginal) => {
   const mod = await importOriginal<typeof import("@/lib/api/dashboard")>();
   return { ...mod, useNetWorth: () => { netWorthCalls += 1; return q({ per_currency: [] }); }, useHabitsToday: () => q(habitsToday), useAccounts: () => q(accounts),
-      useSubscriptions: () => q(subs), useTasks: () => q(tasks), useEvents: () => q(events), useGoals: () => q(goals),
+      useTasks: () => q(tasks), useEvents: () => q(events), useGoals: () => q(goals),
     usePreferences: () => q({ preferences: { currency_code: "COP", locale: "es-CO", dashboard_layout: layoutWidgets ? { widgets: layoutWidgets } : null } }),
     useUpdateLayout: () => async (next: { widgets: unknown[] }) => { seenPatch.push({ dashboard_layout: next }); layoutWidgets = next.widgets as typeof layoutWidgets; } };
 });
@@ -38,7 +37,6 @@ vi.mock("@/lib/api/finance", async (importOriginal) => {
   const mod = await importOriginal<typeof import("@/lib/api/finance")>();
   return {
     ...mod,
-    useSubscriptions: () => q(subs),
     useMovements: () => q(movements),
     // T2 (cierre-pendientes-dashboard): the two period panels read the ranged
     // hook; they filter client-side over the window they request, so the same
@@ -77,18 +75,18 @@ vi.stubGlobal("fetch", fetchMock);
 beforeEach(() => { seenPatch.length = 0; layoutWidgets = null; netWorthCalls = 0; accounts = []; movements.length = 0; habitsToday = []; habitDayLogs = []; habitDayFailure = false; fetchMock.mockClear(); fixDates(); goals = [{ id: "g1", name: "Correr", progress: 60, status: "active" }]; localStorage.clear(); });
 afterEach(() => { vi.useRealTimers(); });
 describe("DashboardHome strip + toggles S-H", () => {
-  it("strip drops patrimonio: only cuentas, suscripciones and saldo total (W2 RED)", async () => {
+  it("strip drops patrimonio: only cuentas, saldo total and gasto del ciclo (W2 RED)", async () => {
     render(<DashboardHome />);
     await screen.findByText("Saldo total");
     expect(screen.getByText("Cuentas")).toBeInTheDocument();
-    expect(screen.getByText("Suscripciones")).toBeInTheDocument();
+    expect(screen.getByText("Gasto del Ciclo")).toBeInTheDocument();
     expect(screen.queryByText("Patrimonio neto")).not.toBeInTheDocument();
     expect(netWorthCalls).toBe(0);
   });
-  it("no Suscripciones activas widget and exactly 4 customize rows (W2 RED)", async () => {
+  it("no retired active-subs widget and exactly 4 customize rows (W2 RED)", async () => {
     render(<DashboardHome />);
     await screen.findAllByText("Próximos pagos");
-    expect(screen.queryByText("Suscripciones activas")).not.toBeInTheDocument();
+    expect(screen.queryByRole("switch", { name: /active-subs/ })).not.toBeInTheDocument();
     const customize = screen.getByRole("region", { name: "Personalizar" });
     expect(within(customize).getAllByRole("listitem")).toHaveLength(4);
     expect(within(customize).getAllByRole("switch")).toHaveLength(4);
@@ -96,8 +94,9 @@ describe("DashboardHome strip + toggles S-H", () => {
   it("renders the 3-KPI strip with no month-split cards and no debts/savings", async () => {
     render(<DashboardHome />);
     expect(await screen.findByText("Cuentas")).toBeInTheDocument();
-    expect(screen.getByText("Suscripciones")).toBeInTheDocument();
     expect(screen.getByText("Saldo total")).toBeInTheDocument();
+    expect(screen.getByText("Gasto del Ciclo")).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Resumen de métricas" }).children).toHaveLength(3);
     expect(screen.queryByText("Patrimonio neto")).not.toBeInTheDocument();
     expect(screen.queryByText("Deudas")).not.toBeInTheDocument();
     expect(screen.queryByText("Ahorros")).not.toBeInTheDocument();
@@ -148,7 +147,7 @@ describe("DashboardHome 4 widgets S-H", () => {
   it("renders exactly the 4 survivors, no active-subs and no pending-debts anywhere", async () => {
     render(<DashboardHome />);
     expect((await screen.findAllByText("Próximos pagos")).length).toBeGreaterThanOrEqual(1);
-    expect(screen.queryByText("Suscripciones activas")).not.toBeInTheDocument();
+    expect(screen.queryByRole("switch", { name: /active-subs/ })).not.toBeInTheDocument();
     expect(screen.getAllByText("Tareas pendientes").length).toBeGreaterThanOrEqual(1);
     expect(screen.getAllByText("Próximos eventos").length).toBeGreaterThanOrEqual(1);
     expect(screen.getAllByText("Progreso de metas").length).toBeGreaterThanOrEqual(1);
@@ -157,15 +156,15 @@ describe("DashboardHome 4 widgets S-H", () => {
     // asserts it on every route), so the page must not render a second bell.
     expect(screen.queryByRole("button", { name: /avisos pendientes/i })).toBeNull();
     expect(screen.getAllByRole("switch").length).toBe(8);
-    expect(screen.getAllByText("Ver en Finanzas").length).toBeGreaterThanOrEqual(3);
+    expect(screen.getAllByText("Ver en Finanzas")).toHaveLength(2);
     expect(screen.getAllByText("Ver en Productividad").length).toBeGreaterThanOrEqual(1);
   });
-  it("union/order: event before sub; goal widget metas-only without savings", async () => {
+  it("upcoming payments show payment-due events; goal widget metas-only without savings", async () => {
     render(<DashboardHome />);
     await screen.findAllByText("Próximos pagos");
     const upcoming = screen.getByRole("region", { name: "Próximos pagos" });
-    expect(within(upcoming).getByText("Cobro").compareDocumentPosition(within(upcoming).getByText("Música")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(screen.queryByText("Off")).not.toBeInTheDocument();
+    expect(within(upcoming).getByText("Cobro")).toBeInTheDocument();
+    expect(within(upcoming).queryByText("Agenda")).not.toBeInTheDocument();
     expect(screen.getByText("Agenda")).toBeInTheDocument();
     expect(screen.getAllByText("Progreso de metas").length).toBeGreaterThanOrEqual(2);
     expect(screen.queryByText(/Ahorro/)).not.toBeInTheDocument();
@@ -180,7 +179,6 @@ describe("DashboardHome 4 widgets S-H", () => {
     await screen.findByRole("heading", { name: "Dashboard" });
     expect(screen.queryByText("Deudas pendientes")).not.toBeInTheDocument();
     expect(screen.queryByText("Ahorro del mes")).not.toBeInTheDocument();
-    expect(screen.queryByText("Suscripciones activas")).not.toBeInTheDocument();
     expect(screen.queryByRole("switch", { name: /active-subs/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     // Strip and sections keep rendering.
@@ -191,7 +189,7 @@ describe("DashboardHome 4 widgets S-H", () => {
     layoutWidgets = null;
     render(<DashboardHome />);
     expect((await screen.findAllByText("Próximos pagos")).length).toBeGreaterThanOrEqual(1);
-    expect(screen.queryByText("Suscripciones activas")).not.toBeInTheDocument();
+    expect(screen.queryByRole("switch", { name: /active-subs/ })).not.toBeInTheDocument();
     expect(screen.getAllByText("Tareas pendientes").length).toBeGreaterThanOrEqual(1);
     expect(screen.getAllByText("Próximos eventos").length).toBeGreaterThanOrEqual(1);
     expect(screen.getAllByText("Progreso de metas").length).toBeGreaterThanOrEqual(1);
@@ -207,13 +205,11 @@ describe("DashboardHome 4 widgets S-H", () => {
     expect(screen.queryByRole("heading", { name: "Próximos pagos" })).not.toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Tareas pendientes" })).toBeInTheDocument();
   });
-  it("empty ES exacto + 8d/sin-fecha solo fuera de proximos", async () => {
-    subs = [{ id: "s8", name: "Lejos", price: "5", is_active: true, next_billing_on: day(8) }]; tasks = []; events = []; goals = [];
+  it("empty ES exacto en Próximos pagos y metas", async () => {
+    tasks = []; events = []; goals = [];
     render(<DashboardHome />);
     expect((await screen.findAllByText("Próximos pagos")).length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText("Nada por vencer en 7 días")).toBeInTheDocument();
-    // "Lejos" lives only in Próximas suscripciones now that the active-subscriptions widget is gone.
-    expect(screen.getAllByText("Lejos").length).toBe(1);
     expect(screen.getByText("Sin metas aún")).toBeInTheDocument();
   });
 });
@@ -234,7 +230,6 @@ describe("S3 snapshot three-direction rows (W2.7/W5.1)", () => {
         account_id: "a1",
         transfer_account_id: null,
         category_id: null,
-        subscription_id: null,
         created_at: "2026-10-02T10:00:00Z",
         updated_at: "2026-10-02T10:00:00Z",
       },
@@ -247,7 +242,6 @@ describe("S3 snapshot three-direction rows (W2.7/W5.1)", () => {
         account_id: "a1",
         transfer_account_id: "a2",
         category_id: null,
-        subscription_id: null,
         created_at: "2026-10-03T10:00:00Z",
         updated_at: "2026-10-03T10:00:00Z",
       },
@@ -425,7 +419,6 @@ describe("Últimos movimientos counter (JD item 3)", () => {
     account_id: "a1",
     transfer_account_id: null,
     category_id: null,
-    subscription_id: null,
     created_at: `${occurredOn}T10:00:00Z`,
     updated_at: `${occurredOn}T10:00:00Z`,
   });
@@ -577,15 +570,6 @@ describe("calendar dates are device-zone independent (JD item 1)", () => {
     expect(formatMovementDate("2026-01-01")).toBe("1 de ene de 2026");
     // Garbage still passes through untouched.
     expect(formatMovementDate("24/09/2026")).toBe("24/09/2026");
-  });
-
-  it("renders the real next charge date in Próximas suscripciones", async () => {
-    subs = [
-      { id: "s1", name: "Música", price: "9.99", is_active: true, next_billing_on: "2031-01-01" },
-    ];
-    render(<DashboardHome />);
-    const card = await screen.findByRole("region", { name: "Próximas suscripciones" });
-    expect(within(card).getByText("1 de ene de 2031")).toBeInTheDocument();
   });
 
   it("labels the mobile status row with the real Bogotá calendar day", async () => {

@@ -31,7 +31,7 @@ test("bell badge, 2 secciones y mute persiste", async ({ page }) => {
 test("ocultar widget excluye categoria del badge", async ({ page }) => {
   await loginViaApi(page);
   await page.goto("/dashboard/");
-  // The removed active-subscriptions widget is gone; the surviving payments widget gates the category.
+  // The surviving payments widget gates the upcoming payment-due events in the badge.
   // Both the widget header and the «Personalizar» panel render an «upcoming-payments»
   // switch, so the hide click is scoped to the widget region itself.
   const widget = page.getByRole("region", { name: "Próximos pagos" });

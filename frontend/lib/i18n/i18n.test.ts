@@ -48,10 +48,8 @@ describe("p8 dashboard + notifications copy (PR1 RED)", () => {
     expect(t("dashboard.latestMovementsTitle")).toBe("Últimos movimientos");
     expect(t("dashboard.latestMovementsHint")).toBeTruthy();
     expect(t("dashboard.latestMovementsEmpty")).toBeTruthy();
-    expect(t("dashboard.upcomingSubscriptionsTitle")).toBe("Próximas suscripciones");
-    expect(t("dashboard.upcomingSubscriptionsHint")).toBeTruthy();
-    expect(t("dashboard.upcomingSubscriptionsEmpty")).toBeTruthy();
     expect(t("dashboard.goalVsSavings")).not.toMatch(/ahorro/i);
+    expect(t("dashboard.overviewSubtitle")).toBe("Telemetría en vivo de tus cuentas y hábitos.");
     expect(t("dashboard.overviewSubtitle")).not.toMatch(/deuda/i);
   });
 
@@ -210,7 +208,7 @@ describe("transfer copy (W2/W5)", () => {
     );
   });
 
-  it("preserves the subscription payment method Transferencia", () => {
+  it("preserves the payment method Transferencia", () => {
     expect(t("finance.paymentTransfer")).toBe("Transferencia");
   });
 

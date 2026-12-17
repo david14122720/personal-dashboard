@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { toFinanceScore, toMonthlyCost } from "@/lib/dashboard/transforms";
+import { toFinanceScore } from "@/lib/dashboard/transforms";
 import type { MovementWire } from "@/lib/api/finance";
 import {
   toCategoryMovementTotals,
@@ -21,19 +21,6 @@ describe("JD-INSIGHT toFinanceScore bordes (S-H)", () => {
   it("cero o negativo → 0 (presentacional, sin veredicto)", () => {
     expect(toFinanceScore({ netWorth: 0 })).toBe(0);
     expect(toFinanceScore({ netWorth: -200 })).toBe(0);
-  });
-});
-
-describe("JD-INSIGHT toMonthlyCost bordes (S3b)", () => {
-  it("frecuencia desconocida se excluye, nunca 1x silencioso", () => {
-    expect(toMonthlyCost([{ price: "9999", frequency: "mystery", is_active: true }])).toBe(0);
-  });
-  it("inactiva se excluye aunque la frecuencia sea válida", () => {
-    expect(toMonthlyCost([{ price: "5000", frequency: "monthly", is_active: false }])).toBe(0);
-  });
-  it("vacío → 0", () => {
-    expect(toMonthlyCost([])).toBe(0);
-    expect(toMonthlyCost(null)).toBe(0);
   });
 });
 

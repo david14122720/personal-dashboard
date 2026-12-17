@@ -410,16 +410,6 @@ export function todayInBogota(now: Date = new Date()): string {
   return bogotaTodayFormatter.format(now);
 }
 
-/** Paid-this-cycle, derived at render time (no effects, no timers): the pay
- * action stamped `last_paid_on` and advanced `next_billing_on` past today.
- * Plain string comparison is exact for `YYYY-MM-DD`. */
-export function isPaidThisCycle(
-  sub: { last_paid_on: string | null; next_billing_on: string | null },
-  today: string,
-): boolean {
-  return sub.last_paid_on != null && sub.next_billing_on != null && sub.next_billing_on > today;
-}
-
 // -- W3: categoría en el tiempo (buckets puros, sin JSX, sin fetch) --
 
 export type TrendPeriod = "day" | "week" | "month" | "year";

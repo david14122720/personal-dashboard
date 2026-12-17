@@ -10,31 +10,9 @@
 
 import useSWR, { type SWRConfiguration } from "swr";
 import { apiDelete, apiGet, apiPatch, apiPost } from "@/lib/api/client";
-import { HISTORY_CATEGORIES_KEY, SUBSCRIPTIONS_KEY } from "@/lib/api/keys";
+import { HISTORY_CATEGORIES_KEY } from "@/lib/api/keys";
 
 const financeConfig: SWRConfiguration = { revalidateOnFocus: false };
-
-export interface SubscriptionWire {
-  id: string;
-  name: string;
-  price: string | number;
-  currency: string;
-  frequency: string;
-  next_billing_on: string | null;
-  is_active: boolean;
-  /** Set by the pay action (`POST /subscriptions/{id}/pay`); absent on older rows. */
-  last_paid_on?: string | null;
-}
-
-/** Canonical `GET /subscriptions?shape=brief`: the dashboard widgets read the
- * same key (`lib/api/keys.ts`), so a view that mounts both fetches once. */
-export function useSubscriptions() {
-  return useSWR<SubscriptionWire[]>(
-    SUBSCRIPTIONS_KEY,
-    () => apiGet<SubscriptionWire[]>("/subscriptions?shape=brief"),
-    financeConfig,
-  );
-}
 
 /** Manual balance write: `PATCH /api/accounts/{id} { balance }`. Amount travels
  * as a decimal string (e.g. `"980000.00"`); never a JSON number. */

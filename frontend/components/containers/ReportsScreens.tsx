@@ -6,7 +6,7 @@ import AppShell from "@/components/layout/AppShell";
 import { t } from "@/lib/i18n";
 import PeriodSelector from "@/components/finance/PeriodSelector";
 import DeckCard, { DeckEmptyState } from "@/components/dashboard/DeckCard";
-import { BalanceIcon, SubscriptionsIcon } from "@/components/dashboard/icons";
+import { BalanceIcon } from "@/components/dashboard/icons";
 import KpiTile from "@/components/ui/KpiTile";
 import { deck } from "@/components/ui/deckStyles";
 import { toEventRange, toPeriodRange, type PeriodSel } from "@/lib/finance/finance";
@@ -18,24 +18,16 @@ import {
   useNetWorth,
   useTasks as useDashboardTasks,
 } from "@/lib/api/dashboard";
-import {
-  useSubscriptions as useFinanceSubscriptions,
-} from "@/lib/api/finance";
 import { GOALS_KEY, HABITS_TODAY_KEY, habitsHistoryKey, useHabitsHistory, useHabitsToday } from "@/lib/api/productivity";
-import { SUBSCRIPTIONS_KEY } from "@/lib/api/keys";
 import { habitStats } from "@/lib/productivity/habitStats";
 import { inRange } from "@/lib/productivity/dateHelpers";
 import { formatMoney, toNumber } from "@/lib/api/money";
-import {
-  toFinanceSnapshot,
-  toMonthlyCost,
-} from "@/lib/dashboard/transforms";
 
 /**
  * S3 reportes: pantalla FE-only. Un `PeriodSelector` gobierna los bloques
  * por período (hábitos, metas, actividad) sobre endpoints existentes en
- * paralelo; el bloque de finanzas es una foto actual (patrimonio + costo
- * mensual de suscripciones) sin ventana de período.
+ * paralelo; el bloque de finanzas es una foto actual (patrimonio) sin ventana
+ * de período.
  * Cero endpoints nuevos y sin exportar archivos. Cada bloque aísla
  * loading/error/empty con retry que revalida solo sus keys.
  *
@@ -115,23 +107,18 @@ function BlockShell({
 }
 
 /**
- * Foto actual de finanzas (S-H): patrimonio + costo mensual de
- * suscripciones. No la gobierna el período elegido;
- * lleva la etiqueta `reports.financeCurrent` para no leerse como
+ * Foto actual de finanzas (S-H): patrimonio neto. No la gobierna el período
+ * elegido; lleva la etiqueta `reports.financeCurrent` para no leerse como
  * "este mes". Ninguna petición toca un endpoint agregado eliminado.
  */
 function FinanceBlock() {
   const { mutate } = useSWRConfig();
   const worth = useNetWorth();
-  const subs = useFinanceSubscriptions();
-  const loading = (!worth.data && !worth.error) || (!subs.data && !subs.error);
-  const error = Boolean(worth.error || subs.error);
+  const loading = !worth.data && !worth.error;
+  const error = Boolean(worth.error);
   const cop = (worth.data?.per_currency ?? []).find((e) => e.currency === "COP") ?? worth.data?.per_currency[0];
-  const snapshot = toFinanceSnapshot({
-    netWorth: cop ? toNumber(cop.net_worth) : 0,
-    monthlySubsCost: toMonthlyCost(subs.data),
-  });
-  const hasData = Boolean(worth.data && subs.data);
+  const netWorth = cop ? toNumber(cop.net_worth) : 0;
+  const hasData = Boolean(worth.data);
   return (
     <BlockShell
       loading={loading}
@@ -139,28 +126,17 @@ function FinanceBlock() {
       empty={!loading && !error && !hasData}
       emptyNode={<DeckEmptyState icon={<EmptyGlyph />} title={t("reports.emptyFinance")} hint={t("reports.emptyFinanceHint")} />}
       onRetry={() =>
-        void mutate(
-          (key) =>
-            typeof key === "string" &&
-            (key === "dashboard/net-worth" ||
-              key === SUBSCRIPTIONS_KEY),
-        )
+        void mutate((key) => typeof key === "string" && key === "dashboard/net-worth")
       }
     >
       <p className={deck.monoMicroLabel}>{t("reports.financeCurrent")}</p>
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+      <div className="grid grid-cols-1 gap-3">
         <KpiTile
           label={t("dashboard.netWorth")}
           icon={<BalanceIcon className="h-3.5 w-3.5" />}
           signal
           glow="hairline"
-          value={formatMoney(snapshot.netWorth)}
-          valueClass={deck.kpiValue}
-        />
-        <KpiTile
-          label={t("finance.subscriptions")}
-          icon={<SubscriptionsIcon className="h-3.5 w-3.5" />}
-          value={formatMoney(snapshot.monthlySubsCost)}
+          value={formatMoney(netWorth)}
           valueClass={deck.kpiValue}
         />
       </div>

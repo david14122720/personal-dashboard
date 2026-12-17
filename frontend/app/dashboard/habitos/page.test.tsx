@@ -217,7 +217,7 @@ function renderPage() {
   );
 }
 
-/** Mirrors the dashboard-home habit widget: subscribes to the shared today key. */
+/** Mirrors the dashboard-home habit widget: reads the shared today key. */
 function TodayProbe() {
   useSWR(HABITS_TODAY_KEY, () => apiGet<unknown[]>("/habits/today"));
   return null;
@@ -687,7 +687,7 @@ describe("habitos dashboard page", () => {
     expect(seenLogDeletes).toHaveLength(0);
   });
 
-  it("revalidates the shared today cache other screens subscribe to", async () => {
+  it("revalidates the shared today cache other screens read", async () => {
     render(
       h(
         SWRConfig,

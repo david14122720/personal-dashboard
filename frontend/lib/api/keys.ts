@@ -5,19 +5,15 @@
  * different keys pay for the same response twice. Each endpoint below owns one
  * key string here; feature modules import it and re-export their historical
  * name as an alias, so callers keep compiling while the cache sees a single
- * entry (`useSubscriptions` in `lib/api/finance.ts` and
- * `lib/api/dashboard.ts`, `useHabitsToday`/`useGoals`/`useEvents` in
- * `lib/api/productivity.ts` and `lib/api/dashboard.ts`).
+ * entry (`useHabitsToday`/`useGoals`/`useEvents` in `lib/api/productivity.ts`
+ * and `lib/api/dashboard.ts`).
  *
  * The strings deliberately keep their original feature prefix: broad prefix
  * invalidation lives in components outside this module and must keep reaching
- * these reads — `components/settings/SubscriptionsSection.tsx` revalidates
+ * these reads — `components/settings/CustomCategoriesSection.tsx` revalidates
  * `finance/*` and `dashboard/*` after a write, and
  * `components/productivity/ProductivityForms.tsx` revalidates `productivity/*`.
  */
-
-/** `GET /subscriptions?shape=brief` — dashboard widgets, finance screen and settings. */
-export const SUBSCRIPTIONS_KEY = "finance/subscriptions";
 
 /** `GET /categories?shape=brief&include_archived=true` — history/read views
  * (movement names, pie, charts, compare) so archived categories keep names. */

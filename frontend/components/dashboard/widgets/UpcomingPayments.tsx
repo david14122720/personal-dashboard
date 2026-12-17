@@ -5,15 +5,15 @@ import DeckCard, { DeckEmptyState } from "@/components/dashboard/DeckCard";
 import { SectionError, SectionSkeleton } from "@/components/dashboard/SectionStates";
 import { VerifiedIcon } from "@/components/dashboard/icons";
 import { deck } from "@/components/ui/deckStyles";
-import { useEvents, useSubscriptions } from "@/lib/api/dashboard";
-import { EVENTS_KEY, SUBSCRIPTIONS_KEY, isEndpointKey } from "@/lib/api/keys";
+import { useEvents } from "@/lib/api/dashboard";
+import { EVENTS_KEY, isEndpointKey } from "@/lib/api/keys";
 import { toUpcomingPayments } from "@/lib/dashboard/transforms";
 import { t } from "@/lib/i18n";
 
 /**
- * «Próximos pagos»: subscriptions and payment-due events inside the 7-day
- * window, in the prototype card chrome with the real `Ocultar bloque` control
- * in its header, its dashed empty state and the footer link.
+ * «Próximos pagos»: payment-due events inside the 7-day window, in the
+ * prototype card chrome with the real `Ocultar bloque` control in its header,
+ * its dashed empty state and the footer link.
  */
 export default function UpcomingPayments({
   action,
@@ -23,10 +23,9 @@ export default function UpcomingPayments({
   action?: React.ReactNode;
   className?: string;
 } = {}) {
-  const subs = useSubscriptions();
   const events = useEvents(null, null);
   const { mutate } = useSWRConfig();
-  const items = toUpcomingPayments(subs.data, events.data).slice(0, 7);
+  const items = toUpcomingPayments(events.data).slice(0, 7);
 
   return (
     <DeckCard
@@ -35,16 +34,12 @@ export default function UpcomingPayments({
       className={className}
       action={action}
     >
-      {subs.isLoading || events.isLoading ? (
+      {events.isLoading ? (
         <SectionSkeleton label={t("common.loading")} />
-      ) : subs.error || events.error ? (
+      ) : events.error ? (
         <SectionError
           message={t("dashboard.loadFailed")}
-          onRetry={() =>
-            void mutate(
-              (key) => isEndpointKey(key, SUBSCRIPTIONS_KEY) || isEndpointKey(key, EVENTS_KEY),
-            )
-          }
+          onRetry={() => void mutate((key) => isEndpointKey(key, EVENTS_KEY))}
         />
       ) : (
         <div className="animate-fade-in motion-reduce:animate-none">

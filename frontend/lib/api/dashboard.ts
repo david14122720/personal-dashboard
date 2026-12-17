@@ -11,7 +11,6 @@ import { apiGet, apiPatch } from "@/lib/api/client";
 import {
   GOALS_KEY,
   HABITS_TODAY_KEY,
-  SUBSCRIPTIONS_KEY,
   eventsKey as canonicalEventsKey,
 } from "@/lib/api/keys";
 
@@ -144,7 +143,6 @@ export function usePreferences() {
 
 /* -- p8-home-pagos PR2: wires + hooks SWR (montos string|number, coercion solo en transforms) -- */
 
-export interface SubscriptionWire { id: string; name: string; price?: string | number | null; is_active?: boolean | null; next_billing_on?: string | null; frequency?: string | null; }
 export interface TaskWire { id: string; title: string; status?: string | null; priority?: string | null; due_date?: string | null; goal_id?: string | null; }
 export interface EventWire { id: string; title: string; kind: string; starts_at: string; ends_at?: string | null; }
 export interface GoalWire { id: string; name?: string | null; progress?: number | null; status?: string | null; }
@@ -152,7 +150,6 @@ export interface GoalWire { id: string; name?: string | null; progress?: number 
 /* Visibility-gated aliases over the canonical keys in `lib/api/keys.ts`:
  * `null` keeps SWR idle when a widget is hidden, and a visible widget now
  * shares the finance/productivity cache entry instead of a second copy. */
-export const subscriptionsKey = (v: boolean): string | null => (v ? SUBSCRIPTIONS_KEY : null);
 export const tasksKey = (view: string | null, v: boolean): string | null => (!v ? null : view ? `dashboard/tasks?view=${view}` : "dashboard/tasks");
 export function eventsKey(from: string | null, to: string | null, v: boolean): string | null {
   return v ? canonicalEventsKey(from, to) : null;
@@ -176,11 +173,6 @@ export function buildNextLayout(cur: DashboardLayout, id: string, visible: boole
   return cur;
 }
 
-/** Canonical `finance/subscriptions`: the finance screen reads the same row set. */
-export function useSubscriptions(v = true) {
-  const key = subscriptionsKey(v);
-  return useSWR<SubscriptionWire[]>(key, () => apiGet<SubscriptionWire[]>("/subscriptions?shape=brief"), config);
-}
 export function useTasks(view: string | null, v = true) {
   const key = tasksKey(view, v);
   return useSWR<TaskWire[]>(key, () => apiGet<TaskWire[]>(view ? `/tasks?view=${view}&shape=brief` : "/tasks?shape=brief"), config);

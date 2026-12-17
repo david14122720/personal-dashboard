@@ -1,10 +1,10 @@
 /**
  * T8/S8 — one canonical SWR key per endpoint.
  *
- * `GET /subscriptions?shape=brief`, `GET /habits/today`, `GET /events?shape=brief`
- * and `GET /goals?shape=brief` were each fetched under two keys (a `dashboard/*`
- * one and a `finance/*`/`productivity/*` one). SWR dedupes requests by key, so a
- * view that mounted both consumers paid twice for identical data.
+ * `GET /habits/today`, `GET /events?shape=brief` and `GET /goals?shape=brief`
+ * were each fetched under two keys (a `dashboard/*` one and a
+ * `productivity/*` one). SWR dedupes requests by key, so a view that mounted
+ * both consumers paid twice for identical data.
  *
  * These tests pin the observable contract:
  *  - with the dashboard widgets and the productivity reads mounted together
@@ -22,8 +22,7 @@ import GoalProgress from "@/components/dashboard/widgets/GoalProgress";
 import TodayHabits from "@/components/dashboard/widgets/TodayHabits";
 import UpcomingEvents from "@/components/dashboard/widgets/UpcomingEvents";
 import UpcomingPayments from "@/components/dashboard/widgets/UpcomingPayments";
-import UpcomingSubs from "@/components/dashboard/widgets/UpcomingSubs";
-import { EVENTS_KEY, SUBSCRIPTIONS_KEY, isEndpointKey } from "@/lib/api/keys";
+import { EVENTS_KEY, isEndpointKey } from "@/lib/api/keys";
 import * as dashboardKeys from "@/lib/api/dashboard";
 import * as productivityKeys from "@/lib/api/productivity";
 
@@ -33,13 +32,9 @@ const FROM = "2026-09-01T00:00:00Z";
 const TO = "2026-09-08T00:00:00Z";
 
 /** One counter per endpoint: an extra entry is an extra network round-trip. */
-const hits = { subscriptions: 0, habitsToday: 0, events: 0, goals: 0 };
+const hits = { habitsToday: 0, events: 0, goals: 0 };
 
 const server = setupServer(
-  http.get("http://test.local/api/subscriptions", () => {
-    hits.subscriptions += 1;
-    return HttpResponse.json([]);
-  }),
   http.get("http://test.local/api/habits/today", () => {
     hits.habitsToday += 1;
     return HttpResponse.json([]);
@@ -59,7 +54,6 @@ const server = setupServer(
 beforeAll(() => server.listen());
 afterEach(() => {
   server.resetHandlers();
-  hits.subscriptions = 0;
   hits.habitsToday = 0;
   hits.events = 0;
   hits.goals = 0;
@@ -81,7 +75,6 @@ describe("one canonical key per endpoint", () => {
     render(
       <SWRConfig value={{ provider: () => new Map() }}>
         <UpcomingPayments />
-        <UpcomingSubs />
         <TodayHabits />
         <GoalProgress />
         <ProductivityProbes />
@@ -90,7 +83,6 @@ describe("one canonical key per endpoint", () => {
 
     // Every read has to actually reach the network before the count is pinned.
     await waitFor(() => {
-      expect(hits.subscriptions).toBeGreaterThan(0);
       expect(hits.habitsToday).toBeGreaterThan(0);
       expect(hits.events).toBeGreaterThan(0);
       expect(hits.goals).toBeGreaterThan(0);
@@ -98,12 +90,7 @@ describe("one canonical key per endpoint", () => {
     // The productivity side answered too (empty lists), so its mounts happened.
     await screen.findByText("0:0:0");
 
-    expect(hits).toEqual({ subscriptions: 1, habitsToday: 1, events: 1, goals: 1 });
-  });
-
-  it("agrees on the subscriptions key", () => {
-    expect(dashboardKeys.subscriptionsKey(true)).toBe("finance/subscriptions");
-    expect(dashboardKeys.subscriptionsKey(false)).toBeNull();
+    expect(hits).toEqual({ habitsToday: 1, events: 1, goals: 1 });
   });
 
   it("agrees on the habits-today key", () => {
@@ -130,10 +117,10 @@ describe("one canonical key per endpoint", () => {
     // A shared prefix is not the same endpoint, and the old dashboard key is gone.
     expect(isEndpointKey(`${EVENTS_KEY}-archive`, EVENTS_KEY)).toBe(false);
     expect(isEndpointKey("dashboard/events", EVENTS_KEY)).toBe(false);
-    expect(isEndpointKey(null, SUBSCRIPTIONS_KEY)).toBe(false);
+    expect(isEndpointKey(null, EVENTS_KEY)).toBe(false);
   });
 
-  it("still retries the shared read the widget subscribes to", async () => {
+  it("still retries the shared read the widget listens to", async () => {
     let calls = 0;
     server.use(
       http.get("http://test.local/api/events", () => {

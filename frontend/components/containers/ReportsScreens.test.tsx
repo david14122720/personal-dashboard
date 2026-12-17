@@ -15,11 +15,6 @@ const server = setupServer(
       per_currency: [{ currency: "COP", assets: "5000000.00", debts: "1000000.00", net_worth: "4000000.00" }],
     });
   }),
-  http.get("http://test.local/api/subscriptions", () => {
-    return HttpResponse.json([
-      { id: "s1", name: "Music", price: "12000.00", currency: "COP", frequency: "monthly", next_billing_on: null, is_active: true },
-    ]);
-  }),
   http.get("http://test.local/api/debts", () => {
     return HttpResponse.json([
       { id: "d1", name: "Loan", creditor: "Bank", original_amount: "500.00", pending_amount: "320.00", currency: "COP", status: "active", due_date: null },
@@ -75,7 +70,7 @@ describe("ReportsScreens S3b snapshot", () => {
     const financeRegion = await screen.findByRole("region", { name: "Finanzas actuales" });
     expect(within(financeRegion).getByText("Valor actual")).toBeInTheDocument();
     expect(within(financeRegion).getByText("Patrimonio neto")).toBeInTheDocument();
-    expect(within(financeRegion).getByText("Suscripciones")).toBeInTheDocument();
+    expect(within(financeRegion).getAllByRole("article")).toHaveLength(1);
     expect(within(financeRegion).queryByText("Deudas")).not.toBeInTheDocument();
     // No flow figures survive.
     expect(within(financeRegion).queryByText("Ingreso")).not.toBeInTheDocument();
@@ -136,9 +131,9 @@ describe("ReportsScreens S3b snapshot", () => {
     expect(screen.getByRole("region", { name: "Período" })).toBeInTheDocument();
   });
 
-  it("subscriptions caídas aíslan el error solo en el bloque finanzas", async () => {
+  it("net-worth caído aísla el error solo en el bloque finanzas", async () => {
     server.use(
-      http.get("http://test.local/api/subscriptions", () => {
+      http.get("http://test.local/api/net-worth", () => {
         return HttpResponse.json({ message: "caído" }, { status: 500 });
       }),
     );

@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import type { MovementWire } from "@/lib/api/finance";
 import {
   formatMovementDate,
-  isPaidThisCycle,
   toCategoryMovementTotals,
   toMovementRows,
   toTotalBalance,
@@ -248,27 +247,5 @@ describe("todayInBogota", () => {
 
   it("matches the YYYY-MM-DD shape", () => {
     expect(todayInBogota()).toMatch(/^\d{4}-\d{2}-\d{2}$/);
-  });
-});
-
-describe("isPaidThisCycle", () => {
-  const today = "2026-09-24";
-
-  it("is true when stamped and the due date is still ahead", () => {
-    expect(
-      isPaidThisCycle({ last_paid_on: "2026-09-24", next_billing_on: "2026-10-15" }, today),
-    ).toBe(true);
-  });
-
-  it("is false without a stamp, without a due date, or once due arrives", () => {
-    expect(
-      isPaidThisCycle({ last_paid_on: null, next_billing_on: "2026-10-15" }, today),
-    ).toBe(false);
-    expect(
-      isPaidThisCycle({ last_paid_on: "2026-09-24", next_billing_on: null }, today),
-    ).toBe(false);
-    expect(
-      isPaidThisCycle({ last_paid_on: "2026-08-24", next_billing_on: "2026-09-24" }, today),
-    ).toBe(false);
   });
 });

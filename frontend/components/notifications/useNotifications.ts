@@ -1,6 +1,6 @@
 "use client";
 import { useCallback, useSyncExternalStore } from "react";
-import { isWidgetVisible, resolveDashboardLayout, useEvents, usePreferences, useSubscriptions, useTasks, type NotificationItem } from "@/lib/api/dashboard";
+import { isWidgetVisible, resolveDashboardLayout, useEvents, usePreferences, useTasks, type NotificationItem } from "@/lib/api/dashboard";
 import { toNotificationCount, toNotificationItems, toOverdueItems, toUpcomingPayments } from "@/lib/dashboard/transforms";
 
 export const MUTED_KEY = "p8-notif-muted";
@@ -22,7 +22,7 @@ function parseMuted(raw: string | null): MutedMap {
  * the full one in the top bar). Each `useNotifications()` call used to own a
  * private `useState`, so muting in one left the other's badge stale until a
  * reload — visible when resizing across 768px. The external store below is the
- * single source of truth: every instance subscribes, a mute notifies them all,
+ * single source of truth: every instance listens, a mute notifies them all,
  * and the snapshot is re-read from storage so an external write (a test
  * clearing storage) is never cached against. While the raw value is unchanged
  * the snapshot identity is stable, which is what `useSyncExternalStore`
@@ -45,7 +45,7 @@ function mutedSnapshot(): MutedMap {
 
 function mutedServerSnapshot(): MutedMap { return EMPTY_MUTED; }
 
-function subscribeMuted(listener: () => void): () => void {
+function registerMutedListener(listener: () => void): () => void {
   mutedListeners.add(listener);
   return () => { mutedListeners.delete(listener); };
 }
@@ -57,31 +57,27 @@ function persistMuted(next: MutedMap): void {
 
 const overdueVisible = (layout: ReturnType<typeof resolveDashboardLayout>, i: NotificationItem) =>
   i.kind === "task" ? isWidgetVisible(layout, "pending-tasks") : isWidgetVisible(layout, "upcoming-events");
-// The removed active-subscriptions widget MUST NOT gate notifications:
-// subscription items follow the surviving upcoming-payments widget only.
-const upcomingVisible = (layout: ReturnType<typeof resolveDashboardLayout>, i: NotificationItem) => {
-  if (!isWidgetVisible(layout, "upcoming-payments")) return false;
-  return i.kind === "subscription" ? true : isWidgetVisible(layout, "upcoming-events");
-};
+// Upcoming payment-due events follow the payments widget (their card) and the
+// events widget (their source list).
+const upcomingVisible = (layout: ReturnType<typeof resolveDashboardLayout>) =>
+  isWidgetVisible(layout, "upcoming-payments") && isWidgetVisible(layout, "upcoming-events");
 /** Deriva avisos de hooks S3, cero endpoints nuevos. Vencidas + 7d − muteados − ocultos. SSR-safe. */
 export function useNotifications(now: Date = new Date()) {
   const prefs = usePreferences();
   const layout = resolveDashboardLayout(prefs.data);
-  const subsOn = isWidgetVisible(layout, "upcoming-payments");
   const tasksOn = isWidgetVisible(layout, "pending-tasks");
   const eventsOn = isWidgetVisible(layout, "upcoming-events") || isWidgetVisible(layout, "upcoming-payments");
-  const subs = useSubscriptions(subsOn);
   const tasks = useTasks("overdue", tasksOn);
   const events = useEvents(null, null, eventsOn);
   // Shared across every bell instance (JD item 8): one muted set, one badge.
-  const muted = useSyncExternalStore(subscribeMuted, mutedSnapshot, mutedServerSnapshot);
+  const muted = useSyncExternalStore(registerMutedListener, mutedSnapshot, mutedServerSnapshot);
   const toggleMute = useCallback((id: string) => {
     const next = { ...mutedSnapshot() };
     if (next[id]) delete next[id]; else next[id] = true;
     persistMuted(next);
   }, []);
   const overdue = toOverdueItems(tasks.data, events.data, now).filter((i) => overdueVisible(layout, i));
-  const upcoming = toUpcomingPayments(subs.data, events.data, now).filter((i) => upcomingVisible(layout, i));
+  const upcoming = toUpcomingPayments(events.data, now).filter(() => upcomingVisible(layout));
   const items = toNotificationItems(overdue, upcoming);
   return { overdue, upcoming, items, count: toNotificationCount(items, muted, null), muted, toggleMute };
 }

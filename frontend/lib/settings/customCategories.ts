@@ -7,9 +7,8 @@
  * create/delete endpoint, so user-defined categories live in localStorage
  * under `pd-custom-categories` as a versioned envelope
  * `{ v: 2, categories: [{ id, name }] }`. Customs stay localStorage-only:
- * their ids are unknown to the API, so the movement and subscription
- * selects (which persist `category_id`) never list them — the section copy
- * says so honestly.
+ * their ids are unknown to the API, so the movement selects (which persist
+ * `category_id`) never list them — the section copy says so honestly.
  */
 
 export interface CustomCategory {

@@ -16,7 +16,6 @@ import PendingTasks from "@/components/dashboard/widgets/PendingTasks";
 import TodayHabits from "@/components/dashboard/widgets/TodayHabits";
 import UpcomingEvents from "@/components/dashboard/widgets/UpcomingEvents";
 import UpcomingPayments from "@/components/dashboard/widgets/UpcomingPayments";
-import UpcomingSubs from "@/components/dashboard/widgets/UpcomingSubs";
 import {
   buildNextLayout,
   isWidgetVisible,
@@ -30,16 +29,12 @@ import {
 import {
   useHistoryCategories,
   useMovementsSummary,
-  useSubscriptions as useFinanceSubscriptions,
 } from "@/lib/api/finance";
-import { SUBSCRIPTIONS_KEY } from "@/lib/api/keys";
 import { formatMoney } from "@/lib/api/money";
 import { t } from "@/lib/i18n";
-import { toMonthlyCost } from "@/lib/dashboard/transforms";
 import {
   currentPeriodRange,
   formatMovementDate,
-  isPaidThisCycle,
   toAccountCards,
   toSummaryExpenseSlices,
   toSummaryExpenseTotal,
@@ -52,10 +47,10 @@ import {
  * happens at the boundary; `components/ui/*` stay pure. The cycle KPI reads the
  * server summary for the current month (`GET /movements/summary`, S1) and joins
  * its category ids to the `finance/categories-history` read; the other tiles keep their
- * `finance/*` and `dashboard/*` keys (accounts, preferences, subscriptions,
- * habits). No write path. The two movement chart sections keep their lazily
- * mounted panels, and the app-only widgets (tareas, eventos, metas,
- * personalizar) stay below the design's six cards so nothing was removed.
+ * `dashboard/*` keys (accounts, preferences). No write path. The two movement
+ * chart sections keep their lazily mounted panels, and the app-only widgets
+ * (tareas, eventos, metas, personalizar) stay below the design's cards so
+ * nothing was removed.
  */
 
 /** Honest sub-header pill: it only claims live sync when every page read
@@ -67,15 +62,13 @@ import {
  * the KPI row and the two chart panels never read it. They are memoized on the
  * values they receive, so a toggle no longer re-renders them while a real read
  * still does. The KPI row takes flat primitives because `DashboardKpis` needs
- * four nested objects: building them here would defeat the shallow comparison,
+ * three nested objects: building them here would defeat the shallow comparison,
  * so they are built inside the memoized row instead.
  */
 const DashboardKpiRow = memo(function DashboardKpiRow({
   currency,
   accountCount,
   accountsFooter,
-  subsDisplay,
-  subsFooter,
   balanceDisplay,
   balanceFooter,
   cycleDisplay,
@@ -85,8 +78,6 @@ const DashboardKpiRow = memo(function DashboardKpiRow({
   currency: string;
   accountCount: number;
   accountsFooter: string;
-  subsDisplay: string;
-  subsFooter: string;
   balanceDisplay: string;
   balanceFooter: string;
   cycleDisplay: string;
@@ -100,7 +91,6 @@ const DashboardKpiRow = memo(function DashboardKpiRow({
         unit: t("dashboard.kpiAccountsUnit"),
         footer: accountsFooter,
       }}
-      subscriptions={{ display: subsDisplay, currency, footer: subsFooter }}
       balance={{ display: balanceDisplay, footer: balanceFooter }}
       cycleSpend={{ display: cycleDisplay, currency, footer: cycleFooter, tone: cycleTone }}
     />
@@ -121,8 +111,6 @@ export default function DashboardHome() {
 
   const accounts = useAccounts();
   const prefs = usePreferences();
-  // KPI-only finance reads (same SWR keys as the chart sections below).
-  const financeSubs = useFinanceSubscriptions();
   // Current-cycle aggregate only: the server summary applies the single-currency
   // rule and excludes transfers from the sums, so the tile never aggregates the
   // whole ledger in the browser (S1). The ledger reads stay in the widgets.
@@ -139,19 +127,15 @@ export default function DashboardHome() {
     void updateLayout(next);
   };
   /** Every read whose failure puts the KPI row in its error state:
-   * `useAccounts` (`dashboard/accounts`), `usePreferences` (`dashboard/me`)
-   * and `useSubscriptions` (`finance/subscriptions`). The row's `Reintentar`
-   * revalidates exactly these — a prefix walk over `dashboard/` would be a
-   * no-op for a failed subscriptions read (JD item 6). */
+   * `useAccounts` (`dashboard/accounts`) and `usePreferences` (`dashboard/me`).
+   * The row's `Reintentar` revalidates exactly these. */
   const retryKpiRow = () => {
     void mutate("dashboard/accounts");
     void mutate(ME_KEY);
-    void mutate(SUBSCRIPTIONS_KEY);
   };
 
-
-  const kpiLoading = Boolean(accounts.isLoading || financeSubs.isLoading || prefs.isLoading);
-  const kpiError = Boolean(accounts.error || financeSubs.error || prefs.error);
+  const kpiLoading = Boolean(accounts.isLoading || prefs.isLoading);
+  const kpiError = Boolean(accounts.error || prefs.error);
 
   const locale = prefs.data?.preferences.locale ?? "es-CO";
   const currency = prefs.data?.preferences.currency_code ?? "COP";
@@ -170,35 +154,6 @@ export default function DashboardHome() {
         : `${accountNames.slice(0, 3).join(", ")} ${t("dashboard.kpiAccountsMore", {
             n: accountNames.length - 3,
           })}`;
-
-  // Same-currency rule as Finanzas: `toMonthlyCost` applies frequency factors
-  // only and performs no currency conversion, so a foreign-currency
-  // subscription would silently mix currencies into one total. Exclude it and
-  // state the exclusion (never convert).
-  const subsInCurrency = (financeSubs.data ?? []).filter((sub) => sub.currency === currency);
-  const excludedSubs = (financeSubs.data ?? []).length - subsInCurrency.length;
-  const monthlyCost = toMonthlyCost(subsInCurrency);
-  const today = todayInBogota();
-  const pendingCharges = (financeSubs.data ?? []).filter(
-    (sub) =>
-      sub.is_active === true &&
-      sub.next_billing_on !== null &&
-      sub.next_billing_on !== undefined &&
-      !isPaidThisCycle(
-        { last_paid_on: sub.last_paid_on ?? null, next_billing_on: sub.next_billing_on },
-        today,
-      ),
-  ).length;
-  const subsPendingCopy =
-    pendingCharges === 0
-      ? t("dashboard.kpiSubsNone")
-      : pendingCharges === 1
-        ? t("dashboard.kpiSubsPendingOne")
-        : t("dashboard.kpiSubsPending", { n: pendingCharges });
-  const subsFooter =
-    excludedSubs > 0
-      ? `${subsPendingCopy} · ${t("dashboard.kpiBalanceExcluded", { n: excludedSubs })}`
-      : subsPendingCopy;
 
   const accountCards = toAccountCards(accounts.data);
   const totalBalance = toTotalBalance(accountCards, currency);
@@ -252,7 +207,6 @@ export default function DashboardHome() {
   // read still changes at least one of them.
   const accountCount = accountsList.length;
   const balanceDisplay = fmt(totalBalance);
-  const subsDisplay = fmt(monthlyCost);
   const cycleDisplay = cycleTone === "error" || cycleTone === "loading" ? "—" : fmt(cycleSpend);
 
   return (
@@ -291,8 +245,6 @@ export default function DashboardHome() {
           currency={currency}
           accountCount={accountCount}
           accountsFooter={accountsFooter}
-          subsDisplay={subsDisplay}
-          subsFooter={subsFooter}
           balanceDisplay={balanceDisplay}
           balanceFooter={balanceFooter}
           cycleDisplay={cycleDisplay}
@@ -302,9 +254,9 @@ export default function DashboardHome() {
       )}
 
       {/* Design order (dashboard-mobile.html): chart, donut, movements, habits,
-          subscriptions, payments. The column wrappers become `display:contents`
-          below `lg`, so the `order-*` classes of each card drive that single
-          stack; from `lg` the wrappers are the two independent 7/5 columns. */}
+          payments. The column wrappers become `display:contents` below `lg`,
+          so the `order-*` classes of each card drive that single stack; from
+          `lg` the wrappers are the two independent 7/5 columns. */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-12 lg:items-start lg:gap-6">
         <div className="max-lg:contents lg:col-span-7 lg:space-y-6">
           <MemoTotalTrendSection className="order-1" />
@@ -313,10 +265,9 @@ export default function DashboardHome() {
         </div>
         <div className="max-lg:contents lg:col-span-5 lg:space-y-6">
           <MemoExpensePieSection className="order-2" />
-          <UpcomingSubs className="order-5" />
           {visible("upcoming-payments") ? (
             <UpcomingPayments
-              className="order-6"
+              className="order-5"
               action={
                 <WidgetToggle
                   id="upcoming-payments"
@@ -330,7 +281,7 @@ export default function DashboardHome() {
       </div>
 
       {/* App-only widgets the design does not have. They keep their real
-          visibility switches and are grouped below the design's six cards. */}
+          visibility switches and are grouped below the design's cards. */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         {visible("pending-tasks") ? (
           <DeckCard
