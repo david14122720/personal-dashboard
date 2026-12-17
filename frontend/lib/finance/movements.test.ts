@@ -35,6 +35,7 @@ function account(overrides: Partial<AccountCardView> & { id: string }): AccountC
     name: overrides.id,
     currency: "COP",
     balance: 0,
+    isSavings: false,
     ...overrides,
   };
 }

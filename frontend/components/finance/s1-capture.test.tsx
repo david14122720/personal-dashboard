@@ -84,6 +84,7 @@ const account: AccountCardView = {
   name: "Ahorros",
   currency: "COP",
   balance: 1500000,
+  isSavings: false,
 };
 
 describe("S1 api helpers (saldos manuales, sin UUIDs visibles)", () => {

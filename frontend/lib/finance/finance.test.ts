@@ -8,6 +8,7 @@ import {
   formatMovementDate,
   normalizeManualAmount,
   toAccountCards,
+  toAvailableBalance,
   toAccountTrend,
   toCategoryMovementTotals,
   toCategoryTrend,
@@ -35,8 +36,8 @@ describe("finance transforms", () => {
       { id: "a2", name: "Bolsillo", currency: "USD", balance: 20 },
     ]);
     expect(rows).toEqual([
-      { id: "a1", name: "Principal", currency: "COP", balance: 1500000 },
-      { id: "a2", name: "Bolsillo", currency: "USD", balance: 20 },
+      { id: "a1", name: "Principal", currency: "COP", balance: 1500000, isSavings: false },
+      { id: "a2", name: "Bolsillo", currency: "USD", balance: 20, isSavings: false },
     ]);
     // W1: no type and no card metric survives on the view model.
     for (const removed of [
@@ -52,6 +53,39 @@ describe("finance transforms", () => {
     }
   });
 
+  it("marks preferred accounts as savings and ignores unknown ids", () => {
+    const rows = toAccountCards(
+      [
+        { id: "a1", name: "Principal", currency: "COP", balance: "100.00" },
+        { id: "a2", name: "Ahorros", currency: "COP", balance: "50.00" },
+      ],
+      ["a2", "ghost"],
+    );
+    expect(rows.map((row) => row.isSavings)).toEqual([false, true]);
+    expect(toAccountCards(rows).map((row) => row.isSavings)).toEqual([false, false]);
+  });
+
+});
+
+describe("toAvailableBalance", () => {
+  const cards = [
+    { id: "a1", name: "Principal", currency: "COP", balance: 100000, isSavings: false },
+    { id: "a2", name: "Ahorros", currency: "COP", balance: 50000, isSavings: true },
+    { id: "a3", name: "Nómina", currency: "COP", balance: -500, isSavings: false },
+    { id: "a4", name: "Dólares", currency: "USD", balance: 999, isSavings: false },
+    { id: "a5", name: "Ahorros USD", currency: "USD", balance: 500, isSavings: true },
+  ];
+
+  it("sums same-currency non-savings balances without converting", () => {
+    expect(toAvailableBalance(cards, "COP")).toBe(99500);
+    expect(toAvailableBalance(cards, "USD")).toBe(999);
+    expect(toAvailableBalance(cards, "EUR")).toBe(0);
+  });
+
+  it("returns 0 for nullish input and when every account is savings", () => {
+    expect(toAvailableBalance(null, "COP")).toBe(0);
+    expect(toAvailableBalance([cards[1]], "COP")).toBe(0);
+  });
 });
 
 // -- PR-3 S6 puros: toPeriodRange survives for the reports PeriodSelector --

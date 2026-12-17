@@ -75,6 +75,8 @@ export interface PreferencesWire {
   locale: string;
   timezone?: string | null;
   dashboard_layout?: DashboardLayout | null;
+  /** Accounts the owner marked as savings (UUIDs of owned accounts). */
+  savings_account_ids?: string[];
 }
 
 /** Cache key for `GET /me`. Exported so the session gate and the preferences
@@ -94,7 +96,8 @@ export interface MeWire {
 
 /** Exact envelope for `PATCH /me/preferences` (`deny_unknown_fields` → 422 otherwise). */
 export interface PatchPreferencesBody {
-  dashboard_layout: DashboardLayout;
+  dashboard_layout?: DashboardLayout;
+  savings_account_ids?: string[];
 }
 
 const config: SWRConfiguration = { revalidateOnFocus: false };
@@ -189,6 +192,13 @@ export function useGoals(v = true) {
   const key = goalsKey(v);
   return useSWR<GoalWire[]>(key, () => apiGet<GoalWire[]>("/goals?shape=brief"), config);
 }
+/** Replace the savings-account selection (`PATCH /me/preferences { savings_account_ids }`). */
+export function patchSavingsAccounts(ids: string[]): Promise<PreferencesWire> {
+  return apiPatch<PreferencesWire>("/me/preferences", {
+    savings_account_ids: ids,
+  } satisfies PatchPreferencesBody);
+}
+
 /** Optimistic `PATCH /me/preferences { dashboard_layout }` with rollback on 422. */
 export function useUpdateLayout() {
   const { mutate } = useSWRConfig();

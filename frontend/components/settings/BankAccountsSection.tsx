@@ -6,7 +6,12 @@ import DeckCard, { DeckEmptyState } from "@/components/dashboard/DeckCard";
 import { AccountsIcon } from "@/components/dashboard/icons";
 import { deck } from "@/components/ui/deckStyles";
 import { t } from "@/lib/i18n";
-import { useAccounts } from "@/lib/api/dashboard";
+import {
+  ME_KEY,
+  patchSavingsAccounts,
+  useAccounts,
+  usePreferences,
+} from "@/lib/api/dashboard";
 import { ApiError } from "@/lib/api/client";
 import { createBankAccount, deleteAccount } from "@/lib/api/finance";
 
@@ -20,16 +25,33 @@ import { createBankAccount, deleteAccount } from "@/lib/api/finance";
 export default function BankAccountsSection() {
   const { mutate } = useSWRConfig();
   const accounts = useAccounts();
+  const prefs = usePreferences();
   const [name, setName] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
+  const [savingsPending, setSavingsPending] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
   const list = accounts.data ?? [];
+  const rawSavingsIds = prefs.data?.preferences?.savings_account_ids;
+  const preferredSavingsIds = Array.isArray(rawSavingsIds) ? rawSavingsIds : [];
+  const listedIds = new Set(list.map((row) => row.id));
+  // Intersect with the currently listed accounts: stale ids never paint a row
+  // and never ride along in the next PATCH body.
+  const savingsIds = Array.from(
+    new Set(preferredSavingsIds.filter((id) => listedIds.has(id))),
+  );
+  const savingsSet = new Set(savingsIds);
 
-  async function revalidate(): Promise<void> {
-    setError(null);
-    await mutate((key) => typeof key === "string" && key.startsWith("dashboard/"));
+  async function revalidate(
+    { includeMe = true, clearError = true }: { includeMe?: boolean; clearError?: boolean } = {},
+  ): Promise<void> {
+    if (clearError) setError(null);
+    await mutate((key) =>
+      typeof key === "string" &&
+      key.startsWith("dashboard/") &&
+      (includeMe || key !== ME_KEY),
+    );
     await mutate((key) => typeof key === "string" && key.startsWith("finance/"));
   }
 
@@ -52,18 +74,53 @@ export default function BankAccountsSection() {
     }
   }
 
+  async function handleToggleSavings(id: string): Promise<void> {
+    if (savingsPending) return;
+    setError(null);
+    const next = savingsIds.includes(id)
+      ? savingsIds.filter((savingsId) => savingsId !== id)
+      : [...savingsIds, id];
+    setSavingsPending(true);
+    try {
+      await patchSavingsAccounts(next);
+      await mutate(ME_KEY);
+    } catch {
+      setError(t("settings.savingsSaveFailed"));
+    } finally {
+      setSavingsPending(false);
+    }
+  }
+
   async function handleDelete(id: string, accountName: string): Promise<void> {
     if (!window.confirm(t("settings.confirmDeleteAccount", { name: accountName }))) return;
     setDeletingId(id);
     setError(null);
+    const wasSavings = savingsSet.has(id);
+    const remainingSavingsIds = savingsIds.filter((savingsId) => savingsId !== id);
     try {
-      await deleteAccount(id);
-      await revalidate();
-    } catch (err) {
-      // 409: the account owns movements and stays listed with its balance.
-      setError(err instanceof ApiError && err.status === 409
-        ? t("finance.accountDeleteBlocked")
-        : t("finance.deleteFailed"));
+      try {
+        await deleteAccount(id);
+      } catch (err) {
+        // 409: the account owns movements and stays listed with its balance.
+        setError(err instanceof ApiError && err.status === 409
+          ? t("finance.accountDeleteBlocked")
+          : t("finance.deleteFailed"));
+        return;
+      }
+      let savingsError: string | null = null;
+      if (wasSavings) {
+        try {
+          await patchSavingsAccounts(remainingSavingsIds);
+          await mutate(ME_KEY);
+        } catch {
+          savingsError = t("settings.savingsSaveFailed");
+        }
+      }
+      await revalidate({
+        includeMe: !wasSavings || savingsError !== null,
+        clearError: false,
+      });
+      if (savingsError) setError(savingsError);
     } finally {
       setDeletingId(null);
     }
@@ -111,25 +168,50 @@ export default function BankAccountsSection() {
           />
         ) : (
           <ul className="flex flex-col gap-2">
-            {list.map((row) => (
-              <li
-                key={row.id}
-                className={deck.listRow}
-              >
-                <p className="truncate text-sm text-instrument">{row.name}</p>
-                <div className="flex shrink-0 flex-wrap gap-2 sm:justify-end">
-                  <button
-                    type="button"
-                    disabled={deletingId === row.id}
-                    onClick={() => void handleDelete(row.id, row.name)}
-                    aria-label={`${t("settings.delete")}: ${row.name}`}
-                    className={deck.dangerAction}
-                  >
-                    {t("settings.delete")}
-                  </button>
-                </div>
-              </li>
-            ))}
+            {list.map((row) => {
+              const isSavings = savingsSet.has(row.id);
+              const toggleLabel = isSavings
+                ? t("settings.unmarkAsSavings")
+                : t("settings.markAsSavings");
+              return (
+                <li
+                  key={row.id}
+                  className={`${deck.listRow} ${isSavings ? "border-alert/60 bg-alert/10 hover:border-alert/60" : ""}`}
+                >
+                  <div className="flex min-w-0 flex-wrap items-center gap-2">
+                    <p className="truncate text-sm text-instrument">{row.name}</p>
+                    {isSavings ? (
+                      <span className="inline-flex items-center rounded-full border border-alert/60 bg-alert/10 px-2 py-0.5 font-mono text-[10px] font-bold uppercase tracking-[0.08em] text-alert-soft">
+                        {t("settings.savingsBadge")}
+                      </span>
+                    ) : null}
+                  </div>
+                  <div className="flex shrink-0 flex-wrap gap-2 sm:justify-end">
+                    <button
+                      type="button"
+                      disabled={savingsPending || deletingId !== null}
+                      aria-pressed={isSavings}
+                      aria-label={`${toggleLabel}: ${row.name}`}
+                      onClick={() => void handleToggleSavings(row.id)}
+                      className={isSavings
+                        ? "inline-flex min-h-11 items-center justify-center gap-2 rounded-lg border border-alert/60 bg-alert/10 px-3 text-xs font-semibold text-alert-soft transition-colors hover:border-alert focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-alert disabled:cursor-not-allowed disabled:opacity-50"
+                        : deck.headerAction}
+                    >
+                      {toggleLabel}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingsPending || deletingId === row.id}
+                      onClick={() => void handleDelete(row.id, row.name)}
+                      aria-label={`${t("settings.delete")}: ${row.name}`}
+                      className={deck.dangerAction}
+                    >
+                      {t("settings.delete")}
+                    </button>
+                  </div>
+                </li>
+              );
+            })}
           </ul>
         )}
       </div>

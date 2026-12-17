@@ -23,17 +23,26 @@ export interface AccountCardView {
   name: string;
   currency: string;
   balance: number;
+  /** `true` when the owner marked this account as savings. */
+  isSavings: boolean;
 }
 
 /** Coerce account payloads to the type-free view model (W1: no card branch,
- * no card metric). The name stays for review focus; renaming is a non-goal. */
-export function toAccountCards(rows: AccountWire[] | null | undefined): AccountCardView[] {
+ * no card metric). The name stays for review focus; renaming is a non-goal.
+ * `savingsIds` marks matching accounts as savings (none when omitted); stale
+ * ids that match no row simply paint nothing. */
+export function toAccountCards(
+  rows: AccountWire[] | null | undefined,
+  savingsIds?: readonly string[] | null,
+): AccountCardView[] {
   if (!rows) return [];
+  const savings = new Set(savingsIds ?? []);
   return rows.map((row) => ({
     id: row.id,
     name: row.name,
     currency: row.currency,
     balance: toNumber(row.balance),
+    isSavings: savings.has(row.id),
   }));
 }
 
@@ -389,6 +398,22 @@ export function toTotalBalance(
   let total = 0;
   for (const account of accounts ?? []) {
     if (account.currency !== currency) continue;
+    total += account.balance;
+  }
+  return total;
+}
+
+/** Available balance: Σ `accounts.balance` over same-currency non-savings
+ * accounts only. Same single-currency rule as `toTotalBalance`: foreign-currency
+ * accounts are excluded, never converted. */
+export function toAvailableBalance(
+  accounts: AccountCardView[] | null | undefined,
+  currency: string,
+): number {
+  let total = 0;
+  for (const account of accounts ?? []) {
+    if (account.currency !== currency) continue;
+    if (account.isSavings) continue;
     total += account.balance;
   }
   return total;
