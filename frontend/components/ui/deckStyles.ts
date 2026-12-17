@@ -148,9 +148,19 @@ export const deck = {
   /** Account tile (`finanzas-desktop.html` grid matrix cell). */
   accountTile:
     "flex h-full flex-col justify-between gap-3 rounded-xl border border-hair bg-card p-3.5 shadow-sm transition-colors hover:border-hair-strong",
+  /** Savings account tile: alert-tone variant of `accountTile` with no
+   * conflicting hair/card color classes, so the red highlight always wins. */
+  accountTileSavings:
+    "flex h-full flex-col justify-between gap-3 rounded-xl border border-alert/60 bg-alert/10 p-3.5 shadow-sm transition-colors hover:border-alert",
   /** Initials avatar of an account tile (never an icon: the wire has no type). */
   accountAvatar:
     "flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-sky-500/20 bg-sky-500/10 font-mono text-[11px] font-bold tracking-tight text-sky-300",
+  /** Savings initials avatar (alert palette counterpart of `accountAvatar`). */
+  accountAvatarSavings:
+    "flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-alert/60 bg-alert/10 font-mono text-[11px] font-bold tracking-tight text-alert-soft",
+  /** Visible «Ahorros» badge on a savings account tile. */
+  accountSavingsBadge:
+    "inline-flex shrink-0 items-center rounded-full border border-alert/60 bg-alert/10 px-2 py-0.5 font-mono text-[10px] font-bold uppercase tracking-[0.08em] text-alert-soft",
   /** Account tile caption line (`text-label-caps text-outline uppercase`). */
   accountCaption: "text-[11px] uppercase tracking-wider text-faint",
   /** Inline tile action base (`Mover` / `Editar saldo`), ≥44px (mobile rule). */
@@ -544,7 +554,10 @@ export const {
   toolbarActionFlow,
   headerIconButton,
   accountTile,
+  accountTileSavings,
   accountAvatar,
+  accountAvatarSavings,
+  accountSavingsBadge,
   accountCaption,
   tileAction,
   tileActionSignal,

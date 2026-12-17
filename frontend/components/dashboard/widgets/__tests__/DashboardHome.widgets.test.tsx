@@ -75,10 +75,11 @@ vi.stubGlobal("fetch", fetchMock);
 beforeEach(() => { seenPatch.length = 0; layoutWidgets = null; netWorthCalls = 0; accounts = []; movements.length = 0; habitsToday = []; habitDayLogs = []; habitDayFailure = false; fetchMock.mockClear(); fixDates(); goals = [{ id: "g1", name: "Correr", progress: 60, status: "active" }]; localStorage.clear(); });
 afterEach(() => { vi.useRealTimers(); });
 describe("DashboardHome strip + toggles S-H", () => {
-  it("strip drops patrimonio: only cuentas, saldo total and gasto del ciclo (W2 RED)", async () => {
+  it("strip drops patrimonio: cuentas, Total, Saldo disponible and gasto del ciclo (round 8)", async () => {
     render(<DashboardHome />);
-    await screen.findByText("Saldo total");
+    await screen.findByText("Total");
     expect(screen.getByText("Cuentas")).toBeInTheDocument();
+    expect(screen.getByText("Saldo disponible")).toBeInTheDocument();
     expect(screen.getByText("Gasto del Ciclo")).toBeInTheDocument();
     expect(screen.queryByText("Patrimonio neto")).not.toBeInTheDocument();
     expect(netWorthCalls).toBe(0);
@@ -91,12 +92,13 @@ describe("DashboardHome strip + toggles S-H", () => {
     expect(within(customize).getAllByRole("listitem")).toHaveLength(4);
     expect(within(customize).getAllByRole("switch")).toHaveLength(4);
   });
-  it("renders the 3-KPI strip with no month-split cards and no debts/savings", async () => {
+  it("renders the 4-KPI strip with no month-split cards and no debts/savings", async () => {
     render(<DashboardHome />);
     expect(await screen.findByText("Cuentas")).toBeInTheDocument();
-    expect(screen.getByText("Saldo total")).toBeInTheDocument();
+    expect(screen.getByText("Total")).toBeInTheDocument();
+    expect(screen.getByText("Saldo disponible")).toBeInTheDocument();
     expect(screen.getByText("Gasto del Ciclo")).toBeInTheDocument();
-    expect(screen.getByRole("region", { name: "Resumen de métricas" }).children).toHaveLength(3);
+    expect(screen.getByRole("region", { name: "Resumen de métricas" }).children).toHaveLength(4);
     expect(screen.queryByText("Patrimonio neto")).not.toBeInTheDocument();
     expect(screen.queryByText("Deudas")).not.toBeInTheDocument();
     expect(screen.queryByText("Ahorros")).not.toBeInTheDocument();
@@ -182,7 +184,7 @@ describe("DashboardHome 4 widgets S-H", () => {
     expect(screen.queryByRole("switch", { name: /active-subs/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     // Strip and sections keep rendering.
-    expect(await screen.findByText("Saldo total")).toBeInTheDocument();
+    expect(await screen.findByText("Total")).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Últimos movimientos" })).toBeInTheDocument();
   });
   it("invalid layout falls back to all 4 visible in default order", async () => {

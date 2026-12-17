@@ -44,7 +44,7 @@ describe("p8 dashboard + notifications copy (PR1 RED)", () => {
   });
 
   it("resolves the S-H overview strip and section copy", () => {
-    expect(t("dashboard.totalBalance")).toBe("Saldo total");
+    expect(t("dashboard.totalBalance")).toBe("Total");
     expect(t("dashboard.latestMovementsTitle")).toBe("Últimos movimientos");
     expect(t("dashboard.latestMovementsHint")).toBeTruthy();
     expect(t("dashboard.latestMovementsEmpty")).toBeTruthy();
@@ -73,6 +73,20 @@ describe("p8 dashboard + notifications copy (PR1 RED)", () => {
     expect(t("notifications.bellLabel", { n: 4 })).toContain("4");
     expect(t("notifications.dueOn", { date: "12 sept" })).toContain("12 sept");
     expect(t("notifications.amountDue", { amount: "$ 500", date: "12 sept" })).toBe("$ 500 · vence 12 sept");
+  });
+});
+
+describe("round 8 savings KPIs copy", () => {
+  it("resolves the Total and Saldo disponible labels and honest footers", () => {
+    expect(t("dashboard.totalBalance")).toBe("Total");
+    expect(t("dashboard.availableBalance")).toBe("Saldo disponible");
+    expect(t("dashboard.kpiAvailableFooter", { n: 2 })).toBe("Total menos 2 en ahorros");
+    expect(t("dashboard.kpiAvailableNone")).toBe("Sin cuentas de ahorro marcadas");
+    expect(t("dashboard.kpiAvailableNoneInCurrency", { currency: "COP" })).toBe(
+      "Sin cuentas de ahorro en COP",
+    );
+    expect(t("finance.kpiBalance")).toBe("Total");
+    expect(t("finance.kpiAvailable")).toBe("Saldo disponible");
   });
 });
 

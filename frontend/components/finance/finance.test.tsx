@@ -116,6 +116,22 @@ function renderScreens() {
   );
 }
 
+/** KPI tile by its visible label: the four cards share no test ids. */
+function financeKpiTile(kpis: HTMLElement, label: string): HTMLElement {
+  const tile = within(kpis).getByText(label).closest("article");
+  expect(tile).not.toBeNull();
+  return tile as HTMLElement;
+}
+
+/** `/api/me` override carrying the owner's savings selection. */
+function meWithSavings(ids: string[]) {
+  return http.get("http://test.local/api/me", () =>
+    HttpResponse.json({
+      preferences: { currency_code: "COP", locale: "es-CO", savings_account_ids: ids },
+    }),
+  );
+}
+
 describe("finance screens", () => {
   it("renders each account exactly once with no type chip or type label", async () => {
     renderScreens();
@@ -306,10 +322,15 @@ describe("finance T4 body", () => {
     // Visa (-500) + Wallet (200) = -300 in the user currency.
     expect(
       // `formatMoney` uses a non-breaking space; the matcher normalizes it.
-      within(kpis).getByText(/^-\$\s*300$/),
+      within(financeKpiTile(kpis, "Total")).getByText(/^-\$\s*300$/),
     ).toBeInTheDocument();
+    // No savings marked: disponible mirrors today's total.
+    const available = financeKpiTile(kpis, "Saldo disponible");
+    expect(within(available).getByText(/^-\$\s*300$/)).toBeInTheDocument();
+    expect(within(available).getByText("Sin cuentas de ahorro marcadas")).toBeInTheDocument();
     expect(within(kpis).getByText("2")).toBeInTheDocument();
-    expect(within(kpis).getByText("Saldo Total Consolidado")).toBeInTheDocument();
+    expect(within(kpis).getByText("Total")).toBeInTheDocument();
+    expect(within(kpis).getByText("Saldo disponible")).toBeInTheDocument();
     expect(within(kpis).getByText("Cuentas & Billeteras")).toBeInTheDocument();
     expect(within(kpis).getByText("Gastos del Período")).toBeInTheDocument();
     // D10: the prototype's figures never render.
@@ -533,6 +554,100 @@ describe("finance T4 body", () => {
       "href",
       "/dashboard/progreso",
     );
+  });
+});
+
+// -- Round 8 T3: savings KPIs and red account tiles --
+describe("finance savings KPIs and account tiles (round 8 T3)", () => {
+  it("shows Total including savings and Saldo disponible excluding every same-currency savings account", async () => {
+    server.use(
+      http.get("http://test.local/api/accounts", () =>
+        HttpResponse.json([
+          { id: "a1", name: "Principal", currency: "COP", balance: "1000.00" },
+          { id: "a2", name: "Ahorros viaje", currency: "COP", balance: "400.00" },
+          { id: "a3", name: "Ahorros meta", currency: "COP", balance: "100.00" },
+          { id: "a4", name: "Dólares", currency: "USD", balance: "2000.00" },
+        ]),
+      ),
+      meWithSavings(["a2", "a3"]),
+    );
+    renderScreens();
+    const kpis = await screen.findByRole("region", { name: "Métricas de finanzas" });
+    // Total: 1000 + 400 + 100 = 1500 COP; USD is always excluded.
+    expect(within(financeKpiTile(kpis, "Total")).getByText("$ 1.500")).toBeInTheDocument();
+    // Disponible: 1000; both COP savings accounts subtracted.
+    const available = financeKpiTile(kpis, "Saldo disponible");
+    expect(within(available).getByText("$ 1.000")).toBeInTheDocument();
+    expect(within(available).getByText("Total menos 2 en ahorros")).toBeInTheDocument();
+  });
+
+  it("does not change Saldo disponible for a foreign-currency savings account (same-currency rule)", async () => {
+    server.use(
+      http.get("http://test.local/api/accounts", () =>
+        HttpResponse.json([
+          { id: "a1", name: "Principal", currency: "COP", balance: "1000.00" },
+          { id: "a2", name: "Ahorros viaje", currency: "COP", balance: "400.00" },
+          { id: "a3", name: "Ahorros USD", currency: "USD", balance: "2000.00" },
+        ]),
+      ),
+      meWithSavings(["a2", "a3"]),
+    );
+    renderScreens();
+    const kpis = await screen.findByRole("region", { name: "Métricas de finanzas" });
+    expect(within(financeKpiTile(kpis, "Total")).getByText("$ 1.400")).toBeInTheDocument();
+    const available = financeKpiTile(kpis, "Saldo disponible");
+    expect(within(available).getByText("$ 1.000")).toBeInTheDocument();
+    expect(within(available).getByText("Total menos 1 en ahorros")).toBeInTheDocument();
+  });
+
+  it("states when savings exist only outside the user currency", async () => {
+    server.use(
+      http.get("http://test.local/api/accounts", () =>
+        HttpResponse.json([
+          { id: "a1", name: "Principal", currency: "COP", balance: "1000.00" },
+          { id: "a3", name: "Ahorros USD", currency: "USD", balance: "2000.00" },
+        ]),
+      ),
+      meWithSavings(["a3"]),
+    );
+    renderScreens();
+    const kpis = await screen.findByRole("region", { name: "Métricas de finanzas" });
+    expect(within(financeKpiTile(kpis, "Total")).getByText("$ 1.000")).toBeInTheDocument();
+    const available = financeKpiTile(kpis, "Saldo disponible");
+    expect(within(available).getByText("$ 1.000")).toBeInTheDocument();
+    expect(within(available).getByText("Sin cuentas de ahorro en COP")).toBeInTheDocument();
+  });
+
+  it("highlights savings account tiles in red with an Ahorros badge and leaves normal tiles unchanged", async () => {
+    server.use(
+      http.get("http://test.local/api/accounts", () =>
+        HttpResponse.json([
+          { id: "a1", name: "Principal", currency: "COP", balance: "1000.00" },
+          { id: "a2", name: "Ahorros viaje", currency: "COP", balance: "400.00" },
+        ]),
+      ),
+      meWithSavings(["a2"]),
+    );
+    renderScreens();
+    const accounts = await screen.findByRole("region", { name: "Cuentas" });
+    const savingsName = await within(accounts).findByText("Ahorros viaje");
+    const savingsTile = savingsName.closest('[class*="border-alert"]') as HTMLElement | null;
+    expect(savingsTile).not.toBeNull();
+    expect(savingsTile!.className).toContain("border-alert/60");
+    expect(savingsTile!.className).toContain("bg-alert/10");
+    expect(savingsTile!.className).not.toContain("border-hair");
+    expect(savingsTile!.className).not.toContain("bg-card");
+    expect(within(savingsTile!).getByText("Ahorros")).toBeInTheDocument();
+    const savingsAvatar = savingsTile!.querySelector("span[aria-hidden='true']");
+    expect(savingsAvatar?.className).toContain("border-alert/60");
+    expect(savingsAvatar?.className).toContain("text-alert-soft");
+    expect(savingsAvatar?.className).not.toContain("bg-sky-500/10");
+
+    const normalTile = within(accounts).getByText("Principal").closest(".rounded-xl") as HTMLElement;
+    expect(normalTile.className).toContain("border-hair");
+    expect(normalTile.className).toContain("bg-card");
+    expect(normalTile.className).not.toContain("border-alert");
+    expect(within(normalTile).queryByText("Ahorros")).not.toBeInTheDocument();
   });
 });
 

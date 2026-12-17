@@ -36,6 +36,7 @@ import {
   currentPeriodRange,
   formatMovementDate,
   toAccountCards,
+  toAvailableBalance,
   toSummaryExpenseSlices,
   toSummaryExpenseTotal,
   toTotalBalance,
@@ -62,7 +63,7 @@ import {
  * the KPI row and the two chart panels never read it. They are memoized on the
  * values they receive, so a toggle no longer re-renders them while a real read
  * still does. The KPI row takes flat primitives because `DashboardKpis` needs
- * three nested objects: building them here would defeat the shallow comparison,
+ * four nested objects: building them here would defeat the shallow comparison,
  * so they are built inside the memoized row instead.
  */
 const DashboardKpiRow = memo(function DashboardKpiRow({
@@ -71,6 +72,8 @@ const DashboardKpiRow = memo(function DashboardKpiRow({
   accountsFooter,
   balanceDisplay,
   balanceFooter,
+  availableDisplay,
+  availableFooter,
   cycleDisplay,
   cycleFooter,
   cycleTone,
@@ -80,6 +83,8 @@ const DashboardKpiRow = memo(function DashboardKpiRow({
   accountsFooter: string;
   balanceDisplay: string;
   balanceFooter: string;
+  availableDisplay: string;
+  availableFooter: string;
   cycleDisplay: string;
   cycleFooter: string;
   cycleTone: "ok" | "empty" | "loading" | "error";
@@ -92,6 +97,7 @@ const DashboardKpiRow = memo(function DashboardKpiRow({
         footer: accountsFooter,
       }}
       balance={{ display: balanceDisplay, footer: balanceFooter }}
+      available={{ display: availableDisplay, footer: availableFooter }}
       cycleSpend={{ display: cycleDisplay, currency, footer: cycleFooter, tone: cycleTone }}
     />
   );
@@ -155,8 +161,20 @@ export default function DashboardHome() {
             n: accountNames.length - 3,
           })}`;
 
-  const accountCards = toAccountCards(accounts.data);
+  const savingsIds = prefs.data?.preferences?.savings_account_ids ?? [];
+  const accountCards = toAccountCards(accounts.data, savingsIds);
   const totalBalance = toTotalBalance(accountCards, currency);
+  const availableBalance = toAvailableBalance(accountCards, currency);
+  const savingsCards = accountCards.filter((account) => account.isSavings);
+  const sameCurrencySavingsCount = savingsCards.filter(
+    (account) => account.currency === currency,
+  ).length;
+  const availableFooter =
+    savingsCards.length === 0
+      ? t("dashboard.kpiAvailableNone")
+      : sameCurrencySavingsCount === 0
+        ? t("dashboard.kpiAvailableNoneInCurrency", { currency })
+        : t("dashboard.kpiAvailableFooter", { n: sameCurrencySavingsCount });
   const excludedAccounts = accountCards.filter((account) => account.currency !== currency).length;
   const balanceFooter =
     excludedAccounts > 0
@@ -207,6 +225,7 @@ export default function DashboardHome() {
   // read still changes at least one of them.
   const accountCount = accountsList.length;
   const balanceDisplay = fmt(totalBalance);
+  const availableDisplay = fmt(availableBalance);
   const cycleDisplay = cycleTone === "error" || cycleTone === "loading" ? "—" : fmt(cycleSpend);
 
   return (
@@ -247,6 +266,8 @@ export default function DashboardHome() {
           accountsFooter={accountsFooter}
           balanceDisplay={balanceDisplay}
           balanceFooter={balanceFooter}
+          availableDisplay={availableDisplay}
+          availableFooter={availableFooter}
           cycleDisplay={cycleDisplay}
           cycleFooter={cycleFooter}
           cycleTone={cycleTone}

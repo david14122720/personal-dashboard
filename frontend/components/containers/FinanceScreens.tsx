@@ -31,6 +31,7 @@ import {
   currentPeriodRange,
   toAccountCards,
   toAccountOptions,
+  toAvailableBalance,
   toCategoryOptions,
   toSummaryExpenseSlices,
   toSummaryExpenseTotal,
@@ -55,7 +56,7 @@ import { AssetEditForm, AssetValuationForm } from "@/components/finance/AssetFor
  * every rendered block reads a surviving endpoint.
  *
  * T4 layout (canonical `finanzas-desktop.html` + `finanzas-mobile.html`):
- * header (title, currency chip, sync pill, real-action toolbar) → three KPI
+ * header (title, currency chip, sync pill, real-action toolbar) → four KPI
  * tiles → `lg:grid-cols-12` with the accounts/movements/assets column (7) and
  * the chart/quick-links column (5). Below `md` the header and
  * the KPI grid hand their children back to the page flex container, so the
@@ -82,7 +83,7 @@ const ghostBtn =
  * account filter no longer re-renders them, while a new read (amount, currency,
  * categories, locale) still does, because their props change with the data.
  *
- * The KPI row takes flat primitives: `FinanceKpis` needs three nested objects,
+ * The KPI row takes flat primitives: `FinanceKpis` needs four nested objects,
  * and building those in the parent would defeat the shallow comparison; they
  * are built inside the memoized row, which only renders when a displayed value
  * changes.
@@ -91,6 +92,8 @@ const FinanceKpiRow = memo(function FinanceKpiRow({
   currency,
   balanceDisplay,
   balanceFooter,
+  availableDisplay,
+  availableFooter,
   accountCount,
   accountsFooter,
   spendDisplay,
@@ -100,6 +103,8 @@ const FinanceKpiRow = memo(function FinanceKpiRow({
   currency: string;
   balanceDisplay: string;
   balanceFooter: string;
+  availableDisplay: string;
+  availableFooter: string;
   accountCount: number;
   accountsFooter: string;
   spendDisplay: string;
@@ -110,6 +115,7 @@ const FinanceKpiRow = memo(function FinanceKpiRow({
     <FinanceKpis
       currency={currency}
       balance={{ display: balanceDisplay, footer: balanceFooter, tone: "ok" }}
+      available={{ display: availableDisplay, footer: availableFooter, tone: "ok" }}
       accounts={{
         count: String(accountCount),
         unit: t("finance.kpiAccountsUnit"),
@@ -190,6 +196,11 @@ export function AccountBalanceEdit({
   const [saving, setSaving] = useState(false);
   const handledToken = useRef(0);
   const currentLabel = formatMoney(account.balance, { locale, currency: account.currency });
+  const tileClass = account.isSavings ? deck.accountTileSavings : deck.accountTile;
+  const avatarClass = account.isSavings ? deck.accountAvatarSavings : deck.accountAvatar;
+  const savingsBadge = account.isSavings ? (
+    <span className={deck.accountSavingsBadge}>{t("settings.savingsBadge")}</span>
+  ) : null;
 
   function open() {
     setDraft(String(account.balance));
@@ -237,12 +248,13 @@ export function AccountBalanceEdit({
 
   if (!editing) {
     return (
-      <div className={deck.accountTile}>
+      <div className={tileClass}>
         <div className="flex min-w-0 items-center gap-2.5">
-          <span aria-hidden="true" className={deck.accountAvatar}>
+          <span aria-hidden="true" className={avatarClass}>
             {accountInitials(account.name)}
           </span>
           <span className="truncate text-sm font-medium text-instrument">{account.name}</span>
+          {savingsBadge}
         </div>
         <div className="min-w-0">
           <span className="block truncate font-mono text-base font-bold tracking-tight text-instrument sm:text-lg">
@@ -279,9 +291,16 @@ export function AccountBalanceEdit({
   }
 
   return (
-    <div className={deck.accountTile}>
+    <div className={tileClass}>
       <div className="flex items-center justify-between gap-2">
-        <p className="truncate text-sm text-instrument">{account.name}</p>
+        {account.isSavings ? (
+          <div className="flex min-w-0 items-center gap-2">
+            <p className="truncate text-sm text-instrument">{account.name}</p>
+            {savingsBadge}
+          </div>
+        ) : (
+          <p className="truncate text-sm text-instrument">{account.name}</p>
+        )}
         <p className="shrink-0 font-mono text-xs tabular-nums text-muted">{currentLabel}</p>
       </div>
       <label
@@ -372,7 +391,8 @@ export default function FinanceScreens() {
 
   const locale = prefs.data?.preferences.locale ?? "es-CO";
   const currency = prefs.data?.preferences.currency_code ?? "COP";
-  const cards = toAccountCards(accounts.data);
+  const savingsIds = prefs.data?.preferences?.savings_account_ids ?? [];
+  const cards = toAccountCards(accounts.data, savingsIds);
 
   // Create/edit pickers keep active categories only; history views and
   // selectors (ledger, chart, cycle chips) use the archived-inclusive read so
@@ -434,6 +454,17 @@ export default function FinanceScreens() {
 
   // -- KPI data: real reads only (D10). ------------------------------------
   const totalBalance = toTotalBalance(cards, currency);
+  const availableBalance = toAvailableBalance(cards, currency);
+  const savingsCards = cards.filter((account) => account.isSavings);
+  const sameCurrencySavingsCount = savingsCards.filter(
+    (account) => account.currency === currency,
+  ).length;
+  const availableFooter =
+    savingsCards.length === 0
+      ? t("dashboard.kpiAvailableNone")
+      : sameCurrencySavingsCount === 0
+        ? t("dashboard.kpiAvailableNoneInCurrency", { currency })
+        : t("dashboard.kpiAvailableFooter", { n: sameCurrencySavingsCount });
   const excludedAccounts = cards.filter((account) => account.currency !== currency).length;
   const balanceFooter =
     cards.length === 0
@@ -488,6 +519,7 @@ export default function FinanceScreens() {
   // every real read still changes at least one of them.
   const accountCount = cards.length;
   const balanceDisplay = fmt(totalBalance);
+  const availableDisplay = fmt(availableBalance);
   const spendDisplay = cycleTone === "error" || cycleTone === "loading" ? "—" : fmt(cycleSpend);
 
   /** Revalidate every read the page owns (retry + «Actualizar saldos»). */
@@ -577,6 +609,8 @@ export default function FinanceScreens() {
             currency={currency}
             balanceDisplay={balanceDisplay}
             balanceFooter={balanceFooter}
+            availableDisplay={availableDisplay}
+            availableFooter={availableFooter}
             accountCount={accountCount}
             accountsFooter={accountsFooter}
             spendDisplay={spendDisplay}

@@ -2,22 +2,25 @@ import { deck } from "@/components/ui/deckStyles";
 import KpiTile from "@/components/ui/KpiTile";
 import {
   AccountsIcon,
+  AvailableIcon,
   BalanceIcon,
   SpendIcon,
 } from "@/components/dashboard/icons";
 import { t } from "@/lib/i18n";
 
 /**
- * The three KPI tiles of the Resumen body. Presentational only: every display
- * string is already localized and every count comes from a real read the
- * container owns (D10). The grid stacks on phones and is 3-up from `sm`, and
- * never renders an invented month-over-month figure. The tile itself lives in
+ * The four KPI tiles of the Resumen body: Cuentas, Total, Saldo disponible
+ * and Gasto del ciclo. Presentational only: every display string is already
+ * localized and every count comes from a real read the container owns (D10).
+ * The grid stacks on phones, is 2-up from `sm` and 4-up from `lg`, and never
+ * renders an invented month-over-month figure. The tile itself lives in
  * `@/components/ui/KpiTile` (single primitive for every surface).
  */
 
 export interface DashboardKpisProps {
   accounts: { count: string; unit: string; footer: string };
   balance: { display: string; footer: string };
+  available: { display: string; footer: string };
   cycleSpend: {
     display: string;
     currency: string;
@@ -31,12 +34,13 @@ export interface DashboardKpisProps {
 export default function DashboardKpis({
   accounts,
   balance,
+  available,
   cycleSpend,
 }: DashboardKpisProps) {
   return (
     <section
       aria-label={t("dashboard.kpiSummaryLabel")}
-      className="grid grid-cols-1 gap-3 sm:grid-cols-3 sm:gap-4"
+      className="grid grid-cols-1 gap-3 sm:grid-cols-2 sm:gap-4 lg:grid-cols-4"
     >
       <KpiTile
         label={t("finance.accounts")}
@@ -64,6 +68,19 @@ export default function DashboardKpis({
         <p className={deck.kpiFooter}>
           <span className="line-clamp-2" title={balance.footer}>
             {balance.footer}
+          </span>
+        </p>
+      </KpiTile>
+
+      <KpiTile
+        label={t("dashboard.availableBalance")}
+        icon={<AvailableIcon className="h-3.5 w-3.5" />}
+        value={available.display}
+        valueClass={deck.kpiValue}
+      >
+        <p className={deck.kpiFooter}>
+          <span className="line-clamp-2" title={available.footer}>
+            {available.footer}
           </span>
         </p>
       </KpiTile>

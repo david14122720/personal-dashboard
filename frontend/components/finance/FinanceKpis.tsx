@@ -2,13 +2,15 @@ import { deck } from "@/components/ui/deckStyles";
 import KpiTile from "@/components/ui/KpiTile";
 import {
   AccountsIcon,
+  AvailableIcon,
   BalanceIcon,
   SpendIcon,
 } from "@/components/dashboard/icons";
 import { t } from "@/lib/i18n";
 
 /**
- * The three KPI tiles of the Finanzas body (prototype `finanzas-desktop.html`
+ * The four KPI tiles of the Finanzas body: Total, Saldo disponible, Cuentas y
+ * billeteras and Gastos del período (prototype `finanzas-desktop.html`
  * "KPIs / Telemetry Top Bar", mobile `finanzas-mobile.html` consolidated
  * balance card). Presentational only: every display string is already
  * localized and every figure comes from a real read the container owns (D10),
@@ -24,6 +26,7 @@ export interface FinanceKpisProps {
   /** User currency code, shown next to the money values. */
   currency: string;
   balance: { display: string; footer: string; tone: FinanceKpiTone };
+  available: { display: string; footer: string; tone: FinanceKpiTone };
   accounts: { count: string; unit: string; footer: string };
   spend: { display: string; footer: string; tone: FinanceKpiTone };
 }
@@ -31,13 +34,14 @@ export interface FinanceKpisProps {
 export default function FinanceKpis({
   currency,
   balance,
+  available,
   accounts,
   spend,
 }: FinanceKpisProps) {
   return (
     <section
       aria-label={t("finance.kpiSummaryLabel")}
-      className="max-md:order-2 grid gap-gutter-desktop sm:grid-cols-2 lg:grid-cols-3"
+      className="max-md:order-2 grid gap-gutter-desktop sm:grid-cols-2 lg:grid-cols-4"
     >
       <KpiTile
         label={t("finance.kpiBalance")}
@@ -51,6 +55,20 @@ export default function FinanceKpis({
         <p className={deck.kpiFooter}>
           <span className="line-clamp-2" title={balance.footer}>
             {balance.footer}
+          </span>
+        </p>
+      </KpiTile>
+
+      <KpiTile
+        label={t("finance.kpiAvailable")}
+        icon={<AvailableIcon className="h-3.5 w-3.5" />}
+        value={available.display}
+        valueClass={deck.kpiValue}
+        unit={currency}
+      >
+        <p className={deck.kpiFooter}>
+          <span className="line-clamp-2" title={available.footer}>
+            {available.footer}
           </span>
         </p>
       </KpiTile>

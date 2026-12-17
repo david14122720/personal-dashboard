@@ -11,7 +11,7 @@ import DashboardHome from "./DashboardHome";
 /** Every mutable global the SWR mock reads; cleared before each test so a
  * failure in one test can never leak a fixture into the next. */
 function clearMockGlobals(): void {
-  for (const key of ["__DH__", "__LAYOUT__", "__HABITS__", "__MOV__", "__MOVS__", "__SUMMARY__"]) {
+  for (const key of ["__DH__", "__LAYOUT__", "__HABITS__", "__MOV__", "__MOVS__", "__SUMMARY__", "__ACCOUNTS__"]) {
     delete (globalThis as Record<string, unknown>)[key];
   }
 }
@@ -118,6 +118,13 @@ vi.mock("@/components/dashboard/ExpensePieSection", async (importOriginal) => {
 const q = (data: unknown) => ({ data, error: undefined, isLoading: false });
 const err = () => ({ data: undefined, error: new Error("boom"), isLoading: false });
 
+/** KPI tile by its visible label: the four cards share no test ids. */
+function kpiTile(kpis: HTMLElement, label: string): HTMLElement {
+  const tile = within(kpis).getByText(label).closest("article");
+  expect(tile).not.toBeNull();
+  return tile as HTMLElement;
+}
+
 const loadedData = {
   netWorth: q({ per_currency: [{ currency: "COP", assets: "100", debts: "20", net_worth: "80" }] }),
   habits: q([]),
@@ -152,7 +159,9 @@ vi.mock("@/lib/api/dashboard", async (importOriginal) => {
     ? { data: undefined, error: new Error("boom"), isLoading: false }
     : (globalThis as Record<string, unknown>).__DH__ === "loading"
       ? { data: undefined, error: undefined, isLoading: true }
-      : loadedData.accounts,
+      : (globalThis as Record<string, unknown>).__ACCOUNTS__
+        ? q((globalThis as Record<string, unknown>).__ACCOUNTS__)
+        : loadedData.accounts,
   usePreferences: () => (globalThis as Record<string, unknown>).__LAYOUT__ ?? loadedData.prefs,
   useTasks: () => q([]), useEvents: () => q([]), useGoals: () => q([]),
   useUpdateLayout: () => async () => {},
@@ -256,13 +265,14 @@ describe("DashboardHome ES copy", () => {
     delete (globalThis as Record<string, unknown>).__DH__;
   });
 
-  it("renders the 3 KPI tiles with no patrimonio, no debts/savings KPIs and no removed requests", () => {
+  it("renders the 4 KPI tiles with no patrimonio, no debts/savings KPIs and no removed requests", () => {
     render(<DashboardHome />);
     expect(screen.queryByText("Patrimonio neto")).not.toBeInTheDocument();
     expect(screen.getByText("Cuentas")).toBeInTheDocument();
-    expect(screen.getByText("Saldo total")).toBeInTheDocument();
+    expect(screen.getByText("Total")).toBeInTheDocument();
+    expect(screen.getByText("Saldo disponible")).toBeInTheDocument();
     expect(screen.getByText("Gasto del Ciclo")).toBeInTheDocument();
-    expect(screen.getByRole("region", { name: "Resumen de métricas" }).children).toHaveLength(3);
+    expect(screen.getByRole("region", { name: "Resumen de métricas" }).children).toHaveLength(4);
     // Removed strip items are gone (no /debts or /savings-goals hook
     // exists anymore — reintroducing one fails the type check).
     expect(screen.queryByText("Deudas")).not.toBeInTheDocument();
@@ -272,9 +282,12 @@ describe("DashboardHome ES copy", () => {
 
   it("total balance sums only same-currency accounts", () => {
     render(<DashboardHome />);
+    const kpis = screen.getByRole("region", { name: "Resumen de métricas" });
     // 500 + 1000 COP; the 2000 USD account is excluded, never converted.
-    expect(screen.getByText("$ 1.500")).toBeInTheDocument();
-    expect(screen.queryByText("$ 3.500")).not.toBeInTheDocument();
+    expect(within(kpiTile(kpis, "Total")).getByText("$ 1.500")).toBeInTheDocument();
+    // No savings marked: disponible mirrors today's total.
+    expect(within(kpiTile(kpis, "Saldo disponible")).getByText("$ 1.500")).toBeInTheDocument();
+    expect(within(kpis).queryByText("$ 3.500")).not.toBeInTheDocument();
   });
 
   it("renders latest 5 movements in API order with a Finance link", () => {
@@ -300,7 +313,8 @@ describe("DashboardHome ES copy", () => {
     expect(
       screen.getAllByRole("button", { name: "Reintentar" }).length,
     ).toBeGreaterThanOrEqual(1);
-    expect(screen.getByText("Saldo total")).toBeInTheDocument();
+    expect(screen.getByText("Total")).toBeInTheDocument();
+    expect(screen.getByText("Saldo disponible")).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Próximos pagos" })).toBeInTheDocument();
   });
 
@@ -519,8 +533,58 @@ describe("DashboardHome T3 KPI tiles (real data only)", () => {
     (globalThis as Record<string, unknown>).__MOV__ = "error";
     render(<DashboardHome />);
     expect(screen.getByText("No se pudieron cargar los gastos del ciclo")).toBeInTheDocument();
-    expect(screen.getByText("Saldo total")).toBeInTheDocument();
+    expect(screen.getByText("Total")).toBeInTheDocument();
     delete (globalThis as Record<string, unknown>).__MOV__;
+  });
+});
+
+describe("DashboardHome savings KPIs (round 8 T3)", () => {
+  const savingsPrefs = (ids: string[]) =>
+    q({
+      preferences: { currency_code: "COP", locale: "es-CO", savings_account_ids: ids },
+    });
+
+  const accounts = [
+    { id: "a1", name: "Billetera", currency: "COP", balance: "500.00" },
+    { id: "a2", name: "Banco", currency: "COP", balance: "1000.00" },
+    { id: "a3", name: "Ahorros viaje", currency: "COP", balance: "300.00" },
+    { id: "a4", name: "Ahorros meta", currency: "COP", balance: "200.00" },
+    { id: "a5", name: "Exterior", currency: "USD", balance: "2000.00" },
+  ];
+
+  it("shows Total including savings and Saldo disponible as total minus every savings account", () => {
+    (globalThis as Record<string, unknown>).__ACCOUNTS__ = accounts;
+    (globalThis as Record<string, unknown>).__LAYOUT__ = savingsPrefs(["a3", "a4", "a5"]);
+    render(<DashboardHome />);
+    const kpis = screen.getByRole("region", { name: "Resumen de métricas" });
+    // Total: 500 + 1000 + 300 + 200 = 2000 COP; USD is always excluded.
+    expect(within(kpiTile(kpis, "Total")).getByText("$ 2.000")).toBeInTheDocument();
+    // Disponible: 500 + 1000 = 1500; both COP savings subtracted.
+    const available = kpiTile(kpis, "Saldo disponible");
+    expect(within(available).getByText("$ 1.500")).toBeInTheDocument();
+    // The foreign-currency savings account does not add to the same-currency count.
+    expect(within(available).getByText("Total menos 2 en ahorros")).toBeInTheDocument();
+  });
+
+  it("keeps Saldo disponible equal to Total when no savings accounts are marked", () => {
+    (globalThis as Record<string, unknown>).__LAYOUT__ = savingsPrefs([]);
+    render(<DashboardHome />);
+    const kpis = screen.getByRole("region", { name: "Resumen de métricas" });
+    expect(within(kpiTile(kpis, "Total")).getByText("$ 1.500")).toBeInTheDocument();
+    const available = kpiTile(kpis, "Saldo disponible");
+    expect(within(available).getByText("$ 1.500")).toBeInTheDocument();
+    expect(within(available).getByText("Sin cuentas de ahorro marcadas")).toBeInTheDocument();
+  });
+
+  it("does not subtract a foreign-currency savings account from Saldo disponible", () => {
+    (globalThis as Record<string, unknown>).__ACCOUNTS__ = accounts;
+    (globalThis as Record<string, unknown>).__LAYOUT__ = savingsPrefs(["a5"]);
+    render(<DashboardHome />);
+    const kpis = screen.getByRole("region", { name: "Resumen de métricas" });
+    expect(within(kpiTile(kpis, "Total")).getByText("$ 2.000")).toBeInTheDocument();
+    const available = kpiTile(kpis, "Saldo disponible");
+    expect(within(available).getByText("$ 2.000")).toBeInTheDocument();
+    expect(within(available).getByText("Sin cuentas de ahorro en COP")).toBeInTheDocument();
   });
 });
 
