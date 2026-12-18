@@ -8,9 +8,16 @@ on:
 permissions:
   contents: read
 
+# Hardening round 9 (S2a): a new push to the same ref supersedes the previous
+# run instead of stacking duplicate jobs; one active run per ref.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   backend:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     defaults:
       run: 
         working-directory: backend
@@ -54,6 +61,7 @@ jobs:
 
   frontend:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: frontend
@@ -81,6 +89,28 @@ jobs:
       # against a deployed backend (see frontend/playwright.config.ts).
       - run: pnpm exec playwright test --list
 
+  # Hardening round 9 (S2a): the MCP server (security boundary: bearer
+  # validation, admission, session registry, tool proxy) was not exercised by CI
+  # before. It typechecks and runs its node:test suite on every push/PR.
+  mcp:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: mcp-dashboard
+    steps:
+      # Pinned by full commit SHA (v7.0.1).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: mcp-dashboard/package-lock.json
+      - run: npm ci
+      - run: npm test
+
   # Endurecimiento S2: fail on high-severity advisories in production deps.
   # Baseline (2026-11-29): 0 high in all three; one allowed `unmaintained`
   # warning for chrono (RUSTSEC-2026-0543, no fixed version) stays visible.
@@ -90,6 +120,7 @@ jobs:
   # at 0, so this floor adds coverage without adding a known failure.
   dependency-audit:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       # Pinned by full commit SHA (v7.0.1).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -122,6 +153,7 @@ jobs:
   # Secret hygiene (F-16): fail the build when a credential lands in a commit.
   secret-scan:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
       # The action lists a PR's commits through the API on pull_request events.
