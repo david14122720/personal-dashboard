@@ -468,21 +468,69 @@ export function createApp(options: AppOptions = {}): McpApp {
   return { app, sessions };
 }
 
-/** Positive number from the environment, or the default. */
-function positiveFromEnv(raw: string | undefined, fallback: number): number {
-  const value = Number(raw);
-  return Number.isFinite(value) && value > 0 ? value : fallback;
+/** Bounds for the process-level knobs read by `runtimeConfigFromEnv`. */
+export const DEFAULT_MAX_SESSIONS = 64;
+export const MAX_MAX_SESSIONS = 512;
+export const DEFAULT_SESSION_TTL_MS = 30 * 60 * 1000;
+export const MIN_SESSION_TTL_MS = 1_000;
+export const MAX_SESSION_TTL_MS = 86_400_000;
+export const MAX_ADMISSION_PER_MINUTE = 10_000;
+
+export interface RuntimeConfig {
+  maxSessions: number;
+  ttlMs: number;
+  admissionPerWindow: number;
+}
+
+/**
+ * Positive finite env integer, floored and clamped into [min, max]; anything
+ * malformed (empty, NaN, Infinity, zero or negative) falls back to the default.
+ * Hardening round 9 (S2c): a bad environment value can no longer make session
+ * retention or the admission budget effectively unbounded.
+ */
+function boundedFromEnv(
+  raw: string | undefined,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  if (raw === undefined) return fallback;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return fallback;
+  const value = Number(trimmed);
+  if (!Number.isFinite(value) || value <= 0) return fallback;
+  return Math.min(max, Math.max(min, Math.floor(value)));
+}
+
+/** Validated runtime configuration from the environment (never throws). */
+export function runtimeConfigFromEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): RuntimeConfig {
+  return {
+    maxSessions: boundedFromEnv(
+      env.MCP_MAX_SESSIONS,
+      DEFAULT_MAX_SESSIONS,
+      1,
+      MAX_MAX_SESSIONS,
+    ),
+    ttlMs: boundedFromEnv(
+      env.MCP_SESSION_TTL_MS,
+      DEFAULT_SESSION_TTL_MS,
+      MIN_SESSION_TTL_MS,
+      MAX_SESSION_TTL_MS,
+    ),
+    admissionPerWindow: boundedFromEnv(
+      env.MCP_ADMISSION_PER_MINUTE,
+      DEFAULT_ADMISSION_PER_WINDOW,
+      1,
+      MAX_ADMISSION_PER_MINUTE,
+    ),
+  };
 }
 
 export async function main(): Promise<void> {
-  const ttlMs = positiveFromEnv(process.env.MCP_SESSION_TTL_MS, 30 * 60 * 1000);
-  const { app, sessions } = createApp({
-    maxSessions: Math.floor(positiveFromEnv(process.env.MCP_MAX_SESSIONS, 64)),
-    ttlMs,
-    admissionPerWindow: Math.floor(
-      positiveFromEnv(process.env.MCP_ADMISSION_PER_MINUTE, DEFAULT_ADMISSION_PER_WINDOW),
-    ),
-  });
+  const { maxSessions, ttlMs, admissionPerWindow } = runtimeConfigFromEnv();
+  const { app, sessions } = createApp({ maxSessions, ttlMs, admissionPerWindow });
   // Evict idle sessions on a timer; `unref` keeps the sweeper from pinning the
   // process open on shutdown.
   const sweeper = setInterval(() => {
