@@ -47,6 +47,11 @@ async fn api_fallback_handler() -> (StatusCode, Json<serde_json::Value>) {
 const API_TIMEOUT: Duration = Duration::from_secs(15);
 /// Endurecimiento S5: request body cap for the `/api` subtree (2 MiB).
 const API_BODY_LIMIT_BYTES: usize = 2 * 1024 * 1024;
+/// Hardening round 9 (S2b): `/api/login` only accepts a small credential body.
+/// The largest valid login (email <=320, password <=1024 bytes) plus JSON
+/// framing fits well under this, so an unauthenticated client cannot make the
+/// server parse a 2 MiB payload just to reject it after validation.
+const LOGIN_BODY_LIMIT_BYTES: usize = 8 * 1024;
 
 /// Test-only slow handler used to prove the `/api` timeout (DD4).
 #[cfg(test)]
@@ -100,7 +105,11 @@ async fn test_authed_read_handler(headers: axum::http::HeaderMap) -> axum::respo
 /// written by hand via `PATCH /api/accounts/{id}`.
 fn api_routes() -> Router<AppState> {
     let router = Router::new()
-        .route("/login", post(routes::login::login_handler))
+        .route(
+            "/login",
+            post(routes::login::login_handler)
+                .layer(axum::extract::DefaultBodyLimit::max(LOGIN_BODY_LIMIT_BYTES)),
+        )
         .route("/logout", post(routes::logout::logout_handler))
         .route("/me", get(routes::me::me_handler))
         .route(
@@ -1172,6 +1181,90 @@ mod api_nest_tests {
             .await
             .expect("infallible");
         assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    /// Hardening round 9 (S2b): `/api/login` carries its own 8 KiB body cap,
+    /// so an oversized credential payload is refused with 413 before the
+    /// handler/JSON validation sees it. A body under the cap still reaches the
+    /// handler (422 for an over-long password, never 413), and a sibling `/api`
+    /// route keeps accepting bodies above 8 KiB up to the global 2 MiB cap (401
+    /// without credentials, never 413).
+    #[tokio::test]
+    async fn login_body_limit_is_8_kib() {
+        let app = assemble(
+            lazy_state(),
+            None,
+            api_routes(),
+            Duration::from_secs(15),
+            api_limiter(600),
+        );
+        let oversized = format!(
+            r#"{{"email":"u@example.com","password":"{}"}}"#,
+            "a".repeat(8 * 1024)
+        );
+        assert!(oversized.len() > 8 * 1024);
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/login")
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(oversized))
+                    .expect("request"),
+            )
+            .await
+            .expect("infallible");
+        assert_eq!(
+            res.status(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "a login body over 8 KiB must be refused with 413"
+        );
+
+        let under = format!(
+            r#"{{"email":"u@example.com","password":"{}"}}"#,
+            "a".repeat(1500)
+        );
+        assert!(under.len() < 8 * 1024);
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/login")
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(under))
+                    .expect("request"),
+            )
+            .await
+            .expect("infallible");
+        assert_eq!(
+            res.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "a login body under the cap must reach handler validation (422), not 413"
+        );
+
+        let sibling = format!(
+            r#"{{"name":"{}","kind":"finance"}}"#,
+            "a".repeat(9 * 1024)
+        );
+        assert!(sibling.len() > 8 * 1024 && sibling.len() < 2 * 1024 * 1024);
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/categories")
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(sibling))
+                    .expect("request"),
+            )
+            .await
+            .expect("infallible");
+        assert_eq!(
+            res.status(),
+            StatusCode::UNAUTHORIZED,
+            "a sibling route must keep the global 2 MiB cap (reaches auth, not 413)"
+        );
     }
 
     /// SEC-006 plus the hardening pass: the eight app-owned headers must be
