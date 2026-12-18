@@ -72,6 +72,29 @@ Auth is **per-request**, never cached globally:
    (network error, timeout, 5xx/429) is **not** cached: the next request
    retries instead of serving a stale `401` for the rest of the TTL.
 
+## Runtime config
+
+All limits are validated at startup; malformed or out-of-range values fall back
+or clamp to the bounds below (hardening round 9, S2c).
+
+| Variable | Default | Accepted range | Meaning |
+| --- | --- | --- | --- |
+| `MCP_PORT` | `3101` | integer 1–65535 | Port for `/mcp` and `/healthz`. |
+| `PERSONAL_DASHBOARD_API_URL` | `http://localhost:3001/api` | URL | Backend API base. |
+| `MCP_ALLOWED_HOSTS` | localhost only | comma list of hosts | Extra Host/Origin values allowed by the `/mcp` guard. |
+| `MCP_ADMISSION_PER_MINUTE` | `120` | clamped 1–10000 | Per-source `/mcp` requests per minute before authentication. |
+| `MCP_MAX_SESSIONS` | `64` | clamped 1–512 | Maximum simultaneously retained MCP sessions. |
+| `MCP_SESSION_TTL_MS` | `1800000` (30 min) | clamped 1000–86400000 | Idle session eviction TTL. |
+| `MCP_TRUSTED_PROXIES` | empty | comma list of IPs/CIDRs | Reverse proxies whose `X-Forwarded-For` is trusted to derive the admission source. |
+
+**Behind a reverse proxy** (Dokploy/Traefik, nginx, Caddy): the socket peer is
+the proxy, so with the default empty `MCP_TRUSTED_PROXIES` every client shares
+one admission budget. Set `MCP_TRUSTED_PROXIES` to the proxy's IP/CIDR(s) so the
+admission budget keys on the real client. Forwarded headers are ignored unless
+the socket peer itself is in that list, and Express resolves the chain
+right-to-left, so a spoofed leftmost `X-Forwarded-For` entry neither mints a new
+budget nor impersonates another client.
+
 ## Smoke test
 
 ```bash

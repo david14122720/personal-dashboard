@@ -93,7 +93,14 @@ ENV MCP_PORT=3002
 ENV PERSONAL_DASHBOARD_API_URL=http://127.0.0.1:80/api
 ENV MCP_ALLOWED_HOSTS=192.168.50.120
 # Per-source admission budget for /mcp, spent before credential validation.
+# MCP_MAX_SESSIONS (1..512, default 64) and MCP_SESSION_TTL_MS (1000..86400000,
+# default 1800000) are bounded in code if set via Dokploy.
 ENV MCP_ADMISSION_PER_MINUTE=120
+# Behind the Dokploy/Traefik proxy every client shares the proxy socket address,
+# so one admission budget covers them all. Set MCP_TRUSTED_PROXIES (comma list
+# of proxy IPs/CIDRs, empty by default) in the Dokploy env to trust the proxy's
+# X-Forwarded-For chain and key the admission budget on the real client; headers
+# are ignored unless the socket peer is in the list (hardening round 9, S2d).
 USER appuser
 EXPOSE 80 3002
 # Probes both processes with Node's built-in fetch (Node 26), so the image

@@ -42,12 +42,13 @@ export function closeSessions(sessions) {
  * POST one JSON-RPC message. `token === undefined` means "send no
  * Authorization header", which is the unauthenticated case under test.
  */
-export function postRpc(base, { body, token, sessionId } = {}) {
+export function postRpc(base, { body, token, sessionId, headers: extraHeaders } = {}) {
   const headers = {
     "Content-Type": "application/json",
     // The Streamable HTTP transport requires the client to accept both.
     Accept: "application/json, text/event-stream",
   };
+  if (extraHeaders !== undefined) Object.assign(headers, extraHeaders);
   if (token !== undefined) headers.Authorization = `Bearer ${token}`;
   if (sessionId !== undefined) headers["mcp-session-id"] = sessionId;
   return fetch(`${base}/mcp`, {

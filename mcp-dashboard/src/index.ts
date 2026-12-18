@@ -38,6 +38,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import express, { type Request, type Response, type NextFunction } from "express";
 import { randomUUID } from "node:crypto";
+import { isIP } from "node:net";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import {
@@ -98,6 +99,41 @@ function extractRequestToken(req: Request): RequestToken {
   const m = header.match(/^Bearer\s+(.+)$/i);
   const candidate = m?.[1]?.trim();
   return candidate && candidate.length > 0 ? candidate : undefined;
+}
+
+/**
+ * Opt-in reverse-proxy allowlist (hardening round 9, S2d / JD-A-001).
+ * Accepts a comma-separated list of IP addresses or CIDR subnets; invalid
+ * entries are dropped instead of being handed to Express. An empty or missing
+ * value preserves the default: `req.ip` is the socket peer and forwarded
+ * headers are never trusted.
+ */
+export function parseTrustedProxies(raw: string | undefined): string[] {
+  if (!raw) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const part of raw.split(",")) {
+    const token = part.trim();
+    if (token.length === 0) continue;
+    const normalized = normalizeTrustedProxy(token);
+    if (normalized === undefined || seen.has(normalized)) continue;
+    seen.add(normalized);
+    out.push(normalized);
+  }
+  return out;
+}
+
+function normalizeTrustedProxy(token: string): string | undefined {
+  const slash = token.indexOf("/");
+  const address = slash === -1 ? token : token.slice(0, slash);
+  const family = isIP(address);
+  if (family === 0) return undefined;
+  if (slash === -1) return address;
+  const prefixRaw = token.slice(slash + 1);
+  if (!/^\d{1,3}$/.test(prefixRaw)) return undefined;
+  const prefix = Number(prefixRaw);
+  if (prefix > (family === 4 ? 32 : 128)) return undefined;
+  return `${address}/${prefix}`;
 }
 
 function allowedHosts(): Set<string> {
@@ -249,6 +285,12 @@ export interface AppOptions {
   admissionWindowMs?: number;
   /** Upper bound on retained admission keys, so a scan cannot grow the map. */
   admissionMaxKeys?: number;
+  /**
+   * Opt-in reverse proxies (IPs/CIDRs) whose forwarded chain may determine the
+   * admission source (hardening round 9, S2d). Empty/absent keeps the socket
+   * peer and ignores X-Forwarded-For.
+   */
+  trustedProxies?: string[];
 }
 
 export interface McpApp {
@@ -309,6 +351,18 @@ export function createApp(options: AppOptions = {}): McpApp {
   // is mounted before the JSON parser so a malformed body cannot reach the
   // parser (and its error path) ahead of the allowlist check.
   app.disable("x-powered-by");
+  // Hardening round 9 (S2d / JD-A-001): opt-in reverse-proxy trust so the
+  // admission budget keys on the forwarded client instead of the shared proxy
+  // socket address. With no trusted proxy configured, Express keeps `req.ip`
+  // as the socket peer and ignores X-Forwarded-For. When configured, only a
+  // socket peer inside the list may supply the chain, and Express resolves it
+  // right-to-left, so a forged leftmost hop cannot mint a fresh budget.
+  const trustedProxies = parseTrustedProxies(
+    (options.trustedProxies ?? []).join(","),
+  );
+  if (trustedProxies.length > 0) {
+    app.set("trust proxy", trustedProxies);
+  }
   app.use("/mcp", hostGuard);
 
   // Hardening round 4 (S2): the admission budget runs after the Host/Origin
@@ -530,7 +584,12 @@ export function runtimeConfigFromEnv(
 
 export async function main(): Promise<void> {
   const { maxSessions, ttlMs, admissionPerWindow } = runtimeConfigFromEnv();
-  const { app, sessions } = createApp({ maxSessions, ttlMs, admissionPerWindow });
+  const { app, sessions } = createApp({
+    maxSessions,
+    ttlMs,
+    admissionPerWindow,
+    trustedProxies: parseTrustedProxies(process.env.MCP_TRUSTED_PROXIES),
+  });
   // Evict idle sessions on a timer; `unref` keeps the sweeper from pinning the
   // process open on shutdown.
   const sweeper = setInterval(() => {
