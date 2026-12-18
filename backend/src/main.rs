@@ -1244,10 +1244,7 @@ mod api_nest_tests {
             "a login body under the cap must reach handler validation (422), not 413"
         );
 
-        let sibling = format!(
-            r#"{{"name":"{}","kind":"finance"}}"#,
-            "a".repeat(9 * 1024)
-        );
+        let sibling = format!(r#"{{"name":"{}","kind":"finance"}}"#, "a".repeat(9 * 1024));
         assert!(sibling.len() > 8 * 1024 && sibling.len() < 2 * 1024 * 1024);
         let res = app
             .oneshot(
