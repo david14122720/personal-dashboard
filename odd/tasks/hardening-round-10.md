@@ -22,13 +22,13 @@ Branch: `feat/hardening-round-10` from `main` at `d9f364f`. The owner authorized
 - T1 (S2) Backend HTTP headers (HSTS conditional + Permissions-Policy) and tests — route: inline — commit: f5f5219 — done (`hsts_header_only_on_https_requests`, `security_headers_on_static_api_error_and_fallback`; 38/38 api_nest tests)
 - T2 (S3) Backend session idle timeout + migration + tests — route: inline — commit: f5f5219 — done (migration `0020_session_idle.sql`; `idle_session_is_rejected_and_activity_refreshes_last_seen_at` green; `SESSION_IDLE_MINUTES` parse tests green)
 - T3 (S4) Backend login CSRF gate + tests — route: inline — commit: f5f5219 — done (`login_csrf_rejects_cross_origin_browser_evidence` helper test + `login_csrf_blocks_cross_origin_requests_without_a_session_cookie` route test green)
-- T4 (S5, S6) Backend durable security events + durable login lockout + migration + tests — route: subagent worker — commit: pending
+- T4 (S5, S6) Backend durable security events + durable login lockout + migration + tests — route: subagent worker — commit: 2498da6 — done (migration `0021_security_events.sql`; 689 passed / 0 failed across 8 targets; persistence bounded 500 ms, best-effort; durable account lockout pre-check before lookup/Argon2)
 - T5 (S7) Backend API token scope enforcement + backfill migration + tests — route: subagent worker — commit: pending
 - T6 (S8) Backend MFA TOTP + migration + tests — route: subagent worker — commit: pending
-- T7 (S8) Frontend MFA login step + settings enrollment + tests — route: subagent worker — commit: pending
-- T8 (S7) Frontend API token scopes UI + tests — route: inline — commit: pending
+- T7 (S8) Frontend MFA login step + settings enrollment + tests — route: subagent worker — commit: 1d72f6f — done (11 test files / 168 tests, `tsc --noEmit` + lint clean; live integration with backend MFA still to verify in T11)
+- T8 (S7) Frontend API token scopes UI + tests — route: subagent worker — commit: 6a5fe90 — done (scope checkboxes, payload, list display; tests included in the 168)
 - T9 (S9) MCP cache TTL reduction + bounded admission logging + tests — route: inline — commit: ff69e63 — done (`MAX_VALIDATION_TTL_MS=15_000`, default 5 s; MCP `npm test` 71/71)
-- T10 (S10) Security runbook, backup script, compose read-only — route: subagent worker — commit: pending
+- T10 (S10) Security runbook, backup script, compose read-only — route: subagent worker — commit: c1223c8 — done (`docs/security/README.md`, executable `scripts/backup-db.sh`, compose `read_only: true` + tmpfs `/tmp`; runbook columns aligned to `security_events.event`)
 - T11 (S11) Full verification, independent verifier, and delivery record — route: inline + verifier — commit: pending
 
 ## Log
@@ -42,5 +42,7 @@ Branch: `feat/hardening-round-10` from `main` at `d9f364f`. The owner authorized
 **L4** (T1-T3 evidence, observed). Full backend suite with ephemeral Postgres 15 (`pd-test-pg-r10`, port 55437, migrations 0001-0020): first run 637 passed / 2 failed — the two old CSRF tests expected a cross-origin `POST /api/login` to be ignored; updated to the S4 contract and the mutating-route cookie-CSRF test now uses `/api/categories`. Final targeted runs: `api_nest_tests::` 38/38 passed; `idle_session_is_rejected_and_activity_refreshes_last_seen_at` passed; `SESSION_IDLE_MINUTES` / CSRF helper unit tests passed. Nothing staged from `backend/Cargo.toml`.
 
 **L5** (slice boundary). Commits `f5f5219` (backend T1-T3 + migration 0020) and `ff69e63` (MCP T9) total 628 authored changed lines over the 400-line review slice; split is backend security controls vs MCP cache/logging so each commit is reviewable on its own. Remaining tasks are separate commits per unit.
+
+**L6** (T4/T7/T8/T10 evidence, observed). T4 worker applied `0021_security_events.sql` to the ephemeral DB and ran `cargo test --locked`: 689 passed, 0 failed, 0 ignored across 8 targets (646 unit + 43 integration). Persist path is bounded at 500 ms and best-effort; durable lockout counts persisted `login.failure` rows by `account_ref` (10 / 15 min) before user lookup/Argon2, per Log L3. T7/T8 worker: 11 frontend test files, 168 tests passed, `tsc --noEmit` exit 0, lint exit 0 (12 pre-existing warnings). T10 worker: `bash -n scripts/backup-db.sh` OK, compose YAML + `docker compose config` OK, read-only rootfs on dev backend; pg_dump absent on host so end-to-end backup not run; docs fixed to use column `event` and the amended account-level lockout.
 
 **L2** (memory consulted, per owner request): `mem_context` showed the previous rounds (9 = MCP Judgment Day + hardening; 8 = savings accounts; 7 = subscriptions removal/archive; 6/5 = hardening rounds). `mem_search` returned no additional rows. Round 9 deliberately left out of scope: backend `TRUSTED_PROXIES` default, token revocation on logout, decorative `api_tokens.scopes`, lower MCP verdict-cache TTL, base image digests, schema migrations. Round 10 revisits the audit gaps with owner authorization.
