@@ -179,7 +179,7 @@ test("a cached verdict expires after the TTL and the credential is re-checked", 
   assert.equal(calls.length, 2);
 });
 
-test("the verdict cache is bounded and never trusts a verdict beyond 60 s", async () => {
+test("the verdict cache is bounded and never trusts a verdict beyond 15 s", async () => {
   let clock = 0;
   const calls = [];
   const cache = new TokenValidationCache(
@@ -201,7 +201,7 @@ test("the verdict cache is bounded and never trusts a verdict beyond 60 s", asyn
   assert.equal(cache.size, 2);
 
   // TTL is clamped to MAX_VALIDATION_TTL_MS even if a caller asks for more:
-  // bravo was cached at t=0 and is re-checked once 60 s have passed.
+  // bravo was cached at t=0 and is re-checked once 15 s have passed.
   clock = MAX_VALIDATION_TTL_MS + 1;
   await cache.check("bravo");
   assert.equal(calls.filter((token) => token === "bravo").length, 2);

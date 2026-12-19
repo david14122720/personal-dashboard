@@ -71,10 +71,10 @@ export function createApiValidator(): TokenValidator {
   };
 }
 
-/** Hard ceiling on how long a validation verdict is trusted (spec S1: ≤60 s). */
-export const MAX_VALIDATION_TTL_MS = 60_000;
+/** Hard ceiling on how long a validation verdict is trusted (round 10 S9: ≤15 s). */
+export const MAX_VALIDATION_TTL_MS = 15_000;
 
-const DEFAULT_VALIDATION_TTL_MS = 15_000;
+const DEFAULT_VALIDATION_TTL_MS = 5_000;
 const DEFAULT_MAX_ENTRIES = 128;
 
 export interface ValidationCacheOptions {

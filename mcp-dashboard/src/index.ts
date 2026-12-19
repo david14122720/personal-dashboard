@@ -375,12 +375,23 @@ export function createApp(options: AppOptions = {}): McpApp {
     maxKeys: options.admissionMaxKeys,
     now: options.now,
   });
+  let lastAdmissionLogAt = Number.NEGATIVE_INFINITY;
+  const admissionLogClock = options.now ?? Date.now;
   app.use("/mcp", (req: Request, res: Response, next: NextFunction) => {
     const source = req.ip ?? req.socket.remoteAddress ?? "unknown";
     const verdict = admission.admit(source);
     if (verdict.ok) {
       next();
       return;
+    }
+    // Round 10 (S9): bounded operational signal without per-request flood or
+    // source-address logging: at most one line per 60 s window.
+    const now = admissionLogClock();
+    if (now - lastAdmissionLogAt >= 60_000) {
+      lastAdmissionLogAt = now;
+      console.error(
+        `[personal-dashboard-mcp] admission refused; retryAfterMs=${Math.ceil(verdict.retryAfterMs)}`,
+      );
     }
     res.setHeader("Retry-After", String(Math.max(1, Math.ceil(verdict.retryAfterMs / 1000))));
     replyJsonRpcError(res, 429, -32003, "Too Many Requests: admission budget exhausted");

@@ -67,7 +67,7 @@ Auth is **per-request**, never cached globally:
    request's tool calls. An invented or revoked token gets `401`, and there is
    **no environment fallback**: a missing or non-Bearer header is always `401`
    (audit F-09/F-10).
-3. Definitive validation verdicts are cached per token for at most 60 s, so a
+3. Definitive validation verdicts are cached per token for at most 15 s (default 5 s), so a
    revocation can take that long to take effect. A transient backend failure
    (network error, timeout, 5xx/429) is **not** cached: the next request
    retries instead of serving a stale `401` for the rest of the TTL.
