@@ -11,7 +11,7 @@ Round 10 added or extended:
 - **Conditional HSTS and Permissions-Policy**: every response carries the security headers and `Permissions-Policy: accelerometer=(), camera=(), geolocation=(), gyroscope=(), interest-cohort=(), magnetometer=(), microphone=(), payment=(), usb=()`. `Strict-Transport-Security: max-age=31536000; includeSubDomains` is emitted **only** when the request is HTTPS (direct TLS or `X-Forwarded-Proto: https`), never over plain HTTP.
 - **Session idle timeout**: migration `0020_session_idle.sql` adds `sessions.last_seen_at`. `SESSION_IDLE_MINUTES` (default `30`, accepted `5..=720`) rejects sessions idle longer than the window and refreshes activity on use. The absolute `SESSION_TTL_HOURS` TTL and remember-me 72-hour behavior are unchanged.
 - **Login CSRF**: `POST /api/login` carrying cross-origin browser evidence (`Origin` or `Sec-Fetch-Site` not same-origin) is rejected with `403` and `error.code = "CSRF_FORBIDDEN"` before the handler runs. Same-origin browser requests and header-less non-browser requests keep working.
-- **Durable security audit log and lockout**: migration `0021` creates `security_events`. Login success/failure/throttle, logout, session revoke, and token create/revoke are persisted with the existing redaction rules (no password, raw token, token hash, cookie, Authorization header, or request body). Persistence failures are logged and never break auth flows. Failed logins counted from `security_events` enforce the 15-minute account threshold (10 failures per closed `account_ref` pseudonym) across process restarts before password verification; the existing in-memory per-IP 10/15-minute limit, pacing and concurrency limits remain.
+- **Durable security audit log and lockout**: migration `0021` creates `security_events`. Login success/failure/throttle, logout, session revoke, token create/revoke, and MFA enable/disable (`mfa.enabled`, `mfa.disabled`) are persisted with the existing redaction rules (no password, raw token, token hash, cookie, Authorization header, or request body). Persistence failures are logged and never break auth flows. Failed logins counted from `security_events` enforce the 15-minute account threshold (10 failures per closed `account_ref` pseudonym) across process restarts before password verification; the existing in-memory per-IP 10/15-minute limit, pacing and concurrency limits remain.
 - **API token scopes**: bearer API tokens enforce `scopes` globally. `read` is required for safe methods (`GET`/`HEAD`/`OPTIONS`); `write` is required for unsafe methods (`POST`/`PUT`/`PATCH`/`DELETE`). A missing scope is `403` `INSUFFICIENT_SCOPE`. `POST /api/tokens` accepts an optional `scopes` subset of `read`/`write` (default both), rejects empty/unknown values, and additive migration backfills existing `[]` tokens to `["read","write"]`. List responses return scopes.
 - **Optional TOTP MFA**: per-user RFC 6238 TOTP (SHA-1, 6 digits, 30 s step, ±1 step window, replay rejection) with 10 single-use hashed recovery codes. The TOTP secret is encrypted at rest with `MFA_ENCRYPTION_KEY`; enrollment fails closed with `503` when the key is absent/invalid. Endpoints: `GET /api/mfa/status`, `POST /api/mfa/setup`, `POST /api/mfa/enable`, `POST /api/mfa/disable` (password + current code), and login step `POST /api/login/mfa` (`challenge_token` + code, 5 attempts, 5-minute single-use challenge, no session cookie until verified).
 - **MCP validation cache and bounded logging**: definitive credential-validation verdicts are cached for at most 15 seconds, default 5 seconds; transient backend failures are never cached, so the next request retries. Admission refusals are logged at most once per 60-second window without logging source addresses.
@@ -127,7 +127,7 @@ After restore, point a non-production app instance at the restored database (or 
 
 ## 6. Audit trail (`security_events`) and MCP audit
 
-Migration `0021` creates the durable `security_events` table. Events are emitted on the `security` tracing target and persisted with the names `login.success`, `login.failure`, `login.throttled`, `logout`, `sessions.revoked`, `token.created`, `token.revoked`, and `tokens.revoked_all`. Redaction is enforced before persistence/logging: no password, raw token, token hash, cookie, Authorization header, or body; account e-mail is replaced by a truncated hash (`account_ref`), user agents are bounded/sanitized, and only the non-secret token display prefix is recorded. If persistence fails, the error is logged and the auth flow still succeeds.
+Migration `0021` creates the durable `security_events` table. Events are emitted on the `security` tracing target and persisted with the names `login.success`, `login.failure`, `login.throttled`, `logout`, `sessions.revoked`, `token.created`, `token.revoked`, `tokens.revoked_all`, `mfa.enabled`, and `mfa.disabled`. Redaction is enforced before persistence/logging: no password, raw token, token hash, cookie, Authorization header, or body; account e-mail is replaced by a truncated hash (`account_ref`), user agents are bounded/sanitized, and only the non-secret token display prefix is recorded. If persistence fails, the error is logged and the auth flow still succeeds.
 
 Useful queries (run as the application/database operator; `SELECT *` shows whichever redacted metadata columns the migration adds):
 
@@ -163,6 +163,13 @@ FROM security_events
 WHERE event IN ('token.created', 'token.revoked', 'tokens.revoked_all')
 ORDER BY occurred_at DESC
 LIMIT 100;
+
+-- MFA lifecycle events
+SELECT *
+FROM security_events
+WHERE event IN ('mfa.enabled', 'mfa.disabled')
+ORDER BY occurred_at DESC
+LIMIT 100;
 ```
 
 **Retention (owner decision)**: recommend retaining `security_events` for 90–180 days (or longer if required for audit), with a documented purge. Export/archive rows off-host before purging if longer retention is needed. The app does not purge automatically; an operator-approved scheduled statement is:
@@ -186,7 +193,7 @@ Run purge jobs in a controlled maintenance window, verify backup/archival first,
 ## 8. Monitoring and alerting recommendations
 
 - **Health**: backend `GET /health` (liveness) and `GET /ready` (PostgreSQL `SELECT 1`, cached 5 s default, max 60 s); MCP `GET /healthz`. Alert on repeated non-200 responses and on `/ready` failures (DB connectivity).
-- **Security signals**: alert on spikes in failed logins or `login.throttled` over 15-minute windows, repeated `CSRF_FORBIDDEN` or `401`/`403`/`429` responses, unexpected `INSUFFICIENT_SCOPE` bursts, token creation/revocation outside expected change windows, MFA enrollment `503` (missing/invalid `MFA_ENCRYPTION_KEY`), and `security_events` persistence errors in application logs. Ship `security` target logs off-host with access controls and retention.
+- **Security signals**: alert on spikes in failed logins or `login.throttled` over 15-minute windows, repeated `CSRF_FORBIDDEN` or `401`/`403`/`429` responses, unexpected `INSUFFICIENT_SCOPE` bursts, token creation/revocation and MFA enable/disable (`mfa.enabled`/`mfa.disabled`) outside expected change windows, MFA enrollment `503` (missing/invalid `MFA_ENCRYPTION_KEY`), and `security_events` persistence errors in application logs. Ship `security` target logs off-host with access controls and retention.
 - **Backups**: alert on missing scheduled backup output, non-zero `scripts/backup-db.sh` exit, failed off-host copy, and failed restore drills. Watch disk space and PostgreSQL volume health.
 - **Edge/deployment**: alert on TLS certificate expiry or renewal failure, HTTP→HTTPS redirect failures, missing HSTS on HTTPS responses, backend/MCP restarts, and unexpected published ports. Use the dev compose logging limits (`json-file`, 10 MB × 3) as a local baseline; centralize logs in production.
 - **Administrative changes**: record who deploys, rotates keys/passwords, revokes tokens, and runs retention purges; never include secrets in alert payloads or tickets.
@@ -195,7 +202,7 @@ Run purge jobs in a controlled maintenance window, verify backup/archival first,
 
 1. **Contain**: from a trusted session, revoke all API tokens (`DELETE /api/tokens`) and other sessions (`DELETE /api/sessions` / logout); block the source IP/CIDR or disable exposed ports at the edge if needed. If `DATABASE_URL` credentials or `MFA_ENCRYPTION_KEY` are exposed, rotate them (DB password in Dokploy/Postgres; MFA key rotation invalidates existing TOTP enrollments and requires re-enrollment). Escalate destructive actions to the owner.
 2. **Preserve evidence before restarting/purging**: export relevant `security_events` rows and application/MCP logs, note UTC timestamps, capture a fresh backup if safe, and record the MCP audit ring buffer contents (it is lost on restart).
-3. **Assess scope**: query failed/successful logins, throttles, session/logout revocations, token create/revoke events, and source IP/user-agent patterns. Confirm whether browser sessions, API tokens, or DB data were affected; check `/ready`, TLS/edge logs, and recent deployments.
+3. **Assess scope**: query failed/successful logins, throttles, session/logout revocations, token create/revoke events, MFA enable/disable events, and source IP/user-agent patterns. Confirm whether browser sessions, API tokens, or DB data were affected; check `/ready`, TLS/edge logs, and recent deployments.
 4. **Eradicate and recover**: remove the cause (patch, rotate credentials, revoke tokens, fix edge config), restore data only from a verified clean backup using the restore procedure into a fresh database, then redeploy. Verify `/health`, `/ready`, `/healthz`, HTTPS redirect/HSTS, cookie flags, token scopes/revocation, and backup/restore path.
 5. **Close out**: document timeline, impact, credentials rotated, owner approvals, and follow-up controls/tests; confirm secret scanning/push protection and monitoring alerts remain enabled, and update this runbook if procedures changed.
 

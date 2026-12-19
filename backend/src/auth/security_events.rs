@@ -34,7 +34,9 @@
 //! - `sessions.revoked`: `user_id`, `revoked` (sibling sessions closed);
 //! - `token.created`: `user_id`, `token_id`, `prefix`, `expires_at`;
 //! - `token.revoked`: `user_id`, `token_id`;
-//! - `tokens.revoked_all`: `user_id`, `revoked` (tokens closed).
+//! - `tokens.revoked_all`: `user_id`, `revoked` (tokens closed);
+//! - `mfa.enabled`: `user_id`;
+//! - `mfa.disabled`: `user_id`;
 //!
 //! Limitations (documented on purpose, not a complete audit solution):
 //!
@@ -158,6 +160,10 @@ pub enum SecurityEvent {
     TokenRevoked { user_id: Uuid, token_id: Uuid },
     /// Every still-live API token of the caller was revoked.
     TokensRevoked { user_id: Uuid, revoked: u64 },
+    /// MFA enrollment was confirmed and activated.
+    MfaEnabled { user_id: Uuid },
+    /// MFA was disabled after password + factor verification.
+    MfaDisabled { user_id: Uuid },
 }
 
 /// Event names persisted in `security_events.event`.
@@ -169,6 +175,8 @@ pub(crate) const EVENT_SESSIONS_REVOKED: &str = "sessions.revoked";
 pub(crate) const EVENT_TOKEN_CREATED: &str = "token.created";
 pub(crate) const EVENT_TOKEN_REVOKED: &str = "token.revoked";
 pub(crate) const EVENT_TOKENS_REVOKED: &str = "tokens.revoked_all";
+pub(crate) const EVENT_MFA_ENABLED: &str = "mfa.enabled";
+pub(crate) const EVENT_MFA_DISABLED: &str = "mfa.disabled";
 
 const INSERT_SECURITY_EVENT_SQL: &str = "INSERT INTO security_events (event, user_id, account_ref, ip, user_agent, success, detail) VALUES ($1,$2,$3,$4,$5,$6,$7)";
 /// Upper bound on the best-effort audit insert, so a sick/unreachable database
@@ -388,6 +396,20 @@ pub(crate) async fn persist_tokens_revoked(pool: &sqlx::PgPool, user_id: Uuid, r
     persist(pool, &event).await;
 }
 
+/// Emit `mfa.enabled` to tracing/the test sink and persist it (round 10).
+pub(crate) async fn persist_mfa_enabled(pool: &sqlx::PgPool, user_id: Uuid) {
+    let event = SecurityEvent::MfaEnabled { user_id };
+    emit(event.clone());
+    persist(pool, &event).await;
+}
+
+/// Emit `mfa.disabled` to tracing/the test sink and persist it (round 10).
+pub(crate) async fn persist_mfa_disabled(pool: &sqlx::PgPool, user_id: Uuid) {
+    let event = SecurityEvent::MfaDisabled { user_id };
+    emit(event.clone());
+    persist(pool, &event).await;
+}
+
 /// Persist one already-redacted event to `security_events` (S5).
 ///
 /// The mapping is total and fixed, so only the documented fields ever reach a
@@ -499,6 +521,24 @@ pub(crate) async fn persist(pool: &sqlx::PgPool, event: &SecurityEvent) {
             None,
             true,
             json!({ "revoked": revoked }),
+        ),
+        SecurityEvent::MfaEnabled { user_id } => (
+            EVENT_MFA_ENABLED,
+            Some(*user_id),
+            None,
+            None,
+            None,
+            true,
+            json!({}),
+        ),
+        SecurityEvent::MfaDisabled { user_id } => (
+            EVENT_MFA_DISABLED,
+            Some(*user_id),
+            None,
+            None,
+            None,
+            true,
+            json!({}),
         ),
     };
 
@@ -622,6 +662,18 @@ fn emit(event: SecurityEvent) {
             %user_id,
             revoked,
             "all api tokens revoked"
+        ),
+        SecurityEvent::MfaEnabled { user_id } => tracing::info!(
+            target: "security",
+            event = "mfa.enabled",
+            %user_id,
+            "mfa enabled"
+        ),
+        SecurityEvent::MfaDisabled { user_id } => tracing::info!(
+            target: "security",
+            event = "mfa.disabled",
+            %user_id,
+            "mfa disabled"
         ),
     }
 }
@@ -782,9 +834,11 @@ mod tests {
         token_created(user, token, "pd_Ab12CdEf", None);
         token_revoked(user, token);
         tokens_revoked(user, 4);
+        emit(SecurityEvent::MfaEnabled { user_id: user });
+        emit(SecurityEvent::MfaDisabled { user_id: user });
 
         let events = take_events();
-        assert_eq!(events.len(), 8, "got {events:?}");
+        assert_eq!(events.len(), 10, "got {events:?}");
         assert!(matches!(
             &events[0],
             SecurityEvent::LoginSuccess {
@@ -811,6 +865,14 @@ mod tests {
         assert!(matches!(
             &events[7],
             SecurityEvent::TokensRevoked { revoked: 4, .. }
+        ));
+        assert!(matches!(
+            &events[8],
+            SecurityEvent::MfaEnabled { user_id: event_user } if *event_user == user
+        ));
+        assert!(matches!(
+            &events[9],
+            SecurityEvent::MfaDisabled { user_id: event_user } if *event_user == user
         ));
 
         let rendered = format!("{events:?}");
@@ -875,6 +937,8 @@ mod tests {
         token_created(user, token, "pd_Ab12Cd", None);
         token_revoked(user, token);
         tokens_revoked(user, 4);
+        emit(SecurityEvent::MfaEnabled { user_id: user });
+        emit(SecurityEvent::MfaDisabled { user_id: user });
         let captured =
             String::from_utf8_lossy(&sink.0.lock().expect("log buffer lock")).to_string();
 
@@ -951,6 +1015,16 @@ mod tests {
                 "tokens.revoked_all must log {field}: {all}"
             );
         }
+        let mfa_enabled = line_for(&captured, "mfa.enabled");
+        assert!(
+            mfa_enabled.contains("user_id="),
+            "mfa.enabled must log user_id: {mfa_enabled}"
+        );
+        let mfa_disabled = line_for(&captured, "mfa.disabled");
+        assert!(
+            mfa_disabled.contains("user_id="),
+            "mfa.disabled must log user_id: {mfa_disabled}"
+        );
         for forbidden in ["owner@example.com", "ghost@example.com", "Bearer"] {
             assert!(
                 !captured.contains(forbidden),
@@ -1045,6 +1119,8 @@ mod tests {
                 user_id,
                 revoked: 3,
             },
+            SecurityEvent::MfaEnabled { user_id },
+            SecurityEvent::MfaDisabled { user_id },
         ];
         for event in &events {
             persist(&pool, event).await;
@@ -1059,7 +1135,7 @@ mod tests {
         .fetch_all(&pool)
         .await
         .expect("read persisted security events");
-        assert_eq!(rows.len(), 8, "one row per event variant: {rows:?}");
+        assert_eq!(rows.len(), 10, "one row per event variant: {rows:?}");
         let expected_ip = ip().to_string();
 
         // login.success
@@ -1131,11 +1207,37 @@ mod tests {
         assert!(rows[7].5);
         assert_eq!(rows[7].6, json!({"revoked": 3}));
 
+        // mfa.enabled
+        assert_eq!(rows[8].0, "mfa.enabled");
+        assert_eq!(rows[8].1, Some(user_id));
+        assert_eq!(rows[8].2, None);
+        assert_eq!(rows[8].3, None);
+        assert_eq!(rows[8].4, None);
+        assert!(rows[8].5);
+        assert_eq!(rows[8].6, json!({}));
+
+        // mfa.disabled
+        assert_eq!(rows[9].0, "mfa.disabled");
+        assert_eq!(rows[9].1, Some(user_id));
+        assert_eq!(rows[9].2, None);
+        assert_eq!(rows[9].3, None);
+        assert_eq!(rows[9].4, None);
+        assert!(rows[9].5);
+        assert_eq!(rows[9].6, json!({}));
+
         let rendered = format!("{rows:?}");
-        assert!(
-            !rendered.contains(&email),
-            "persisted events must carry the pseudonym, not the address: {rendered}"
-        );
+        for forbidden in [
+            email.as_str(),
+            "not-a-real-hash",
+            "password",
+            "token_hash",
+            "Bearer",
+        ] {
+            assert!(
+                !rendered.to_lowercase().contains(&forbidden.to_lowercase()),
+                "persisted events leaked {forbidden:?}: {rendered}"
+            );
+        }
 
         delete_rows().await;
         sqlx::query("DELETE FROM users WHERE id = $1")

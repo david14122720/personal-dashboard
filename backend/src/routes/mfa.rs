@@ -250,6 +250,7 @@ pub async fn enable_handler(
             .map_err(|_| AppError::Internal)?;
     }
     tx.commit().await.map_err(|_| AppError::Internal)?;
+    security_events::persist_mfa_enabled(&state.pool, user_id).await;
     Ok((
         no_store_headers(),
         Json(MfaEnableResponse { recovery_codes }),
@@ -301,36 +302,22 @@ pub async fn disable_handler(
         return Err(AppError::Auth);
     }
     let code = body.code.trim();
-    if is_six_digit_code(code) {
+    let is_totp = is_six_digit_code(code);
+    if is_totp {
         let secret = decrypt_secret(&key, &ciphertext, &user_id).map_err(|_| AppError::Internal)?;
         let Some(_matched_step) =
             verify_totp_code(&secret, code, Utc::now().timestamp(), last_used_step)
         else {
             return Err(AppError::Auth);
         };
-        let mut tx = state
-            .pool
-            .begin()
-            .await
-            .map_err(|_| AppError::Internal)?;
-        sqlx::query(DELETE_RECOVERY_SQL)
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|_| AppError::Internal)?;
-        sqlx::query(DELETE_MFA_SQL)
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|_| AppError::Internal)?;
-        tx.commit().await.map_err(|_| AppError::Internal)?;
-    } else {
+    }
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(|_| AppError::Internal)?;
+    if !is_totp {
         let hash = hash_recovery_code(code);
-        let mut tx = state
-            .pool
-            .begin()
-            .await
-            .map_err(|_| AppError::Internal)?;
         let consumed: Option<Uuid> = sqlx::query_scalar(CONSUME_RECOVERY_SQL)
             .bind(user_id)
             .bind(hash)
@@ -340,18 +327,19 @@ pub async fn disable_handler(
         if consumed.is_none() {
             return Err(AppError::Auth);
         }
-        sqlx::query(DELETE_RECOVERY_SQL)
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|_| AppError::Internal)?;
-        sqlx::query(DELETE_MFA_SQL)
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|_| AppError::Internal)?;
-        tx.commit().await.map_err(|_| AppError::Internal)?;
     }
+    sqlx::query(DELETE_RECOVERY_SQL)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| AppError::Internal)?;
+    sqlx::query(DELETE_MFA_SQL)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| AppError::Internal)?;
+    tx.commit().await.map_err(|_| AppError::Internal)?;
+    security_events::persist_mfa_disabled(&state.pool, user_id).await;
     Ok(Json(MfaDisableResponse { disabled: true }))
 }
 
@@ -756,6 +744,17 @@ mod tests {
             "enable response carries recovery codes and must not be cached"
         );
         assert_eq!(enabled.recovery_codes.len(), 10);
+        let enabled_events: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM security_events WHERE user_id = $1 AND event = 'mfa.enabled'",
+        )
+        .bind(user_id)
+        .fetch_one(&pool)
+        .await
+        .expect("mfa.enabled row");
+        assert_eq!(
+            enabled_events, 1,
+            "successful MFA enable must persist one mfa.enabled event"
+        );
         let stored_hashes: Vec<String> = sqlx::query_scalar(
             "SELECT code_hash FROM mfa_recovery_codes WHERE user_id = $1 ORDER BY code_hash",
         )
@@ -1282,6 +1281,14 @@ mod tests {
         let raw_session = seed_session(&pool, user_id).await;
         let headers = session_headers(&raw_session);
         let (secret, _recovery, matched_step) = enroll_mfa(&state, &headers).await;
+        let enabled_events: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM security_events WHERE user_id = $1 AND event = 'mfa.enabled'",
+        )
+        .bind(user_id)
+        .fetch_one(&pool)
+        .await
+        .expect("mfa.enabled row");
+        assert_eq!(enabled_events, 1, "enrollment must persist mfa.enabled");
 
         let next_code = code_for_next_step(&secret, matched_step);
         // Wrong password -> generic 401 and rows untouched.
@@ -1347,6 +1354,17 @@ mod tests {
                 .await
                 .expect("count recovery rows");
         assert_eq!((mfa_rows, recovery_rows), (0, 0));
+        let disabled_events: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM security_events WHERE user_id = $1 AND event = 'mfa.disabled'",
+        )
+        .bind(user_id)
+        .fetch_one(&pool)
+        .await
+        .expect("mfa.disabled row");
+        assert_eq!(
+            disabled_events, 1,
+            "successful MFA disable must persist one mfa.disabled event"
+        );
         let Json(status) = status_handler(State(state.clone()), headers.clone())
             .await
             .expect("status after disable");
@@ -1368,6 +1386,14 @@ mod tests {
         let raw_session = seed_session(&pool, user_id).await;
         let headers = session_headers(&raw_session);
         let (_secret, recovery_codes, _step) = enroll_mfa(&state, &headers).await;
+        let enabled_events: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM security_events WHERE user_id = $1 AND event = 'mfa.enabled'",
+        )
+        .bind(user_id)
+        .fetch_one(&pool)
+        .await
+        .expect("mfa.enabled row");
+        assert_eq!(enabled_events, 1, "enrollment must persist mfa.enabled");
         let input = recovery_codes[0].replace('-', "").to_lowercase();
         let Json(disabled) = disable_handler(
             State(state.clone()),
@@ -1387,6 +1413,17 @@ mod tests {
                 .await
                 .expect("count user_mfa");
         assert_eq!(mfa_rows, 0);
+        let disabled_events: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM security_events WHERE user_id = $1 AND event = 'mfa.disabled'",
+        )
+        .bind(user_id)
+        .fetch_one(&pool)
+        .await
+        .expect("mfa.disabled row");
+        assert_eq!(
+            disabled_events, 1,
+            "recovery-code MFA disable must persist one mfa.disabled event"
+        );
         cleanup(&pool, user_id, &email).await;
     }
 

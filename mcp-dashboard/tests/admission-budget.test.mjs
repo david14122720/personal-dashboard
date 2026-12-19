@@ -110,3 +110,60 @@ test("S2: the limiter stays bounded under distinct sources", () => {
   }
   assert.equal(limiter.size, 2, "the key table must not grow past its cap");
 });
+
+test("S9: admission refusals log at most once per 60 seconds", async (t) => {
+  let clock = 0;
+  const { base } = await boot(t, {
+    admissionPerWindow: 1,
+    admissionWindowMs: 60_000,
+    now: () => clock,
+  });
+  const originalError = console.error;
+  const refusalLogs = [];
+  console.error = (...args) => {
+    const message = args.map(String).join(" ");
+    if (message.includes("admission refused")) refusalLogs.push(message);
+  };
+  try {
+    const admitted = await readResponse(
+      await postRpc(base, { body: INITIALIZE, token: "pd_one" }),
+    );
+    assert.equal(admitted.status, 200);
+    assert.equal(refusalLogs.length, 0, "an admitted request logs no refusal");
+
+    const refusedOnce = await postRpc(base, { body: INITIALIZE, token: "pd_two" });
+    assert.equal(refusedOnce.status, 429);
+    await refusedOnce.text();
+    assert.equal(refusalLogs.length, 1, "the first refusal logs once");
+
+    const refusedTwice = await postRpc(base, { body: INITIALIZE, token: "pd_three" });
+    assert.equal(refusedTwice.status, 429);
+    await refusedTwice.text();
+    assert.equal(
+      refusalLogs.length,
+      1,
+      "a second refusal inside the same 60 s window is not logged again",
+    );
+
+    clock += 60_001;
+    const refilled = await readResponse(
+      await postRpc(base, { body: INITIALIZE, token: "pd_four" }),
+    );
+    assert.equal(refilled.status, 200, "the admission window refills after 60 s");
+    assert.equal(refusalLogs.length, 1, "an admitted request still logs no refusal");
+
+    const refusedAfterWindow = await postRpc(base, {
+      body: INITIALIZE,
+      token: "pd_five",
+    });
+    assert.equal(refusedAfterWindow.status, 429);
+    await refusedAfterWindow.text();
+    assert.equal(
+      refusalLogs.length,
+      2,
+      "the first refusal after the 60 s log window is logged again",
+    );
+  } finally {
+    console.error = originalError;
+  }
+});
