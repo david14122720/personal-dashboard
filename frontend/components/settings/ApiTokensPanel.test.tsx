@@ -1,5 +1,5 @@
 import { createElement as h } from "react";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
@@ -16,7 +16,7 @@ interface Row {
   id: string;
   name: string;
   prefix: string;
-  scopes: unknown[];
+  scopes: string[];
   expires_at: string | null;
   last_used_at: string | null;
   revoked_at: string | null;
@@ -28,7 +28,7 @@ function row(id: string, name: string, overrides: Partial<Row> = {}): Row {
     id,
     name,
     prefix: "pd_Ab12Cd",
-    scopes: [],
+    scopes: ["read", "write"],
     expires_at: "2026-10-18T00:00:00Z",
     last_used_at: null,
     revoked_at: null,
@@ -37,7 +37,11 @@ function row(id: string, name: string, overrides: Partial<Row> = {}): Row {
   };
 }
 
-let rows: Row[] = [];
+let rows: Row[] = [
+  row("11111111-1111-1111-1111-111111111111", "cli"),
+  row("22222222-2222-2222-2222-222222222222", "sync"),
+];
+const createBodies: unknown[] = [];
 let revokeAllCalls = 0;
 let revokeAllFailure = false;
 
@@ -47,6 +51,25 @@ const server = setupServer(
     HttpResponse.json({ id: "u1", email: "you@example.com", display_name: "You" }),
   ),
   http.get("http://test.local/api/tokens", () => HttpResponse.json(rows)),
+  http.post("http://test.local/api/tokens", async ({ request }) => {
+    const body = (await request.json()) as {
+      name: string;
+      expires_in_days?: number;
+      scopes?: string[];
+    };
+    createBodies.push(body);
+    return HttpResponse.json(
+      {
+        id: "33333333-3333-3333-3333-333333333333",
+        name: body.name,
+        token: "pd_newRawSecret",
+        prefix: "pd_newRaw",
+        scopes: body.scopes ?? ["read", "write"],
+        expires_at: body.expires_in_days ? "2026-10-18T00:00:00Z" : null,
+      },
+      { status: 201 },
+    );
+  }),
   http.delete("http://test.local/api/tokens", () => {
     revokeAllCalls += 1;
     if (revokeAllFailure) {
@@ -67,6 +90,7 @@ afterEach(() => {
   server.resetHandlers();
   document.title = "";
   rows = [row("11111111-1111-1111-1111-111111111111", "cli"), row("22222222-2222-2222-2222-222222222222", "sync")];
+  createBodies.length = 0;
   revokeAllCalls = 0;
   revokeAllFailure = false;
   vi.restoreAllMocks();
@@ -76,6 +100,68 @@ afterAll(() => server.close());
 function renderPanel() {
   return render(h(ApiTokensPanel, null));
 }
+
+describe("ApiTokensPanel scopes (S7)", () => {
+  it("checks Lectura and Escritura by default and sends both on create", async () => {
+    renderPanel();
+    expect(await screen.findByText("cli")).toBeInTheDocument();
+
+    const read = screen.getByLabelText("Lectura") as HTMLInputElement;
+    const write = screen.getByLabelText("Escritura") as HTMLInputElement;
+    expect(read.checked).toBe(true);
+    expect(write.checked).toBe(true);
+
+    fireEvent.change(screen.getByPlaceholderText("Ej. CLI personal"), {
+      target: { value: "scoped" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Crear token" }));
+
+    await screen.findByText("Token creado");
+    expect(createBodies).toEqual([
+      { name: "scoped", expires_in_days: 180, scopes: ["read", "write"] },
+    ]);
+  });
+
+  it("requires at least one scope and sends only the selected scopes", async () => {
+    renderPanel();
+    expect(await screen.findByText("cli")).toBeInTheDocument();
+
+    fireEvent.change(screen.getByPlaceholderText("Ej. CLI personal"), {
+      target: { value: "solo lectura" },
+    });
+    fireEvent.click(screen.getByLabelText("Lectura"));
+    fireEvent.click(screen.getByLabelText("Escritura"));
+    fireEvent.click(screen.getByRole("button", { name: "Crear token" }));
+
+    expect(await screen.findByText("Elegí al menos un permiso.")).toBeInTheDocument();
+    expect(createBodies).toEqual([]);
+
+    fireEvent.click(screen.getByLabelText("Lectura"));
+    fireEvent.click(screen.getByRole("button", { name: "Crear token" }));
+
+    await waitFor(() => expect(createBodies).toHaveLength(1));
+    expect(createBodies[0]).toEqual({
+      name: "solo lectura",
+      expires_in_days: 180,
+      scopes: ["read"],
+    });
+  });
+
+  it("displays each token's scopes in the list", async () => {
+    rows = [
+      row("11111111-1111-1111-1111-111111111111", "cli", { scopes: ["read"] }),
+      row("22222222-2222-2222-2222-222222222222", "sync", { scopes: ["read", "write"] }),
+      row("33333333-3333-3333-3333-333333333333", "legacy", { scopes: [] }),
+    ];
+    renderPanel();
+    expect(await screen.findByText("cli")).toBeInTheDocument();
+
+    const list = screen.getByRole("list");
+    expect(within(list).getByText("Lectura")).toBeInTheDocument();
+    expect(within(list).getByText("Lectura, Escritura")).toBeInTheDocument();
+    expect(within(list).getByText("Sin permisos")).toBeInTheDocument();
+  });
+});
 
 describe("ApiTokensPanel revoke-all (F-13)", () => {
   it("closes every token after one confirmation and reports the count", async () => {

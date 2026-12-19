@@ -18,7 +18,7 @@ const server = setupServer(
         id: "11111111-1111-1111-1111-111111111111",
         name: "cli",
         prefix: "pd_Ab12Cd",
-        scopes: [],
+        scopes: ["read", "write"],
         expires_at: "2026-10-18T00:00:00Z",
         last_used_at: null,
         revoked_at: null,
@@ -29,7 +29,11 @@ const server = setupServer(
   http.post("http://test.local/api/tokens", async ({ request }) => {
     const body = await request.json();
     seenBodies.push(body);
-    const { name, expires_in_days } = body as { name: string; expires_in_days?: number };
+    const { name, expires_in_days, scopes } = body as {
+      name: string;
+      expires_in_days?: number;
+      scopes?: string[];
+    };
     if (name === "duplicado") {
       return HttpResponse.json(
         { code: "CONFLICT", message: "a token with this name already exists" },
@@ -42,6 +46,7 @@ const server = setupServer(
         name,
         token: "pd_rawSecretOnlyOnce",
         prefix: "pd_rawSec",
+        scopes: scopes ?? ["read", "write"],
         expires_at: expires_in_days ? "2026-10-18T00:00:00Z" : null,
       },
       { status: 201 },
@@ -89,6 +94,7 @@ describe("tokens api", () => {
     const tokens = await listTokens();
     expect(tokens).toHaveLength(1);
     expect(tokens[0]).toMatchObject({ name: "cli", prefix: "pd_Ab12Cd" });
+    expect(tokens[0].scopes).toEqual(["read", "write"]);
     expect(tokens[0]).not.toHaveProperty("token");
   });
 
@@ -104,6 +110,14 @@ describe("tokens api", () => {
     expect(created.expires_at).toBeNull();
     expect(seenBodies).toEqual([{ name: "permanente" }]);
     expect(seenBodies[0]).not.toHaveProperty("expires_in_days");
+  });
+
+  it("sends the requested scopes when provided", async () => {
+    const created = await createToken("lectura", 30, ["read"]);
+    expect(created.scopes).toEqual(["read"]);
+    expect(seenBodies).toEqual([
+      { name: "lectura", expires_in_days: 30, scopes: ["read"] },
+    ]);
   });
 
   it("surfaces duplicate names as a 409 ApiError", async () => {

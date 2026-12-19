@@ -22,7 +22,7 @@ interface Row {
   id: string;
   name: string;
   prefix: string;
-  scopes: unknown[];
+  scopes: string[];
   expires_at: string | null;
   last_used_at: string | null;
   revoked_at: string | null;
@@ -41,7 +41,7 @@ function seedRows(): Row[] {
       id: "11111111-1111-1111-1111-111111111111",
       name: "cli",
       prefix: "pd_Ab12Cd",
-      scopes: [],
+      scopes: ["read", "write"],
       expires_at: null,
       last_used_at: null,
       revoked_at: null,
@@ -64,13 +64,17 @@ const server = setupServer(
     return HttpResponse.json(getMode === "empty" ? [] : rows);
   }),
   http.post("http://test.local/api/tokens", async ({ request }) => {
-    const body = (await request.json()) as { name: string; expires_in_days?: number };
+    const body = (await request.json()) as {
+      name: string;
+      expires_in_days?: number;
+      scopes?: string[];
+    };
     seenPosts.push(body);
     const created: Row = {
       id: "22222222-2222-2222-2222-222222222222",
       name: body.name,
       prefix: "pd_NeWtok",
-      scopes: [],
+      scopes: body.scopes ?? ["read", "write"],
       expires_at: body.expires_in_days ? "2026-10-18T00:00:00Z" : null,
       last_used_at: null,
       revoked_at: null,
@@ -83,6 +87,7 @@ const server = setupServer(
         name: created.name,
         token: "pd_rawSecretOnlyOnce",
         prefix: created.prefix,
+        scopes: created.scopes,
         expires_at: created.expires_at,
       },
       { status: 201 },
@@ -185,13 +190,34 @@ describe("tokens page", () => {
     expect(
       screen.getByText("Copia este token ahora. No se mostrará más."),
     ).toBeInTheDocument();
-    expect(seenPosts).toEqual([{ name: "automatización", expires_in_days: 30 }]);
+    expect(seenPosts).toEqual([
+      { name: "automatización", expires_in_days: 30, scopes: ["read", "write"] },
+    ]);
     // The new token joins the list (refresh) while the raw stays visible once.
     expect(await screen.findByText("automatización")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Copiar" }));
     await waitFor(() => expect(writeText).toHaveBeenCalledWith("pd_rawSecretOnlyOnce"));
     expect(await screen.findByText("¡Copiado!")).toBeInTheDocument();
+  });
+
+  it("creates a token with only the selected scope and lists it", async () => {
+    render(h(TokensPage, null));
+    expect(await screen.findByText("cli")).toBeInTheDocument();
+
+    fireEvent.change(screen.getByPlaceholderText("Ej. CLI personal"), {
+      target: { value: "solo escritura" },
+    });
+    fireEvent.click(screen.getByLabelText("Lectura"));
+    fireEvent.click(screen.getByRole("button", { name: "Crear token" }));
+
+    expect(await screen.findByText("Token creado")).toBeInTheDocument();
+    expect(seenPosts).toEqual([
+      { name: "solo escritura", expires_in_days: 180, scopes: ["write"] },
+    ]);
+    const list = screen.getByRole("list");
+    expect(within(list).getByText("solo escritura")).toBeInTheDocument();
+    expect(within(list).getByText("Escritura")).toBeInTheDocument();
   });
 
   it("asks for confirmation before revoking and refreshes the list", async () => {

@@ -8,12 +8,17 @@
 
 import { apiDelete, apiFetch, apiGet, apiPost, toApiError } from "@/lib/api/client";
 
+/** S7: a token scope is a non-empty subset of `["read", "write"]`. */
+export type TokenScope = "read" | "write";
+
+export const TOKEN_SCOPES: readonly TokenScope[] = ["read", "write"];
+
 /** List/revoke shape: metadata only, never the raw secret nor its hash. */
 export interface ApiToken {
   id: string;
   name: string;
   prefix: string;
-  scopes: unknown;
+  scopes: TokenScope[];
   expires_at: string | null;
   last_used_at: string | null;
   revoked_at: string | null;
@@ -27,6 +32,7 @@ export interface CreatedToken {
   /** Raw `pd_…` secret. Shown to the user once, then dropped. */
   token: string;
   prefix: string;
+  scopes: TokenScope[];
   expires_at: string | null;
 }
 
@@ -34,11 +40,18 @@ export function listTokens(): Promise<ApiToken[]> {
   return apiGet<ApiToken[]>("/tokens");
 }
 
-export function createToken(name: string, expires_in_days?: number): Promise<CreatedToken> {
-  const body: { name: string; expires_in_days?: number } = { name };
+export function createToken(
+  name: string,
+  expires_in_days?: number,
+  scopes?: TokenScope[],
+): Promise<CreatedToken> {
+  const body: { name: string; expires_in_days?: number; scopes?: TokenScope[] } = { name };
   // `deny_unknown_fields` server-side: omit the key instead of sending null.
   if (expires_in_days !== undefined) {
     body.expires_in_days = expires_in_days;
+  }
+  if (scopes !== undefined) {
+    body.scopes = scopes;
   }
   return apiPost<CreatedToken>("/tokens", body);
 }

@@ -6,7 +6,15 @@ import { VerifiedIcon } from "@/components/dashboard/icons";
 import { deck } from "@/components/ui/deckStyles";
 import { t } from "@/lib/i18n";
 import { checkSession } from "@/lib/api/client";
-import { createToken, listTokens, revokeAllTokens, revokeToken, type ApiToken, type CreatedToken } from "@/lib/api/tokens";
+import {
+  createToken,
+  listTokens,
+  revokeAllTokens,
+  revokeToken,
+  type ApiToken,
+  type CreatedToken,
+  type TokenScope,
+} from "@/lib/api/tokens";
 
 // F-13: the backend caps `expires_in_days` at 180, so the picker never offers a
 // lifetime the API would reject with 422. There is no "never expires" option:
@@ -14,6 +22,7 @@ import { createToken, listTokens, revokeAllTokens, revokeToken, type ApiToken, t
 // means the 180-day ceiling.
 const EXPIRY_OPTIONS = ["30", "90", "180"] as const;
 const DEFAULT_EXPIRY = "180";
+const SCOPE_OPTIONS: readonly TokenScope[] = ["read", "write"];
 
 /** S3(e): the one-shot raw secret is the only copy the user will ever get, but
  * it must not stay in component state (or in the DOM) longer than it takes to
@@ -34,6 +43,17 @@ function statusOf(token: ApiToken): "revoked" | "expired" | "active" {
   return "active";
 }
 
+function scopeLabel(scope: string): string {
+  if (scope === "read") return t("tokens.scopeRead");
+  if (scope === "write") return t("tokens.scopeWrite");
+  return scope;
+}
+
+function formatScopes(scopes: TokenScope[] | undefined): string {
+  if (!Array.isArray(scopes) || scopes.length === 0) return t("tokens.noScopes");
+  return scopes.map(scopeLabel).join(", ");
+}
+
 export default function ApiTokensPanel() {
   const [tokens, setTokens] = useState<ApiToken[]>([]);
   const [loading, setLoading] = useState(true);
@@ -41,6 +61,10 @@ export default function ApiTokensPanel() {
   const [actionError, setActionError] = useState<string | null>(null);
   const [name, setName] = useState("");
   const [expiry, setExpiry] = useState<string>(DEFAULT_EXPIRY);
+  const [scopes, setScopes] = useState<Record<TokenScope, boolean>>({
+    read: true,
+    write: true,
+  });
   const [creating, setCreating] = useState(false);
   const [created, setCreated] = useState<CreatedToken | null>(null);
   const [copied, setCopied] = useState(false);
@@ -90,15 +114,21 @@ export default function ApiTokensPanel() {
       setActionError(t("tokens.nameRequired"));
       return;
     }
+    const selectedScopes = SCOPE_OPTIONS.filter((scope) => scopes[scope]);
+    if (selectedScopes.length === 0) {
+      setActionError(t("tokens.scopesRequired"));
+      return;
+    }
     setCreating(true);
     setActionError(null);
     setCopied(false);
     setRevokedAll(null);
     try {
-      const result = await createToken(trimmed, Number(expiry));
+      const result = await createToken(trimmed, Number(expiry), selectedScopes);
       setCreated(result);
       setName("");
       setExpiry(DEFAULT_EXPIRY);
+      setScopes({ read: true, write: true });
       setTokens(await listTokens());
     } catch {
       setActionError(t("tokens.createFailed"));
@@ -240,6 +270,27 @@ export default function ApiTokensPanel() {
                 ))}
               </select>
             </label>
+            <fieldset className="flex flex-col gap-2">
+              <legend className={deck.fieldLabel}>{t("tokens.scopesLabel")}</legend>
+              <div className="flex flex-wrap gap-4">
+                {SCOPE_OPTIONS.map((scope) => (
+                  <label
+                    key={scope}
+                    className="flex min-h-11 cursor-pointer items-center gap-2 text-sm text-instrument"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={scopes[scope]}
+                      onChange={(e) =>
+                        setScopes((prev) => ({ ...prev, [scope]: e.target.checked }))
+                      }
+                      className="h-4 w-4 shrink-0 cursor-pointer rounded border-hair bg-deck accent-sky-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-signal"
+                    />
+                    <span>{scopeLabel(scope)}</span>
+                  </label>
+                ))}
+              </div>
+            </fieldset>
             <button
               type="submit"
               disabled={creating}
@@ -314,6 +365,10 @@ export default function ApiTokensPanel() {
                         <div className="flex gap-1">
                           <dt className={deck.accountCaption}>{t("tokens.lastUsed")}:</dt>
                           <dd>{formatDate(token.last_used_at)}</dd>
+                        </div>
+                        <div className="flex gap-1">
+                          <dt className={deck.accountCaption}>{t("tokens.scopes")}:</dt>
+                          <dd>{formatScopes(token.scopes)}</dd>
                         </div>
                         <div className="flex gap-1">
                           <dt className={deck.accountCaption}>{t("tokens.status")}:</dt>
