@@ -130,9 +130,13 @@ pub fn bearer_hash(token: &str) -> String {
     hash_token(token)
 }
 
-/// Active session lookup: unrevoked, unexpired and owned by an active user
-/// (A4: deactivation stops existing sessions on their next request).
-const SESSION_LOOKUP_SQL: &str = "SELECT s.user_id FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = $1 AND s.revoked_at IS NULL AND s.expires_at > now() AND u.is_active";
+/// Active session lookup: unrevoked, unexpired, not idle beyond
+/// `SESSION_IDLE_MINUTES` ($2) and owned by an active user (A4: deactivation
+/// stops existing sessions on their next request). Round 10 (S3): the CTE
+/// returns the user even when the touch is throttled, while a data-modifying
+/// CTE refreshes `last_seen_at` at most once per 30 seconds so the hot path
+/// does not write on every read.
+const SESSION_LOOKUP_SQL: &str = "WITH candidate AS (SELECT s.id, s.user_id FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = $1 AND s.revoked_at IS NULL AND s.expires_at > now() AND s.last_seen_at > now() - make_interval(mins => $2::int) AND u.is_active), touched AS (UPDATE sessions SET last_seen_at = now() WHERE id IN (SELECT id FROM candidate) AND last_seen_at < now() - interval '30 seconds' RETURNING id) SELECT user_id FROM candidate";
 /// Active API-token lookup: unrevoked, unexpired and owned by an active user.
 ///
 /// F-13: `expires_at` is mandatory here. Legacy rows were inserted without an
@@ -197,8 +201,11 @@ pub async fn resolve_session_token_user_id(
     raw_token: &str,
 ) -> Result<Uuid, AppError> {
     let hash = bearer_hash(raw_token);
+    let idle_minutes = crate::config::session_idle_minutes_from_env()
+        .map_err(|_| AppError::Internal)?;
     let row: Option<(Uuid,)> = sqlx::query_as(SESSION_LOOKUP_SQL)
         .bind(&hash)
+        .bind(idle_minutes as i32)
         .fetch_optional(pool)
         .await
         .map_err(|_| AppError::Internal)?;
@@ -272,6 +279,20 @@ mod tests {
                 "lookup must require an active user, got: {sql}"
             );
         }
+    }
+
+    #[test]
+    fn session_lookup_enforces_idle_timeout_and_touches_activity() {
+        // Round 10 (S3): the idle predicate and the throttled touch must stay
+        // in the SQL, alongside the active-user check pinned above.
+        assert!(
+            SESSION_LOOKUP_SQL.contains("last_seen_at > now() - make_interval(mins => $2::int)"),
+            "the lookup must reject idle-expired sessions, got: {SESSION_LOOKUP_SQL}"
+        );
+        assert!(
+            SESSION_LOOKUP_SQL.contains("UPDATE sessions SET last_seen_at = now()"),
+            "the lookup must refresh last_seen_at on use, got: {SESSION_LOOKUP_SQL}"
+        );
     }
 
     #[test]

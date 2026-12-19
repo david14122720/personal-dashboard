@@ -53,6 +53,51 @@ const API_BODY_LIMIT_BYTES: usize = 2 * 1024 * 1024;
 /// server parse a 2 MiB payload just to reject it after validation.
 const LOGIN_BODY_LIMIT_BYTES: usize = 8 * 1024;
 
+/// Hardening round 10 (S2): HSTS is emitted only on responses to HTTPS
+/// requests, so a plain-HTTP LAN deployment keeps working while an
+/// edge-terminated HTTPS deployment gets a one-year HSTS policy. The app
+/// only sees TLS termination through `X-Forwarded-Proto: https`.
+const HSTS_HEADER_VALUE: &str = "max-age=31536000; includeSubDomains";
+
+/// Hardening round 10 (S2): app-owned Permissions-Policy. The app uses none of
+/// these browser features; the policy denies them to the document and any
+/// same-origin frame it might ever embed.
+const PERMISSIONS_POLICY: &str = "accelerometer=(), camera=(), geolocation=(), gyroscope=(), interest-cohort=(), magnetometer=(), microphone=(), payment=(), usb=()";
+
+/// Whether a request reached the app over HTTPS, directly or via the edge
+/// proxy (`X-Forwarded-Proto`, first value, case-insensitive).
+fn request_is_https(request: &axum::extract::Request) -> bool {
+    let forwarded = request
+        .headers()
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .is_some_and(|proto| proto.trim().eq_ignore_ascii_case("https"));
+    let scheme = request
+        .uri()
+        .scheme_str()
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https"));
+    forwarded || scheme
+}
+
+/// Hardening round 10 (S2): add `Strict-Transport-Security` only when the
+/// request was HTTPS. A plain-HTTP response must never carry HSTS (browsers
+/// ignore it, and emitting it on a LAN HTTP deployment would be misleading).
+async fn hsts_middleware(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let https = request_is_https(&request);
+    let mut response = next.run(request).await;
+    if https {
+        response.headers_mut().insert(
+            HeaderName::from_static("strict-transport-security"),
+            HeaderValue::from_static(HSTS_HEADER_VALUE),
+        );
+    }
+    response
+}
+
 /// Test-only slow handler used to prove the `/api` timeout (DD4).
 #[cfg(test)]
 async fn test_slow_handler() -> &'static str {
@@ -108,7 +153,13 @@ fn api_routes() -> Router<AppState> {
         .route(
             "/login",
             post(routes::login::login_handler)
-                .layer(axum::extract::DefaultBodyLimit::max(LOGIN_BODY_LIMIT_BYTES)),
+                .layer(axum::extract::DefaultBodyLimit::max(LOGIN_BODY_LIMIT_BYTES))
+                // Round 10 (S4): reject cross-origin browser login attempts
+                // before the body extractor or handler runs. Mounted only on
+                // `/login`; API clients without browser headers keep working.
+                .layer(axum::middleware::from_fn(
+                    auth::csrf::login_csrf_middleware,
+                )),
         )
         .route("/logout", post(routes::logout::logout_handler))
         .route("/me", get(routes::me::me_handler))
@@ -407,19 +458,20 @@ fn assemble(
     // one copy of each header even if a handler ever sets one. The layer sits
     // on the outer assembled router, so API JSON, error responses (401/404),
     // the SPA fallback and `ServeDir` are all covered; the request-id/trace
-    // layers stay outermost in `main`. `Permissions-Policy` stays edge-owned
-    // (`edge-security-headers`); the CSP below is the full policy instead of
+    // layers stay outermost in `main`. `Permissions-Policy` is app-owned as of
+    // round 10 (S2); HSTS is added conditionally by `hsts_middleware` below
+    // only for HTTPS requests. The CSP below is the full policy instead of
     // the previous `frame-ancestors 'none'` placeholder.
     //
     // General hardening pass: the cross-origin isolation headers below are
-    // app-owned (unlike `Permissions-Policy`, which the edge serves). The app
-    // is same-origin end to end — the backend serves both the exported
-    // frontend and the API, and every font is self-hosted — so `same-origin`
-    // breaks nothing, while it denies another origin the ability to embed or
-    // open our documents. `X-XSS-Protection: 0` disables the retired legacy
-    // XSS auditors, whose filters introduced their own vulnerabilities; the
-    // CSP is the real XSS defense. `X-Permitted-Cross-Domain-Policies: none`
-    // closes the legacy Flash/PDF crossdomain.xml channel.
+    // app-owned. The app is same-origin end to end — the backend serves both
+    // the exported frontend and the API, and every font is self-hosted — so
+    // `same-origin` breaks nothing, while it denies another origin the ability
+    // to embed or open our documents. `X-XSS-Protection: 0` disables the
+    // retired legacy XSS auditors, whose filters introduced their own
+    // vulnerabilities; the CSP is the real XSS defense.
+    // `X-Permitted-Cross-Domain-Policies: none` closes the legacy Flash/PDF
+    // crossdomain.xml channel.
     //
     // CORS is deliberately absent: the browser app is served same-origin by
     // this same server, so no `Access-Control-Allow-*` header is ever emitted
@@ -455,10 +507,18 @@ fn assemble(
         HeaderValue::from_static("no-referrer"),
     ))
     .layer(SetResponseHeaderLayer::overriding(
+        HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static(PERMISSIONS_POLICY),
+    ))
+    .layer(SetResponseHeaderLayer::overriding(
         HeaderName::from_static("content-security-policy"),
         HeaderValue::try_from(content_security_policy.as_str())
             .expect("the assembled CSP is a valid header value"),
     ))
+    // Round 10 (S2): HSTS only on HTTPS requests (direct TLS scheme or
+    // `X-Forwarded-Proto: https` from the edge). It sits outside the header
+    // overrides, so every response path gets it exactly when TLS is in use.
+    .layer(axum::middleware::from_fn(hsts_middleware))
     // PERF: negotiate gzip/brotli from the client's `Accept-Encoding` for every
     // compressible response — the exported frontend's JS/CSS/HTML, the SPA
     // fallback and the API JSON — instead of shipping them raw. Measured on a
@@ -1264,10 +1324,11 @@ mod api_nest_tests {
         );
     }
 
-    /// SEC-006 plus the hardening pass: the eight app-owned headers must be
-    /// present with exactly these values, and the app must not emit
-    /// `Permissions-Policy` (edge-owned). The CSP must be the full policy, not
-    /// the old `frame-ancestors`-only one.
+    /// SEC-006 plus the hardening pass: the app-owned headers must be present
+    /// with exactly these values. Round 10 (S2): `Permissions-Policy` is now
+    /// app-owned and HSTS is absent on plain-HTTP requests (pinned separately
+    /// by `hsts_header_only_on_https_requests`). The CSP must be the full
+    /// policy, not the old `frame-ancestors`-only one.
     fn assert_security_headers(res: &axum::http::Response<Body>, context: &str) {
         let headers = res.headers();
         assert_eq!(
@@ -1362,13 +1423,83 @@ mod api_nest_tests {
             "0",
             "{context}: x-xss-protection"
         );
+        assert_eq!(
+            headers
+                .get("permissions-policy")
+                .unwrap_or_else(|| panic!("{context}: missing permissions-policy")),
+            "accelerometer=(), camera=(), geolocation=(), gyroscope=(), interest-cohort=(), magnetometer=(), microphone=(), payment=(), usb=()",
+            "{context}: permissions-policy"
+        );
         assert!(
-            headers.get("permissions-policy").is_none(),
-            "{context}: the app must not emit the edge-owned Permissions-Policy"
+            headers.get("strict-transport-security").is_none(),
+            "{context}: a plain-HTTP request must not carry HSTS"
         );
         assert!(
             headers.get("access-control-allow-origin").is_none(),
             "{context}: the app must not emit a cross-origin CORS policy"
+        );
+    }
+
+    /// Round 10 (S2): HSTS is emitted exactly when the request is HTTPS —
+    /// directly or via `X-Forwarded-Proto: https` — and never for plain HTTP.
+    #[tokio::test]
+    async fn hsts_header_only_on_https_requests() {
+        let app = build_router(lazy_state(), None);
+
+        let plain = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            plain.headers().get("strict-transport-security").is_none(),
+            "plain HTTP must not receive HSTS"
+        );
+
+        let https = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .header("x-forwarded-proto", "https")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            https
+                .headers()
+                .get("strict-transport-security")
+                .expect("an HTTPS request must receive HSTS"),
+            "max-age=31536000; includeSubDomains"
+        );
+        assert_eq!(
+            https.headers().get("permissions-policy").unwrap(),
+            "accelerometer=(), camera=(), geolocation=(), gyroscope=(), interest-cohort=(), magnetometer=(), microphone=(), payment=(), usb=()"
+        );
+
+        let forwarded_http = app
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .header("x-forwarded-proto", "http")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            forwarded_http
+                .headers()
+                .get("strict-transport-security")
+                .is_none(),
+            "X-Forwarded-Proto: http must not receive HSTS"
         );
     }
 
@@ -2639,29 +2770,55 @@ mod api_nest_tests {
     async fn csrf_leaves_bearer_requests_alone() {
         // D1: the check is about cookie authentication. An Authorization header
         // (MCP/API tokens included) skips it entirely, while the same request
-        // with only the cookie is rejected.
+        // with only the cookie is rejected. Round 10 (S4): `/api/login` has its
+        // own origin gate independent of bearer auth, so this cookie-CSRF test
+        // uses a normal mutating API route.
         let app = csrf_app();
         let res = app
             .oneshot(
-                login_request(Method::POST)
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/categories")
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .header(axum::http::header::HOST, "dashboard.example")
+                    .header(
+                        axum::http::header::COOKIE,
+                        format!(
+                            "{}={}",
+                            auth::middleware::SESSION_COOKIE_NAME,
+                            "some-session-token"
+                        ),
+                    )
                     .header(axum::http::header::AUTHORIZATION, "Bearer pd_api_token")
                     .header(axum::http::header::ORIGIN, "http://evil.example")
-                    .body(empty_login_body())
+                    .body(Body::from(r#"{"name":"c","kind":"finance"}"#))
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(
+        assert_ne!(
             res.status(),
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "a bearer request must not be subject to the CSRF check"
+            StatusCode::FORBIDDEN,
+            "a bearer request must not be subject to the cookie CSRF check"
         );
         let app = csrf_app();
         let res = app
             .oneshot(
-                login_request(Method::POST)
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/categories")
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .header(axum::http::header::HOST, "dashboard.example")
+                    .header(
+                        axum::http::header::COOKIE,
+                        format!(
+                            "{}={}",
+                            auth::middleware::SESSION_COOKIE_NAME,
+                            "some-session-token"
+                        ),
+                    )
                     .header(axum::http::header::ORIGIN, "http://evil.example")
-                    .body(empty_login_body())
+                    .body(Body::from(r#"{"name":"c","kind":"finance"}"#))
                     .unwrap(),
             )
             .await
@@ -2674,11 +2831,13 @@ mod api_nest_tests {
     }
 
     #[tokio::test]
-    async fn csrf_ignores_requests_without_a_session_cookie() {
-        // Login itself is public: a POST with a foreign Origin but no cookie
-        // carries no ambient credential, so it is not a CSRF attempt.
+    async fn login_csrf_blocks_cross_origin_requests_without_a_session_cookie() {
+        // Round 10 (S4): login CSRF protection does not depend on a cookie.
+        // A cross-origin browser POST is rejected 403 before the handler,
+        // while a header-less non-browser request still reaches validation.
         let app = csrf_app();
         let res = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method(Method::POST)
@@ -2690,7 +2849,61 @@ mod api_nest_tests {
             )
             .await
             .unwrap();
-        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        let value = body_json(res).await;
+        assert_eq!(value["error"]["code"], "CSRF_FORBIDDEN");
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/login")
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .header("sec-fetch-site", "cross-site")
+                    .body(empty_login_body())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/login")
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .header(axum::http::header::HOST, "dashboard.example")
+                    .header(axum::http::header::ORIGIN, "http://dashboard.example")
+                    .body(empty_login_body())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "same-origin browser login must reach handler validation"
+        );
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/login")
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(empty_login_body())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "a header-less non-browser login keeps working"
+        );
     }
 
     #[tokio::test]

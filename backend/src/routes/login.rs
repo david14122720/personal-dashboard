@@ -221,6 +221,10 @@ pub async fn login_handler(
     headers: HeaderMap,
     Json(body): Json<LoginRequest>,
 ) -> Result<(HeaderMap, Json<LoginResponse>), AppError> {
+    // Round 10 (S4): defence in depth on top of the route-level middleware.
+    if !crate::auth::csrf::login_same_origin_evidence(&headers) {
+        return Err(AppError::Csrf);
+    }
     let email = body.email.trim().to_string();
     let password = body.password;
 
@@ -1986,6 +1990,85 @@ mod tests {
         assert!(
             json.get("expires_at").is_some(),
             "the login body must keep expires_at: {json}"
+        );
+
+        cleanup_user(&pool, user_id).await;
+        assert_user_fully_deleted(&pool, user_id).await;
+    }
+
+    #[tokio::test]
+    async fn idle_session_is_rejected_and_activity_refreshes_last_seen_at() {
+        let Some(pool) = test_pool() else {
+            eprintln!("SKIP idle_session_is_rejected_and_activity_refreshes_last_seen_at: no DATABASE_URL");
+            return;
+        };
+        let ttl_hours = configured_ttl_hours();
+        let (email, password, user_id) = seed_login_user(&pool, "idle-timeout").await;
+        let (headers, _) = login_handler(
+            State(login_state(&pool, ttl_hours)),
+            PeerAddr(None),
+            HeaderMap::new(),
+            Json(LoginRequest {
+                email,
+                password,
+                remember_me: false,
+            }),
+        )
+        .await
+        .expect("login succeeds");
+        let token = cookie_token(&set_cookie(&headers));
+        let hash = crate::auth::tokens::hash_token(&token);
+
+        // A fresh session resolves.
+        assert_eq!(
+            crate::auth::middleware::resolve_session_token_user_id(&pool, &token)
+                .await
+                .expect("fresh session must resolve"),
+            user_id
+        );
+
+        // Idle beyond the configured window is rejected even though the
+        // absolute expiry is still in the future.
+        let idle_minutes = crate::config::session_idle_minutes_from_env()
+            .expect("SESSION_IDLE_MINUTES must be valid") as i32;
+        sqlx::query(
+            "UPDATE sessions SET last_seen_at = now() - make_interval(mins => $2) WHERE token_hash = $1",
+        )
+        .bind(&hash)
+        .bind(idle_minutes + 1)
+        .execute(&pool)
+        .await
+        .expect("age session");
+        let rejected =
+            crate::auth::middleware::resolve_session_token_user_id(&pool, &token).await;
+        assert!(
+            matches!(rejected, Err(AppError::Auth)),
+            "an idle-expired session must be rejected with 401, got {rejected:?}"
+        );
+
+        // Activity inside the window resolves and refreshes last_seen_at.
+        sqlx::query(
+            "UPDATE sessions SET last_seen_at = now() - interval '1 minute' WHERE token_hash = $1",
+        )
+        .bind(&hash)
+        .execute(&pool)
+        .await
+        .expect("age session within window");
+        assert_eq!(
+            crate::auth::middleware::resolve_session_token_user_id(&pool, &token)
+                .await
+                .expect("active session must resolve"),
+            user_id
+        );
+        let refreshed: chrono::DateTime<Utc> =
+            sqlx::query_scalar("SELECT last_seen_at FROM sessions WHERE token_hash = $1")
+                .bind(&hash)
+                .fetch_one(&pool)
+                .await
+                .expect("read last_seen_at");
+        assert!(
+            Utc::now() - refreshed < Duration::seconds(5),
+            "activity must refresh last_seen_at, got {refreshed}"
         );
 
         cleanup_user(&pool, user_id).await;

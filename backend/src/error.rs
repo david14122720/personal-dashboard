@@ -6,6 +6,8 @@ use thiserror::Error;
 pub enum AppError {
     #[error("unauthorized")]
     Auth,
+    #[error("cross-origin request rejected")]
+    Csrf,
     #[error("validation error")]
     Validation(String),
     #[error("not found")]
@@ -22,6 +24,7 @@ impl AppError {
     fn status_and_code(&self) -> (StatusCode, &'static str) {
         match self {
             Self::Auth => (StatusCode::UNAUTHORIZED, "UNAUTHORIZED"),
+            Self::Csrf => (StatusCode::FORBIDDEN, "CSRF_FORBIDDEN"),
             Self::Validation(_) => (StatusCode::UNPROCESSABLE_ENTITY, "VALIDATION_ERROR"),
             Self::NotFound => (StatusCode::NOT_FOUND, "NOT_FOUND"),
             Self::Conflict(_) => (StatusCode::CONFLICT, "CONFLICT"),
@@ -34,6 +37,7 @@ impl AppError {
         match self {
             Self::Validation(msg) | Self::Conflict(msg) => msg.clone(),
             Self::Auth => "Invalid credentials".to_string(),
+            Self::Csrf => "Cross-origin request rejected".to_string(),
             Self::NotFound => "Not found".to_string(),
             Self::RateLimited(_) => "Too many requests".to_string(),
             Self::Internal => "Internal server error".to_string(),

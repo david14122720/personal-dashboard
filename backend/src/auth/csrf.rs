@@ -85,6 +85,42 @@ pub fn has_same_origin_evidence(headers: &HeaderMap) -> bool {
     origin_matches_request(origin, headers)
 }
 
+/// Whether an unsafe browser request to `/api/login` has same-origin
+/// evidence (round 10, S4). Unlike [`has_same_origin_evidence`], a request
+/// with NO browser evidence at all is allowed (non-browser clients: curl,
+/// scripts). Any evidence that IS present must prove same-origin:
+/// `Sec-Fetch-Site` must be `same-origin` (or absent), and `Origin` must
+/// match the request's scheme and `Host` per [`origin_matches_request`].
+pub fn login_same_origin_evidence(headers: &HeaderMap) -> bool {
+    if let Some(site) = headers
+        .get("sec-fetch-site")
+        .and_then(|value| value.to_str().ok())
+    {
+        if !site.trim().eq_ignore_ascii_case("same-origin") {
+            return false;
+        }
+    }
+    if let Some(origin) = headers.get(header::ORIGIN) {
+        let Ok(origin) = origin.to_str() else {
+            return false;
+        };
+        if !origin_matches_request(origin, headers) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Route-level login CSRF gate (round 10, S4): mounted only on `/api/login`,
+/// before the body extractor and handler. Rejects cross-origin browser
+/// evidence with the same 403 envelope as the cookie CSRF middleware.
+pub async fn login_csrf_middleware(request: Request, next: Next) -> Response {
+    if !login_same_origin_evidence(request.headers()) {
+        return forbidden();
+    }
+    next.run(request).await
+}
+
 /// Compare an `Origin` value against the request's own scheme and host.
 ///
 /// The scheme must be `http` or `https` and, when `X-Forwarded-Proto` is
@@ -250,6 +286,51 @@ mod tests {
                     ("host", "dashboard.example"),
                 ])),
                 "sec-fetch-site {value} must not satisfy the check"
+            );
+        }
+    }
+
+    #[test]
+    fn login_csrf_rejects_cross_origin_evidence_and_allows_plain_clients() {
+        // No browser headers: a curl/script login keeps working.
+        assert!(login_same_origin_evidence(&headers(&[])));
+        assert!(login_same_origin_evidence(&headers(&[
+            ("host", "dashboard.example"),
+        ])));
+        // Same-origin browser fetch: Sec-Fetch-Site and/or Origin prove it.
+        assert!(login_same_origin_evidence(&headers(&[
+            ("host", "dashboard.example"),
+            ("sec-fetch-site", "same-origin"),
+            ("origin", "https://dashboard.example"),
+            ("x-forwarded-proto", "https"),
+        ])));
+        assert!(login_same_origin_evidence(&headers(&[
+            ("sec-fetch-site", "same-origin"),
+        ])));
+        // Cross-origin attempts are rejected.
+        for pairs in [
+            vec![
+                ("host", "dashboard.example"),
+                ("origin", "https://evil.example"),
+            ],
+            vec![
+                ("host", "dashboard.example"),
+                ("sec-fetch-site", "cross-site"),
+            ],
+            vec![
+                ("host", "dashboard.example"),
+                ("sec-fetch-site", "same-site"),
+            ],
+            vec![("host", "dashboard.example"), ("origin", "null")],
+            vec![
+                ("host", "dashboard.example"),
+                ("x-forwarded-proto", "https"),
+                ("origin", "http://dashboard.example"),
+            ],
+        ] {
+            assert!(
+                !login_same_origin_evidence(&headers(&pairs)),
+                "must reject login CSRF evidence: {pairs:?}"
             );
         }
     }
