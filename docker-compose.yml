@@ -21,6 +21,11 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    # Round 10 (S10): immutable root filesystem; only /tmp is writable.
+    # The backend needs no persistent writable path and no volumes.
+    read_only: true
+    tmpfs:
+      - /tmp
     depends_on:
       db:
         condition: service_healthy

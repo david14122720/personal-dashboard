@@ -1,0 +1,208 @@
+# Security Runbook — Personal Dashboard
+
+Private personal control center (`david14122720/personal-dashboard`): Next.js static export, Rust/Axum backend, PostgreSQL, and an MCP Streamable HTTP server. This runbook is the deployment, audit and incident-response reference for operators. It contains no credentials; load secrets only from environment/Dokploy secret storage.
+
+## 1. Security posture and round-10 controls
+
+The application is same-origin end to end: the Axum backend serves the static frontend and the `/api` routes, with no CORS headers. Existing controls include Argon2id password hashing, `__Host-` / HttpOnly / SameSite session cookies, CSRF protection for cookie-authenticated unsafe requests, login pacing and concurrency limits, request size limits and timeouts, CSP and the standard security headers, per-request MCP bearer validation with host/admission guards, and least-privilege containers (non-root `appuser`, `cap_drop: ALL`, `no-new-privileges`).
+
+Round 10 added or extended:
+
+- **Conditional HSTS and Permissions-Policy**: every response carries the security headers and `Permissions-Policy: accelerometer=(), camera=(), geolocation=(), gyroscope=(), interest-cohort=(), magnetometer=(), microphone=(), payment=(), usb=()`. `Strict-Transport-Security: max-age=31536000; includeSubDomains` is emitted **only** when the request is HTTPS (direct TLS or `X-Forwarded-Proto: https`), never over plain HTTP.
+- **Session idle timeout**: migration `0020_session_idle.sql` adds `sessions.last_seen_at`. `SESSION_IDLE_MINUTES` (default `30`, accepted `5..=720`) rejects sessions idle longer than the window and refreshes activity on use. The absolute `SESSION_TTL_HOURS` TTL and remember-me 72-hour behavior are unchanged.
+- **Login CSRF**: `POST /api/login` carrying cross-origin browser evidence (`Origin` or `Sec-Fetch-Site` not same-origin) is rejected with `403` and `error.code = "CSRF_FORBIDDEN"` before the handler runs. Same-origin browser requests and header-less non-browser requests keep working.
+- **Durable security audit log and lockout**: migration `0021` creates `security_events`. Login success/failure/throttle, logout, session revoke, and token create/revoke are persisted with the existing redaction rules (no password, raw token, token hash, cookie, Authorization header, or request body). Persistence failures are logged and never break auth flows. Failed logins counted from `security_events` enforce the 15-minute account threshold (10 failures per closed `account_ref` pseudonym) across process restarts before password verification; the existing in-memory per-IP 10/15-minute limit, pacing and concurrency limits remain.
+- **API token scopes**: bearer API tokens enforce `scopes` globally. `read` is required for safe methods (`GET`/`HEAD`/`OPTIONS`); `write` is required for unsafe methods (`POST`/`PUT`/`PATCH`/`DELETE`). A missing scope is `403` `INSUFFICIENT_SCOPE`. `POST /api/tokens` accepts an optional `scopes` subset of `read`/`write` (default both), rejects empty/unknown values, and additive migration backfills existing `[]` tokens to `["read","write"]`. List responses return scopes.
+- **Optional TOTP MFA**: per-user RFC 6238 TOTP (SHA-1, 6 digits, 30 s step, ±1 step window, replay rejection) with 10 single-use hashed recovery codes. The TOTP secret is encrypted at rest with `MFA_ENCRYPTION_KEY`; enrollment fails closed with `503` when the key is absent/invalid. Endpoints: `GET /api/mfa/status`, `POST /api/mfa/setup`, `POST /api/mfa/enable`, `POST /api/mfa/disable` (password + current code), and login step `POST /api/login/mfa` (`challenge_token` + code, 5 attempts, 5-minute single-use challenge, no session cookie until verified).
+- **MCP validation cache and bounded logging**: definitive credential-validation verdicts are cached for at most 15 seconds, default 5 seconds; transient backend failures are never cached, so the next request retries. Admission refusals are logged at most once per 60-second window without logging source addresses.
+- **Immutable compose root filesystem**: the development `backend` service now sets `read_only: true` with `tmpfs: /tmp`, keeps `cap_drop: ALL` and `no-new-privileges`, and has no new volumes.
+
+## 2. Environment variables
+
+Values are validated at startup where noted; malformed values abort startup naming the variable instead of silently weakening a control. Never commit secrets, `.env` files, raw tokens, or connection strings with real credentials.
+
+| Variable | Default / requirement | Notes |
+| --- | --- | --- |
+| `DATABASE_URL` | Required | PostgreSQL URI for backend and `scripts/backup-db.sh`. Never log, echo, or commit it; bootstrap/admin CLI can also read it. |
+| `PORT` | Required (backend) | HTTP listen port (`u16`). Production container sets `80`; dev compose sets `3000`. |
+| `SESSION_TTL_HOURS` | Required | Integer `1..=720`; absolute session lifetime. Dev compose sets `24`. |
+| `SESSION_IDLE_MINUTES` | Optional, `30` | Integer `5..=720`; idle window on `sessions.last_seen_at`, refreshed on use. |
+| `COOKIE_SECURE` | Optional, absent = `true` | Fail-closed boolean, exact `"true"` or `"false"`. Never set `"false"` on public HTTPS; the `false` opt-out is only for plain-HTTP LAN development and also drops the `__Host-` cookie prefix. Any other value is a startup error. |
+| `TRUSTED_PROXIES` | Optional, empty = trust nobody | Comma-separated exact IPs or `IP/prefix` CIDRs; malformed entries fail startup. Set to the edge/reverse-proxy IP/CIDR so forwarded client IPs are honored for login/`/api` limits. |
+| `CLIENT_IP_HEADER` | Optional, `cf-connecting-ip` | Valid RFC 9110 header name (lowercased). Honored only when the socket peer is in `TRUSTED_PROXIES`; malformed name fails startup. |
+| `API_RATE_LIMIT_PER_MINUTE` | Optional, `600` | Integer `1..=100000`; in-process global `/api` per-IP budget over a 60-second window. |
+| `MFA_ENCRYPTION_KEY` | Optional for serving; required for MFA enrollment | 32-byte key encoded as 64-character hex or base64. Missing/invalid makes MFA enrollment return `503` (fail closed). Generate with `openssl rand -hex 32`, store in Dokploy/secret manager, never commit. Rotating it changes the encryption key: existing TOTP secrets cannot be decrypted automatically, so users must re-enroll (there is no automatic re-encryption). |
+| `STATIC_DIR` | Optional | Directory containing the exported frontend. When set, the backend serves static assets with SPA fallback; production image uses `/app/static`. Unset serves API only. |
+| `MCP_PORT` | `3101` (standalone), `3002` in production image | Integer `1..=65535`; invalid values fall back to default. |
+| `PERSONAL_DASHBOARD_API_URL` | `http://localhost:3001/api` (standalone), `http://127.0.0.1:80/api` (production image) | Backend API base used by MCP. |
+| `MCP_ALLOWED_HOSTS` | Empty (localhost/`127.0.0.1`/`::1` always allowed); production image default `192.168.50.120` | Comma-separated extra Host values allowed through the `/mcp` host guard. `/healthz` is exempt. |
+| `MCP_ADMISSION_PER_MINUTE` | `120`, clamped `1..=10000` | Per-source `/mcp` requests per minute, spent before credential validation. |
+| `MCP_MAX_SESSIONS` | `64`, clamped `1..=512` | Maximum retained MCP sessions. |
+| `MCP_SESSION_TTL_MS` | `1800000` (30 min), clamped `1000..=86400000` | Idle MCP session eviction TTL. |
+| `MCP_TRUSTED_PROXIES` | Empty (trust no forwarded headers) | Comma-separated reverse-proxy IPs/CIDRs. Set to the edge proxy so MCP admission keys on the real client via trusted `X-Forwarded-For`; forwarded headers are ignored from any other peer. |
+
+Notes:
+
+- The credential-validation TTL for MCP is enforced in code (default 5 s, ceiling 15 s), not through an environment variable.
+- `PERSONAL_DASHBOARD_TOKEN` is intentionally **not** read: the MCP server has no environment-token fallback. Every request must present `Authorization: Bearer <token>`.
+- Other runtime knobs: `RUST_LOG` (tracing filter; default `error,security=info`) and `READY_PROBE_CACHE_SECONDS` (default `5`, clamped to 60 max) control logging and readiness-probe caching.
+- Existing sessions/tokens created before a key change or control change are subject to the new validation rules immediately (apart from the documented 15-second MCP validation cache).
+
+## 3. TLS and edge requirements
+
+The backend does not terminate TLS itself; the edge/reverse proxy (Dokploy/Traefik or equivalent) must:
+
+- **Force HTTPS** for every public route, redirect plain HTTP to HTTPS, and serve TLS 1.2 or higher (prefer TLS 1.3) with valid, auto-renewed certificates.
+- **Forward `X-Forwarded-Proto: https`** unchanged so the app emits `Strict-Transport-Security: max-age=31536000; includeSubDomains`. Do not strip or rewrite it, and do not emit a conflicting HSTS header at the proxy.
+- Keep `COOKIE_SECURE` at its fail-closed default (`true`). Never set `COOKIE_SECURE=false` on a public HTTPS deployment.
+- Configure `TRUSTED_PROXIES` with the edge proxy's exact IP/CIDR(s) so the app honors client IPs only from the edge; configure `CLIENT_IP_HEADER` if the edge provides a header other than `cf-connecting-ip` (for example an `X-Forwarded-For`/`X-Real-IP` convention) and ensure the proxy overwrites client-supplied headers.
+- Configure `MCP_TRUSTED_PROXIES` with the edge proxy IP/CIDR(s) so MCP admission limits apply per real client rather than sharing one bucket keyed by the proxy.
+- Do **not** publish backend (`:80`, `:3000`), PostgreSQL (`:5432`), or MCP (`:3002`) ports publicly. Publish only the TLS-terminating edge. The dev compose file binds backend to `127.0.0.1:3000` and keeps the DB internal; production ports should be limited to the Dokploy TLS edge. MCP host allowlisting (`MCP_ALLOWED_HOSTS`) is an additional guard, not a replacement for network isolation.
+
+## 4. Secret scanning and push protection
+
+Repository owner action for `david14122720/personal-dashboard`:
+
+1. In GitHub: **Settings → Code security and analysis** → enable **Secret scanning** and **Push protection** (and validity checks if available).
+2. Or via the GitHub administration API with an admin token (never commit the token):
+
+   ```bash
+   curl -sS -X PATCH \
+     -H "Authorization: Bearer $GITHUB_TOKEN" \
+     -H "Accept: application/vnd.github+json" \
+     https://api.github.com/repos/david14122720/personal-dashboard \
+     -d '{"security_and_analysis":{"secret_scanning":{"status":"enabled"},"secret_scanning_push_protection":{"status":"enabled"}}}'
+   ```
+
+CI already runs a `secret-scan` job on every push and pull request using the pinned `gitleaks/gitleaks-action` commit (`.github/workflows/ci.yml`) with PR comments disabled. If scanning detects a credential: treat it as compromised, rotate it immediately, check whether it was used, and remove it from history only as additional cleanup (rotation is the control; history rewriting is not a substitute). Never paste detected secrets into issues, runbooks, or chat.
+
+## 5. Backups, encryption at rest, and restore
+
+### Encryption at rest
+
+The application does **not** encrypt the PostgreSQL data volume or dump files. Volume encryption is infrastructure-owned: use LUKS or provider-managed encrypted disks for the database/volume, and store off-host backups only in encrypted form. Encrypt TOTP secrets separately in the app with `MFA_ENCRYPTION_KEY`; keep that key out of database backups.
+
+### Taking a backup
+
+Requires PostgreSQL client tools matching the server major version (`pg_dump`); the script refuses with a clear error when `pg_dump` is missing.
+
+```bash
+DATABASE_URL='postgres://<user>:<password>@<host>:5432/<database>' \
+  scripts/backup-db.sh [OUTPUT_DIR]
+```
+
+- Default output directory is `./backups`; `mkdir -p` creates it. The script sets `umask 077`, writes a timestamped custom-format dump via `pg_dump --format=custom --no-owner --no-privileges --file=... "$DATABASE_URL"`, sets `chmod 600` on the dump, and prints only the output path on the final line.
+- `DATABASE_URL` is never printed by the script or written to disk. It is visible in the process argument list while `pg_dump` runs, so run backups on a trusted host.
+- The repository does not ignore `./backups`; either choose an output directory outside the checkout or add the directory to local ignore rules, and never commit dump files.
+
+Then encrypt, checksum, and copy off-host (example tools; adapt to the owner's storage):
+
+```bash
+age -r <age-recipient> -o backup.dump.age backup.dump
+sha256sum backup.dump | tee backup.dump.sha256
+# copy backup.dump.age and its checksum to encrypted off-host storage, then treat
+# the local encrypted/local dump per retention policy
+```
+
+Retention suggestion: 7 daily, 4 weekly, and 6 monthly encrypted off-host copies, with at least one copy outside the production host/provider failure domain. Adjust to the owner's policy and verify a restore on a regular schedule.
+
+### Restore test
+
+Always restore into a throwaway database first; `--clean --if-exists` drops existing objects in the **target** database. Never point it at production without explicit owner approval and maintenance quiescing.
+
+```bash
+# Inspect the archive without touching a database
+pg_restore --list '<dump-file>'
+
+# Create a fresh target database, then restore
+createdb -h '<host>' -U '<user>' restore_test
+pg_restore --clean --if-exists --no-owner \
+  --dbname='postgres://<user>:<password>@<host>:5432/restore_test' \
+  '<dump-file>'
+```
+
+After restore, point a non-production app instance at the restored database (or verify with `psql`) and check expected tables and row counts, `/ready`, and a smoke read. A real production restore requires stopping writers, ensuring the target is the intended database, restoring the dump, and restarting the app. Migrations are applied out-of-band by `psql` (no `_sqlx_migrations` tracking); if restoring an older dump, apply any newer additive migrations needed before serving.
+
+**RPO/RTO guidance**: baseline single-node cadence is a daily dump → RPO up to 24 hours; increase cadence to every 6–12 hours (or add WAL archiving) if a smaller loss window is required. RTO baseline is 2–4 hours for a fresh-database restore plus verification and redeploy with this repository's tooling; measure it in a restore drill and record the actual owner-approved targets.
+
+## 6. Audit trail (`security_events`) and MCP audit
+
+Migration `0021` creates the durable `security_events` table. Events are emitted on the `security` tracing target and persisted with the names `login.success`, `login.failure`, `login.throttled`, `logout`, `sessions.revoked`, `token.created`, `token.revoked`, and `tokens.revoked_all`. Redaction is enforced before persistence/logging: no password, raw token, token hash, cookie, Authorization header, or body; account e-mail is replaced by a truncated hash (`account_ref`), user agents are bounded/sanitized, and only the non-secret token display prefix is recorded. If persistence fails, the error is logged and the auth flow still succeeds.
+
+Useful queries (run as the application/database operator; `SELECT *` shows whichever redacted metadata columns the migration adds):
+
+```sql
+-- Recent failed logins (last 24 h)
+SELECT *
+FROM security_events
+WHERE event = 'login.failure'
+  AND occurred_at >= now() - interval '24 hours'
+ORDER BY occurred_at DESC
+LIMIT 100;
+
+-- Login throttles / lockout responses (last 24 h)
+SELECT *
+FROM security_events
+WHERE event = 'login.throttled'
+  AND occurred_at >= now() - interval '24 hours'
+ORDER BY occurred_at DESC
+LIMIT 100;
+
+-- Failures grouped during an incident window (last 15 min)
+SELECT account_ref, ip, count(*) AS failures
+FROM security_events
+WHERE event = 'login.failure'
+  AND occurred_at >= now() - interval '15 minutes'
+GROUP BY account_ref, ip
+ORDER BY failures DESC
+LIMIT 20;
+
+-- Token lifecycle events
+SELECT *
+FROM security_events
+WHERE event IN ('token.created', 'token.revoked', 'tokens.revoked_all')
+ORDER BY occurred_at DESC
+LIMIT 100;
+```
+
+**Retention (owner decision)**: recommend retaining `security_events` for 90–180 days (or longer if required for audit), with a documented purge. Export/archive rows off-host before purging if longer retention is needed. The app does not purge automatically; an operator-approved scheduled statement is:
+
+```sql
+DELETE FROM security_events
+WHERE occurred_at < now() - interval '180 days';
+```
+
+Run purge jobs in a controlled maintenance window, verify backup/archival first, and record the chosen retention and job ownership. The MCP audit log is an **in-memory ring buffer** (last 200 entries, resets on restart; no secrets, only masked token prefixes, tool names, outcomes, request IDs); the optional durable MCP audit table design in migration `0017_mcp_audit_log.sql` is not applied to production and awaits an owner decision.
+
+## 7. API token model and service accounts
+
+- API tokens (`pd_...`) are **independent bearer credentials**, not browser sessions: the raw secret is returned once at creation with `Cache-Control: no-store`; only its SHA-256 hash is stored, plus a non-secret display prefix. They authenticate both `/api` and MCP requests.
+- Scopes: `read` covers `GET`/`HEAD`/`OPTIONS`; `write` covers unsafe methods (`POST`/`PUT`/`PATCH`/`DELETE`). Request only the scopes a service needs; default creation grants both, and unknown/empty scopes are rejected. Missing scope returns `403` `INSUFFICIENT_SCOPE`.
+- Expiry: `expires_in_days` accepts 1–180; an omitted field defaults to the 180-day ceiling (`DEFAULT_EXPIRES_IN_DAYS = MAX_EXPIRES_IN_DAYS`). The UI offers 30/90/180-day choices. Always send `expires_in_days` explicitly and choose the shortest practical lifetime. Legacy tokens without expiry were backfilled to `created_at + 90 days` by migration `0019`.
+- Revocation: individual `DELETE /api/tokens/{id}` and all-tokens `DELETE /api/tokens`. Revocation is soft (`revoked_at`) and takes effect for backend auth immediately; MCP may accept a cached verdict for up to 15 seconds (default 5 seconds) after revocation or scope change.
+- Tokens are **not revoked by logout or session revocation by design**: they are independent service credentials so automation keeps working when a browser session ends. Revoke them explicitly when rotating, offboarding, or suspecting compromise. `POST /api/tokens` requires a valid browser session; an API token cannot mint another token. Token minting is also budgeted per user.
+- Service-account handling: use one named token per integration/service, never share personal tokens, grant least-privilege scopes (for example read-only for dashboards), set the shortest practical expiry (≤90 days, rotate before expiry), store in a secret manager (not in git or committed env files), and monitor `token.created`/`token.revoked` events. Create a replacement token, update the service, then revoke the old one to avoid downtime; revoke immediately if a service is retired or a token leaks.
+
+## 8. Monitoring and alerting recommendations
+
+- **Health**: backend `GET /health` (liveness) and `GET /ready` (PostgreSQL `SELECT 1`, cached 5 s default, max 60 s); MCP `GET /healthz`. Alert on repeated non-200 responses and on `/ready` failures (DB connectivity).
+- **Security signals**: alert on spikes in failed logins or `login.throttled` over 15-minute windows, repeated `CSRF_FORBIDDEN` or `401`/`403`/`429` responses, unexpected `INSUFFICIENT_SCOPE` bursts, token creation/revocation outside expected change windows, MFA enrollment `503` (missing/invalid `MFA_ENCRYPTION_KEY`), and `security_events` persistence errors in application logs. Ship `security` target logs off-host with access controls and retention.
+- **Backups**: alert on missing scheduled backup output, non-zero `scripts/backup-db.sh` exit, failed off-host copy, and failed restore drills. Watch disk space and PostgreSQL volume health.
+- **Edge/deployment**: alert on TLS certificate expiry or renewal failure, HTTP→HTTPS redirect failures, missing HSTS on HTTPS responses, backend/MCP restarts, and unexpected published ports. Use the dev compose logging limits (`json-file`, 10 MB × 3) as a local baseline; centralize logs in production.
+- **Administrative changes**: record who deploys, rotates keys/passwords, revokes tokens, and runs retention purges; never include secrets in alert payloads or tickets.
+
+## 9. Incident response checklist
+
+1. **Contain**: from a trusted session, revoke all API tokens (`DELETE /api/tokens`) and other sessions (`DELETE /api/sessions` / logout); block the source IP/CIDR or disable exposed ports at the edge if needed. If `DATABASE_URL` credentials or `MFA_ENCRYPTION_KEY` are exposed, rotate them (DB password in Dokploy/Postgres; MFA key rotation invalidates existing TOTP enrollments and requires re-enrollment). Escalate destructive actions to the owner.
+2. **Preserve evidence before restarting/purging**: export relevant `security_events` rows and application/MCP logs, note UTC timestamps, capture a fresh backup if safe, and record the MCP audit ring buffer contents (it is lost on restart).
+3. **Assess scope**: query failed/successful logins, throttles, session/logout revocations, token create/revoke events, and source IP/user-agent patterns. Confirm whether browser sessions, API tokens, or DB data were affected; check `/ready`, TLS/edge logs, and recent deployments.
+4. **Eradicate and recover**: remove the cause (patch, rotate credentials, revoke tokens, fix edge config), restore data only from a verified clean backup using the restore procedure into a fresh database, then redeploy. Verify `/health`, `/ready`, `/healthz`, HTTPS redirect/HSTS, cookie flags, token scopes/revocation, and backup/restore path.
+5. **Close out**: document timeline, impact, credentials rotated, owner approvals, and follow-up controls/tests; confirm secret scanning/push protection and monitoring alerts remain enabled, and update this runbook if procedures changed.
+
+## 10. Known residuals
+
+- **In-process API rate limiting**: `API_RATE_LIMIT_PER_MINUTE`, login pacing/concurrency, and MCP admission limiters are process-local. With multiple replicas each replica has its own budget; deployment is currently single-node, and horizontal scaling requires a shared limiter or edge rate limits (durable login lockout in `security_events` still spans restarts for one database).
+- **Single-node deployment**: backend, MCP, and PostgreSQL share one host failure domain with no automatic failover; availability and recovery depend on the deployment platform and backups. RPO/RTO are bounded by the backup cadence and restore drill.
+- **MCP credential-validation cache**: revocation and scope changes at the backend can take up to 15 seconds to propagate to MCP (default cache 5 seconds). Transient backend failures are not cached, and the backend enforces scopes/revocation immediately on direct `/api` calls.
+- **Base images are not digest-pinned**: `node:26-slim`, `rust:1-slim-bookworm`, `debian:bookworm-slim`, and `postgres:15-alpine` move with tags. Pin image digests and rebuild/scan on updates; CI action versions are already pinned by commit SHA.
+- **Owner/infrastructure actions**: GitHub secret scanning + push protection, off-host encrypted backups and restore drills, LUKS/provider disk encryption, `security_events` retention purging, and MFA key backup/rotation are deployment processes outside this repository's application code.
