@@ -1,0 +1,28 @@
+{
+  "title": "Módulo Ejercicio — Control Deck",
+  "brief": "Sección «Ejercicio» del Control Deck, en español y con voz de coach agent-first: pantalla Hoy con rutina de 20 minutos, aviso de rutina pasada sin confirmar, próximos días y vista móvil de 390 px.",
+  "feature": "odd/tasks/exercise-module.md",
+  "artboards": [
+    {
+      "file": "01-deck-diario.html",
+      "title": "Deck diario",
+      "tradeoff": "Familiar y escaneable para el uso diario; la rutina completa y los próximos días alargan la página.",
+      "width": 1440,
+      "height": 2831
+    },
+    {
+      "file": "02-coach-first.html",
+      "title": "Coach-first",
+      "tradeoff": "Hace visible el porqué de Hermes y abre el ajuste por conversación; el plan numerado y las tarjetas ceden algo de densidad frente a la rutina completa en una sola mirada.",
+      "width": 1440,
+      "height": 3048
+    },
+    {
+      "file": "03-session-focus.html",
+      "title": "Session focus",
+      "tradeoff": "Lleva el foco a empezar y terminar la sesión con temporizador y series; exige más recorrido vertical para ver el plan completo y los próximos días.",
+      "width": 1440,
+      "height": 3140
+    }
+  ]
+}
