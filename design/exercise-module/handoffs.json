@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "chosen": "03-session-focus.html",
+  "handoffs": {
+    "03-session-focus.html": {
+      "status": "implemented",
+      "queued": true,
+      "sentAt": "2026-12-19T22:50:34.744Z",
+      "startedAt": "2026-12-19T22:52:54.784Z",
+      "implementedAt": "2026-12-19T23:04:31.151Z",
+      "feature": "odd/tasks/exercise-module.md",
+      "note": "Implemented Session focus as the real /dashboard/ejercicio/ Hoy screen in the frontend stack (commit dade6e0): Exercise nav entry, SessionGate route, session timer ring/current exercise/set checklist/actions, coach notes, routine by phase, adherence/profile/rules side cards, upcoming days, Spanish i18n, MSW tests 888/888, tsc/lint/build green. Live authenticated preview awaits phase-2 backend endpoints (frontend/lib/api/exercise.ts contract)."
+    }
+  }
+}
