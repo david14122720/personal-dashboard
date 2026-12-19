@@ -62,6 +62,20 @@ function CheckCircleIcon({ className }: IconProps) {
   );
 }
 
+/** Dumbbell glyph for the Exercise rail item (artboard `03-session-focus`). */
+function DumbbellIcon({ className }: IconProps) {
+  return (
+    <svg viewBox="0 0 20 20" fill="none" aria-hidden="true" className={className}>
+      <path
+        d="M5.5 6.5v7M14.5 6.5v7M2.5 8.5v3M17.5 8.5v3M5.5 10h9"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
 /** Sliders ("tune"): the Ajustes hub glyph in the design. */
 function SlidersIcon({ className }: IconProps) {
   return (
@@ -164,6 +178,7 @@ const PRIMARY_NAV: NavItem[] = [
   { href: "/dashboard/finance/", labelKey: "nav.finance", Icon: WalletIcon },
   { href: "/dashboard/productivity/", labelKey: "nav.productivity", Icon: BoardIcon },
   { href: "/dashboard/habitos/", labelKey: "nav.habits", Icon: CheckCircleIcon, chip: "activeHabits" },
+  { href: "/dashboard/ejercicio/", labelKey: "nav.exercise", Icon: DumbbellIcon },
 ];
 
 // SISTEMA is a single destination: the unified Ajustes hub owns its tabs.
@@ -172,11 +187,12 @@ const SETTINGS_NAV: NavItem[] = [
 ];
 
 /**
- * Mobile bottom bar: exactly the design's five destinations. `Tokens de API`
- * and `Sesiones` leave the bar and stay reachable as tabs of the Ajustes hub
- * (DESIGN-SPEC IA: five tabs, the settings children live under Ajustes).
+ * Mobile bottom bar: five destinations at 390 px. Adding Ejercicio makes the
+ * five primary modules the tab set; the Ajustes hub stays reachable from the
+ * existing mobile header avatar link (and from the desktop rail), while
+ * `Tokens de API` / `Sesiones` remain tabs inside Ajustes.
  */
-const TAB_NAV: NavItem[] = [...PRIMARY_NAV, SETTINGS_NAV[0]];
+const TAB_NAV: NavItem[] = PRIMARY_NAV;
 
 /* Shell chrome recipes (canonical: dashboard-desktop.html L72-232). They live
  * here because the shell is their only consumer; cross-surface recipes are

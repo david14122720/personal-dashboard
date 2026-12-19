@@ -91,6 +91,7 @@ describe("AppShell rail", () => {
       "Finanzas",
       "Productividad",
       "Hábitos",
+      "Ejercicio",
       "Ajustes",
     ]);
   });
@@ -138,7 +139,7 @@ describe("AppShell rail", () => {
 });
 
 describe("AppShell mobile chrome", () => {
-  it("keeps exactly the five mobile design destinations and marks the current one", () => {
+  it("keeps exactly five mobile destinations and marks the current one", () => {
     state.path = "/dashboard/habitos/";
     renderShell();
     const tabs = tabNav();
@@ -148,7 +149,7 @@ describe("AppShell mobile chrome", () => {
       "Finanzas",
       "Productividad",
       "Hábitos",
-      "Ajustes",
+      "Ejercicio",
     ]);
     expect(links.map((link) => link.getAttribute("aria-current"))).toEqual([
       null,
@@ -157,12 +158,27 @@ describe("AppShell mobile chrome", () => {
       "page",
       null,
     ]);
-    // Five destinations at 390 px: a sixth merged the labels, so the bottom
-    // bar carries exactly the primary nav plus the Ajustes hub.
+    // Five destinations at 390 px: the five primary modules fit; Ajustes stays
+    // reachable from the existing header avatar link and the desktop rail.
     expect(links[0].className).toContain("min-w-[56px]");
     expect(links[3].className).toContain("text-signal");
+    expect(links[4]).toHaveAttribute("href", "/dashboard/ejercicio/");
     expect(within(tabs).queryByRole("link", { name: "Tokens de API" })).toBeNull();
     expect(within(tabs).queryByRole("link", { name: "Sesiones" })).toBeNull();
+  });
+
+  it("marks Ejercicio current in both the rail and the mobile tab bar", () => {
+    state.path = "/dashboard/ejercicio/";
+    renderShell();
+    const railLinks = within(railNav()).getAllByRole("link");
+    const railExercise = railLinks.find((link) => link.textContent?.trim() === "Ejercicio");
+    expect(railExercise?.getAttribute("aria-current")).toBe("page");
+    expect(railExercise?.getAttribute("href")).toBe("/dashboard/ejercicio/");
+    const tabExercise = within(tabNav())
+      .getAllByRole("link")
+      .find((link) => link.textContent?.trim() === "Ejercicio");
+    expect(tabExercise?.getAttribute("aria-current")).toBe("page");
+    expect(tabExercise?.className).toContain("text-signal");
   });
 
   it("moves Tokens de API and Sesiones out of both chrome branches into the Ajustes hub", () => {
@@ -348,9 +364,9 @@ describe("AppShell collapsible rail", () => {
     expect(within(aside).queryByText("David Rojas")).toBeNull();
     expect(within(aside).queryByText("david@example.com")).toBeNull();
     // Icons remain, each with its accessible name and a hover tooltip:
-    // the four primary destinations plus the Ajustes hub.
+    // the five primary destinations plus the Ajustes hub.
     const links = within(aside).getAllByRole("link");
-    expect(links).toHaveLength(5);
+    expect(links).toHaveLength(6);
     for (const link of links) {
       expect(link.getAttribute("aria-label")).toBeTruthy();
       expect(link.querySelector("[data-rail-tooltip]")).not.toBeNull();
@@ -359,6 +375,10 @@ describe("AppShell collapsible rail", () => {
     expect(within(aside).getByRole("link", { name: "Dashboard" })).toHaveAttribute(
       "data-tooltip",
       "Dashboard",
+    );
+    expect(within(aside).getByRole("link", { name: "Ejercicio" })).toHaveAttribute(
+      "data-tooltip",
+      "Ejercicio",
     );
     await waitFor(() => {
       expect(localStorage.getItem("pd-sidebar-collapsed")).toBe("1");

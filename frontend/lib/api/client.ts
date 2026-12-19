@@ -378,6 +378,23 @@ export async function apiPatch<T>(path: string, body: unknown, init: RequestInit
 }
 
 /**
+ * Authenticated PUT with a JSON body. Mirrors `apiPost`/`apiPatch` (cookie
+ * credentials + single-flight 401 via `apiFetch`, `toApiError` for failures).
+ * Used by the exercise session set log (`PUT /exercise/sessions/{id}/sets`).
+ */
+export async function apiPut<T>(path: string, body: unknown, init: RequestInit = {}): Promise<T> {
+  const headers = new Headers(init.headers);
+  if (!headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+  const res = await apiFetch(path, { ...init, method: "PUT", headers, body: JSON.stringify(body) });
+  if (!res.ok) {
+    throw await toApiError(res);
+  }
+  return (await res.json()) as T;
+}
+
+/**
  * Authenticated DELETE. Reuses `apiFetch` + `toApiError`. A 204 (no content)
  * resolves to void without parsing a body.
  */
