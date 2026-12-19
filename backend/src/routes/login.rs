@@ -84,7 +84,32 @@ pub struct LoginResponse {
     /// (endurecimiento S5 / L4): it travels only in the session cookie
     /// (`__Host-pd_session` in the Secure default, `pd_session` under the
     /// `COOKIE_SECURE=false` LAN opt-out; round 3, S3).
-    pub expires_at: chrono::DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<chrono::DateTime<Utc>>,
+    /// S8: password step for an MFA-enabled user; no session cookie yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mfa_required: Option<bool>,
+    /// S8: single-use challenge token returned with `mfa_required`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub challenge_token: Option<String>,
+}
+
+impl LoginResponse {
+    pub fn session(expires_at: chrono::DateTime<Utc>) -> Self {
+        Self {
+            expires_at: Some(expires_at),
+            mfa_required: None,
+            challenge_token: None,
+        }
+    }
+
+    pub fn mfa_challenge(challenge_token: String) -> Self {
+        Self {
+            expires_at: None,
+            mfa_required: Some(true),
+            challenge_token: Some(challenge_token),
+        }
+    }
 }
 
 /// Infallible peer-address extractor (DD1): reads the
@@ -377,12 +402,76 @@ pub async fn login_handler(
         return Err(AppError::Auth);
     };
 
+    // S8 (round 10): an MFA-enabled account gets a single-use challenge
+    // instead of a session. The key must be configured (absent/malformed fails
+    // closed with 503 MFA_NOT_CONFIGURED), and nothing is persisted in
+    // `sessions` and no cookie is minted until the second factor succeeds.
+    let mfa_enabled: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM user_mfa WHERE user_id = $1 AND enabled_at IS NOT NULL)",
+    )
+    .bind(user_id)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(|_| AppError::Internal)?;
+    if mfa_enabled {
+        crate::config::mfa_encryption_key_from_env()
+            .map_err(|_| AppError::MfaNotConfigured)?
+            .ok_or(AppError::MfaNotConfigured)?;
+        let challenge_token = tokens::generate_token();
+        let challenge_hash = tokens::hash_token(&challenge_token);
+        let challenge_expires_at =
+            Utc::now() + Duration::minutes(crate::routes::mfa::MFA_CHALLENGE_TTL_MINUTES);
+        sqlx::query(
+            "INSERT INTO mfa_challenges (user_id, token_hash, remember_me, expires_at) VALUES ($1,$2,$3,$4)",
+        )
+        .bind(user_id)
+        .bind(&challenge_hash)
+        .bind(body.remember_me)
+        .bind(challenge_expires_at)
+        .execute(&state.pool)
+        .await
+        .map_err(|_| AppError::Internal)?;
+        let mut response_headers = HeaderMap::new();
+        response_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return Ok((
+            response_headers,
+            Json(LoginResponse::mfa_challenge(challenge_token)),
+        ));
+    }
+
+    // A2: a successful login clears the account bucket (failures + pacing) and
+    // never consumes the IP budget. S2: the slot is released in the same
+    // critical section, so the next attempt sees a consistent state.
+    issue_session_response(
+        &state,
+        user_id,
+        &account,
+        ip,
+        user_agent.as_deref(),
+        body.remember_me,
+    )
+    .await
+}
+
+/// Shared session issuance for the password step (`/api/login`) and the
+/// second-factor step (`/api/login/mfa`): mint token, insert session row,
+/// persist `login.success`, and build the cookie/no-store response. Keeping
+/// one helper guarantees the MFA-completed login is identical to a normal one
+/// while honoring the `remember_me` flag stored on the challenge.
+pub(crate) async fn issue_session_response(
+    state: &AppState,
+    user_id: uuid::Uuid,
+    account: &str,
+    ip: IpAddr,
+    user_agent: Option<&str>,
+    remember_me: bool,
+) -> Result<(HeaderMap, Json<LoginResponse>), AppError> {
     let token = tokens::generate_token();
     let token_hash = tokens::hash_token(&token);
     // S5: a checked "Recordarme" overrides the configured default (24h in
     // production) with the 72h window; the flag is optional, so an older
     // client that omits `remember_me` keeps the configured default.
-    let ttl_hours = if body.remember_me {
+    let ttl_hours = if remember_me {
         REMEMBER_ME_TTL_HOURS
     } else {
         state.session_ttl_hours as i64
@@ -398,21 +487,18 @@ pub async fn login_handler(
         .bind(&token_hash)
         .bind(expires_at)
         .bind(&ip_str)
-        .bind(user_agent.as_deref())
+        .bind(user_agent)
         .fetch_one(&state.pool)
         .await
         .map_err(|_| AppError::Internal)?;
 
-    // A2: a successful login clears the account bucket (failures + pacing) and
-    // never consumes the IP budget. S2: the slot is released in the same
-    // critical section, so the next attempt sees a consistent state.
     security_events::persist_login_success(
         &state.pool,
         user_id,
         session_id,
-        &account,
+        account,
         ip,
-        user_agent.as_deref(),
+        user_agent,
         ttl_hours,
     )
     .await;
@@ -436,7 +522,10 @@ pub async fn login_handler(
         header::SET_COOKIE,
         middleware::session_cookie_header(&token, ttl_hours * 3600, secure),
     );
-    Ok((response_headers, Json(LoginResponse { expires_at })))
+    Ok((
+        response_headers,
+        Json(LoginResponse::session(expires_at)),
+    ))
 }
 
 #[cfg(test)]
@@ -1028,10 +1117,10 @@ mod tests {
         let after = Utc::now();
 
         let expected = Duration::hours(ttl_hours as i64);
+        let expires_at = body.expires_at.expect("login response must carry expires_at");
         assert!(
-            body.expires_at >= before + expected && body.expires_at <= after + expected,
-            "an unchecked Recordarme must use the {ttl_hours}h configured TTL, got {}",
-            body.expires_at
+            expires_at >= before + expected && expires_at <= after + expected,
+            "an unchecked Recordarme must use the {ttl_hours}h configured TTL, got {expires_at}"
         );
 
         // The observable rule is the stored session's validity, not just the
@@ -1047,7 +1136,7 @@ mod tests {
                 .expect("read the session row");
         // Postgres stores microseconds, so the echoed timestamp may differ
         // from the row by sub-microsecond precision only.
-        let delta = stored - body.expires_at;
+        let delta = stored - expires_at;
         assert!(
             delta < Duration::microseconds(1) && delta > Duration::microseconds(-1),
             "the stored session expiry must match the response, delta {delta}"
@@ -1094,10 +1183,10 @@ mod tests {
         let after = Utc::now();
 
         let expected = Duration::hours(REMEMBER_ME_TTL_HOURS);
+        let expires_at = body.expires_at.expect("login response must carry expires_at");
         assert!(
-            body.expires_at >= before + expected && body.expires_at <= after + expected,
-            "a checked Recordarme must use the {REMEMBER_ME_TTL_HOURS}h TTL, got {}",
-            body.expires_at
+            expires_at >= before + expected && expires_at <= after + expected,
+            "a checked Recordarme must use the {REMEMBER_ME_TTL_HOURS}h TTL, got {expires_at}"
         );
 
         let stored: chrono::DateTime<Utc> =
@@ -1110,7 +1199,7 @@ mod tests {
                 .expect("read the session row");
         // Postgres stores microseconds, so the echoed timestamp may differ
         // from the row by sub-microsecond precision only.
-        let delta = stored - body.expires_at;
+        let delta = stored - expires_at;
         assert!(
             delta < Duration::microseconds(1) && delta > Duration::microseconds(-1),
             "the stored session expiry must match the response, delta {delta}"

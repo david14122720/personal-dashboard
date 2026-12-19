@@ -336,6 +336,92 @@ pub(crate) fn session_idle_env_test_lock() -> std::sync::MutexGuard<'static, ()>
     LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Hardening round 10 (S8): key used to encrypt TOTP secrets at rest.
+/// Optional for serving: absent means MFA enrollment (and login for an
+/// already-enrolled user) fails closed with `503 MFA_NOT_CONFIGURED`. When
+/// present it must be exactly 64 hex characters or base64 encoding 32 bytes.
+pub const MFA_ENCRYPTION_KEY_ENV: &str = "MFA_ENCRYPTION_KEY";
+
+/// Validate `MFA_ENCRYPTION_KEY` (S8): absent -> `Ok(None)`; otherwise a
+/// 64-character hex string or standard base64 encoding of exactly 32 bytes.
+/// Any other value is a startup error that names the variable, so a typo can
+/// never silently disable MFA.
+pub fn parse_mfa_encryption_key(raw: Option<&str>) -> Result<Option<[u8; 32]>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let decoded = hex::decode(trimmed).map_err(|_| {
+            format!("{MFA_ENCRYPTION_KEY_ENV} must be 64 hex characters or base64 encoding of 32 bytes")
+        })?;
+        let key: [u8; 32] = decoded.try_into().map_err(|_| {
+            format!("{MFA_ENCRYPTION_KEY_ENV} must decode to exactly 32 bytes")
+        })?;
+        return Ok(Some(key));
+    }
+    use base64::{
+        engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
+        Engine as _,
+    };
+    let decoded = STANDARD
+        .decode(trimmed)
+        .or_else(|_| STANDARD_NO_PAD.decode(trimmed))
+        .map_err(|_| {
+            format!(
+                "{MFA_ENCRYPTION_KEY_ENV} must be 64 hex characters or base64 encoding of 32 bytes"
+            )
+        })?;
+    if decoded.len() != 32 {
+        return Err(format!(
+            "{MFA_ENCRYPTION_KEY_ENV} must decode to exactly 32 bytes"
+        ));
+    }
+    let key: [u8; 32] = decoded
+        .try_into()
+        .map_err(|_| format!("{MFA_ENCRYPTION_KEY_ENV} must decode to exactly 32 bytes"))?;
+    Ok(Some(key))
+}
+
+/// Read and validate `MFA_ENCRYPTION_KEY` from the process environment.
+pub fn mfa_encryption_key_from_env() -> Result<Option<[u8; 32]>, String> {
+    parse_mfa_encryption_key(env::var(MFA_ENCRYPTION_KEY_ENV).ok().as_deref())
+}
+
+/// Serializes tests that read or mutate `MFA_ENCRYPTION_KEY`.
+#[cfg(test)]
+pub(crate) fn mfa_env_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Test-only: sets `MFA_ENCRYPTION_KEY` for the duration of a test and restores
+/// the previous value on drop. Callers must hold [`mfa_env_test_lock`].
+#[cfg(test)]
+pub(crate) struct MfaKeyEnv(Option<String>);
+
+#[cfg(test)]
+impl MfaKeyEnv {
+    pub(crate) fn set(value: Option<&str>) -> Self {
+        let previous = env::var(MFA_ENCRYPTION_KEY_ENV).ok();
+        match value {
+            Some(value) => env::set_var(MFA_ENCRYPTION_KEY_ENV, value),
+            None => env::remove_var(MFA_ENCRYPTION_KEY_ENV),
+        }
+        Self(previous)
+    }
+}
+
+#[cfg(test)]
+impl Drop for MfaKeyEnv {
+    fn drop(&mut self) {
+        match &self.0 {
+            Some(value) => env::set_var(MFA_ENCRYPTION_KEY_ENV, value),
+            None => env::remove_var(MFA_ENCRYPTION_KEY_ENV),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub database_url: String,
@@ -392,6 +478,10 @@ impl Config {
         // middleware re-reads it through the same helper per request (the
         // established single-source-of-truth pattern; AppState unchanged).
         session_idle_minutes_from_env()?;
+        // Hardening round 10 (S8): validate MFA_ENCRYPTION_KEY at startup when
+        // present. Absent is allowed (MFA fails closed per request with 503);
+        // a malformed key aborts startup with the variable named.
+        mfa_encryption_key_from_env()?;
         Ok(Self {
             database_url,
             port,
@@ -404,6 +494,7 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
 
     fn ip(s: &str) -> IpAddr {
         s.parse().expect("test IP literal")
@@ -677,5 +768,66 @@ mod tests {
             Some(value) => env::set_var(SESSION_IDLE_MINUTES_ENV, value),
             None => env::remove_var(SESSION_IDLE_MINUTES_ENV),
         }
+    }
+
+    // -- Round 10 (S8): MFA_ENCRYPTION_KEY parsing --
+
+    #[test]
+    fn mfa_encryption_key_accepts_hex_and_base64_and_absent() {
+        assert_eq!(parse_mfa_encryption_key(None), Ok(None));
+        let hex_key = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+        let expected: [u8; 32] = core::array::from_fn(|i| i as u8);
+        assert_eq!(
+            parse_mfa_encryption_key(Some(hex_key)),
+            Ok(Some(expected)),
+            "64 hex chars must decode to the 32-byte key"
+        );
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let b64 = STANDARD.encode(expected);
+        assert_eq!(parse_mfa_encryption_key(Some(&b64)), Ok(Some(expected)));
+        let b64_no_pad = base64::engine::general_purpose::STANDARD_NO_PAD.encode(expected);
+        assert_eq!(
+            parse_mfa_encryption_key(Some(&b64_no_pad)),
+            Ok(Some(expected))
+        );
+        // Surrounding whitespace is tolerated.
+        assert_eq!(
+            parse_mfa_encryption_key(Some(&format!(" {hex_key}\n"))),
+            Ok(Some(expected))
+        );
+    }
+
+    #[test]
+    fn mfa_encryption_key_rejects_malformed_values_naming_the_variable() {
+        let valid_b64 = base64::engine::general_purpose::STANDARD.encode([1u8; 32]);
+        let bad_base64_len = base64::engine::general_purpose::STANDARD.encode([1u8; 31]);
+        for bad in [
+            "".to_string(),
+            "zzzz".to_string(),
+            "00".repeat(31),
+            "g".repeat(64),
+            "not-base64!!!".to_string(),
+            bad_base64_len,
+            format!("{valid_b64}AAAA"),
+        ] {
+            let err = parse_mfa_encryption_key(Some(&bad))
+                .expect_err(&format!("{bad:?} must be rejected"));
+            assert!(
+                err.contains(MFA_ENCRYPTION_KEY_ENV),
+                "the error must name the variable, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn mfa_encryption_key_from_env_reads_the_process_environment() {
+        let _guard = mfa_env_test_lock();
+        let _env = MfaKeyEnv::set(None);
+        assert_eq!(mfa_encryption_key_from_env(), Ok(None));
+        env::set_var(MFA_ENCRYPTION_KEY_ENV, "00".repeat(32));
+        assert_eq!(mfa_encryption_key_from_env(), Ok(Some([0u8; 32])));
+        env::set_var(MFA_ENCRYPTION_KEY_ENV, "bad");
+        let err = mfa_encryption_key_from_env().expect_err("malformed must fail");
+        assert!(err.contains(MFA_ENCRYPTION_KEY_ENV), "got: {err}");
     }
 }

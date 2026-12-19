@@ -161,6 +161,22 @@ fn api_routes() -> Router<AppState> {
                     auth::csrf::login_csrf_middleware,
                 )),
         )
+        // Round 10 (S8): second-factor login completion. Same 8 KiB body cap
+        // and login CSRF gate as `/login`; authenticated by the single-use
+        // challenge token in the JSON body, not by a session cookie.
+        .route(
+            "/login/mfa",
+            post(routes::mfa::login_handler)
+                .layer(axum::extract::DefaultBodyLimit::max(LOGIN_BODY_LIMIT_BYTES))
+                .layer(axum::middleware::from_fn(
+                    auth::csrf::login_csrf_middleware,
+                )),
+        )
+        // Round 10 (S8): session-only MFA management endpoints.
+        .route("/mfa/status", get(routes::mfa::status_handler))
+        .route("/mfa/setup", post(routes::mfa::setup_handler))
+        .route("/mfa/enable", post(routes::mfa::enable_handler))
+        .route("/mfa/disable", post(routes::mfa::disable_handler))
         .route("/logout", post(routes::logout::logout_handler))
         .route("/me", get(routes::me::me_handler))
         .route(

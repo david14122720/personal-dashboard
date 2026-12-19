@@ -18,6 +18,8 @@ pub enum AppError {
     Internal,
     #[error("rate limited")]
     RateLimited(u64),
+    #[error("MFA is not configured")]
+    MfaNotConfigured,
 }
 
 impl AppError {
@@ -30,6 +32,7 @@ impl AppError {
             Self::Conflict(_) => (StatusCode::CONFLICT, "CONFLICT"),
             Self::RateLimited(_) => (StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED"),
             Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR"),
+            Self::MfaNotConfigured => (StatusCode::SERVICE_UNAVAILABLE, "MFA_NOT_CONFIGURED"),
         }
     }
 
@@ -41,6 +44,7 @@ impl AppError {
             Self::NotFound => "Not found".to_string(),
             Self::RateLimited(_) => "Too many requests".to_string(),
             Self::Internal => "Internal server error".to_string(),
+            Self::MfaNotConfigured => "MFA is not configured".to_string(),
         }
     }
 }
@@ -92,5 +96,13 @@ mod tests {
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(code, "INTERNAL_ERROR");
         assert_eq!(AppError::Internal.message(), "Internal server error");
+    }
+
+    #[test]
+    fn mfa_not_configured_maps_to_503_with_its_code() {
+        let (status, code) = AppError::MfaNotConfigured.status_and_code();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(code, "MFA_NOT_CONFIGURED");
+        assert_eq!(AppError::MfaNotConfigured.message(), "MFA is not configured");
     }
 }

@@ -8,6 +8,7 @@ pub mod health;
 pub mod login;
 pub mod logout;
 pub mod me;
+pub mod mfa;
 pub mod movements;
 pub mod notes;
 pub mod ready;

@@ -1152,6 +1152,7 @@ dependencies = [
  "chrono",
  "hex",
  "rand 0.10.5",
+ "ring",
  "rust_decimal",
  "serde",
  "serde_json",
