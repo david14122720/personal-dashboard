@@ -1,0 +1,205 @@
+# Exercise module — Control Deck
+
+Feature: `exercise-module` · Branch: `feat/exercise-module` (from `main` `bb65f34`) · Status: design proposals pending owner review; phase 1 not started.
+
+## Specs
+
+- **S1** — Objetivo, paridad y métricas:
+  > Lo más importante: el agente debe tener control TOTAL del módulo por MCP. Yo le digo por chat "tengo 20 minutos, solo tapete y una banda" y él crea la rutina de hoy (y la de mañana y pasado); yo solo abro la página y la veo lista. También puedo crear y editar rutinas a mano, pero el diseño es agent-first.
+  >
+  > Regla de oro: toda acción posible en la UI debe tener su herramienta MCP equivalente, y viceversa. Nada de lógica que exista solo de un lado. Las métricas se calculan en UN solo servicio del servidor, y tanto la UI como el MCP leen de ahí.
+- **S2** — Catálogo de ejercicios:
+  > - Base: https://github.com/yuhonas/free-exercise-db (más de 800 ejercicios en JSON, datos bajo Unlicense). Campos: id, name, force, level, mechanic, equipment, primaryMuscles, secondaryMuscles, instructions[], category, images[]. Fija una versión (release/tag o commit), no "main".
+  > - Las imágenes vienen de un proyecto upstream y el README advierte que no se asuman de dominio público: úsalas solo como URL remota (raw.githubusercontent.com o jsDelivr), no las copies al repo, y la UI debe funcionar sin imagen. Agrega un crédito del dataset en el módulo.
+  > - Escribe un script de importación idempotente (upsert por id) que normalice los datos y los guarde con source='free-exercise-db'. Antes inspecciona los valores reales de equipment/level/category en el JSON; no los asumas.
+  > - "Apto para casa" NO es un campo fijo: se calcula en la consulta según el equipo disponible en mi perfil (incluye ejercicios sin equipo).
+  > - Los datos están en inglés. Agrega columnas opcionales name_es e instructions_es que el agente pueda llenar luego por MCP. La UI muestra español si existe y, si no, inglés.
+  > - Permite ejercicios personalizados (source='custom') creados por mí o por el agente.
+- **S3** — Modelo de datos:
+  > - exercise_catalog: lo anterior + active.
+  > - exercise_profile (1 por usuario): equipo disponible por defecto[], nivel, objetivos, limitaciones/lesiones (texto), días por semana, minutos por defecto, notas.
+  > - workout (rutina de un día): date (zona America/Bogota), title, focus, planned_minutes, estimated_minutes, equipment[], status (planned|in_progress|done|skipped), source (agent|manual|template), coach_notes (por qué el agente la armó así), user_notes (mi feedback para el coach), is_template, completed_at, completed_by (ui|agent_on_user_request).
+  > - workout_item: workout_id, position, phase (warmup|main|cooldown), exercise_id o custom_name, sets, reps o duration_seconds, rest_seconds, target_weight opcional, notes.
+  > - session + set_log: registro real de lo que hice (reps/segundos/peso por serie, RPE 1-10, energía 1-5, molestias o dolor (texto), notas, started_at/ended_at, duración real).
+  > - Una rutina por día; crear sobre un día ocupado exige replace=true.
+- **S4** — Terminar sesiones e historial:
+  > - Una rutina NUNCA se marca como terminada sola: ni por tiempo, ni por iniciativa del agente. Solo hay dos caminos: (a) yo aprieto el botón "Sesión terminada" en la UI, o (b) Hermes llama a workout_complete SOLO cuando yo se lo pido por chat (por ejemplo, "terminé la sesión, márcala como terminada"). Guarda completed_by y completed_at.
+  > - Basta un toque para terminar: RPE, energía, molestias y notas son opcionales. Si termino sin haber registrado series, crea la sesión con quick_complete=true y cuenta lo planificado como hecho, pero marcado así para que el agente sepa que no hay detalle real.
+  > - Al terminar se guarda un snapshot inmutable de lo hecho: nombre del ejercicio, músculos primarios y secundarios, series, reps, tiempo y peso de ese momento. Así el historial no cambia aunque el catálogo se actualice. Puedo corregir una sesión después (session_update), pero nunca se borra al terminar; solo con una acción de borrado explícita.
+  > - Rutinas con fecha pasada que siguen en "planned" no cuentan como hechas. La UI las muestra como "¿La hiciste?" con botones "Terminada" y "Omitida" (workout_complete y workout_skip). Hermes las recibe en get_context como unconfirmed_past y debe preguntarme en vez de asumir.
+  > - Omitida (skipped) cuenta en la adherencia, pero no en el historial de músculos trabajados.
+- **S5** — Métricas (un solo servicio; las usan la UI y el MCP):
+  > - Adherencia: rutinas planeadas vs terminadas vs omitidas (7 y 30 días), racha actual y mejor racha.
+  > - Volumen: sesiones y minutos por semana, series totales, volumen por músculo (7 y 30 días) y días desde la última vez que se trabajó cada músculo.
+  > - Variedad: ejercicios distintos usados en 14 y 30 días, los más repetidos, y ejercicios que llevan mucho sin usarse.
+  > - Progresión por ejercicio: última vez, mejor serie, tendencia de reps, tiempo o peso, y comparación con la sesión anterior.
+  > - Esfuerzo y recuperación: RPE y energía promedio con su tendencia, molestias reportadas, duración real vs planeada.
+  > - Balance: distribución por grupo muscular y por patrón de movimiento (force: push/pull, si el dataset lo trae).
+  > - Hints automáticos: lista corta de señales calculadas por reglas (por ejemplo "pecho sin trabajar hace 5 días", "RPE promedio ≥8 en las últimas 3 sesiones", "2 semanas completas: se puede subir la progresión"). Solo señalan; la decisión es del agente.
+- **S6** — Herramientas MCP (prefijos `exercise_`/`workout_`/`session_`):
+  > - Contexto: get_context(days_back=14, days_ahead=3) → perfil + sesiones recientes con detalle (ejercicios, músculos, series/reps/peso, RPE, energía, molestias, quick_complete) + last_done_by_exercise (última fecha y veces en 30 días) + muscle_status (días desde la última vez y volumen de 7 días por músculo) + adherencia + unconfirmed_past + rutinas planificadas + mis user_notes + hints + profile_complete. Es lo primero que el agente llama antes de planificar.
+  > - Perfil: get_profile, update_profile.
+  > - Catálogo: search_catalog (texto, músculo, equipo, nivel, categoría, home_only, límite), get_exercise, upsert_exercise (custom y traducciones), delete_exercise (solo custom).
+  > - Rutinas: workout_create (con items[] completos), workout_list(from,to,status), workout_get, workout_update, workout_replace_items, add/update/remove/reorder item, workout_set_status, workout_complete, workout_skip, workout_delete, workout_duplicate(new_date), save_as_template, list_templates, create_from_template.
+  > - Sesiones e historial: session_start, session_log_set, session_finish, session_list(from,to), session_get, session_update, history_by_exercise(exercise_id), history_by_muscle(muscle).
+  > - Estadísticas: stats_get(range) con todas las métricas de arriba.
+- **S7** — Guía del coach:
+  > Exponla como MCP resource/prompt (y en docs/exercise-coach.md) con reglas cortas para el agente:
+  > 1. Llamar get_context primero.
+  > 2. Si profile_complete=false, preguntarme por chat equipo, nivel y limitaciones y guardarlos.
+  > 3. Si hay unconfirmed_past, preguntarme antes de planificar.
+  > 4. No repetir los mismos ejercicios que en las últimas sesiones salvo que sea para progresar; rotar usando last_done_by_exercise.
+  > 5. No cargar fuerte el mismo grupo muscular dos días seguidos; usar muscle_status para elegir lo que lleva más tiempo sin trabajarse.
+  > 6. Progresar gradualmente según mi historial, y bajar intensidad si el RPE es alto, la energía es baja o hay molestias.
+  > 7. Respetar mis limitaciones.
+  > 8. Que la duración total (calentamiento + trabajo + descansos + enfriamiento) coincida con los minutos que pedí (±10%).
+  > 9. Incluir calentamiento y enfriamiento.
+  > 10. Dejar en coach_notes una explicación breve de por qué armó la rutina así.
+  > 11. Marcar una sesión como terminada solo si yo se lo pido.
+  > 12. Sin consejos médicos: ante dolor, sugerir descansar o consultar a un profesional.
+- **S8** — Calidad de las tools:
+  > descripciones claras pensadas para un LLM, esquemas con ejemplos, validación en servidor (el ejercicio existe, hay reps o duración, rangos razonables, advertencia si estimated_minutes se desvía más de 15% de planned_minutes) y errores que expliquen cómo corregir.
+- **S9** — UI (sección "Ejercicio" en el sidebar; mismo estilo del resto; todo en español):
+  > - Hoy: tarjeta grande con la rutina del día (título, foco, duración, equipo, insignia "Coach" o "Manual", coach_notes), botón "Empezar" y botón "Sesión terminada" (un toque; RPE, energía y nota opcionales) junto a "Omitir". Debajo, tarjetas de mañana y pasado mañana. Sin rutina: estado vacío que sugiera pedírsela a Hermes, más un botón para crearla a mano. Si hay rutinas pasadas sin confirmar, aviso "¿La hiciste?" arriba.
+  > - Modo sesión: ejercicio actual (imagen si hay, instrucciones, series), temporizador de trabajo/descanso, marcar series, siguiente/anterior, terminar con RPE, energía y nota.
+  > - Semana: próximos días y semana pasada.
+  > - Historial: lista de sesiones terminadas con su detalle, editables para corregir; filtro por ejercicio y por músculo.
+  > - Biblioteca: buscar y filtrar el catálogo, ver detalle y crear rutina a mano desde ahí.
+  > - Progreso: KPIs (racha, sesiones y minutos de la semana, adherencia) y gráficas con los componentes que ya usa el Dashboard (minutos por semana, volumen por músculo, progresión de un ejercicio, RPE y energía en el tiempo).
+  > - Perfil: equipo, nivel, objetivos, limitaciones y un campo de notas para el coach.
+  > - Fechas y horas en America/Bogota; "hoy" se calcula en esa zona.
+- **S10** — Opcional de hábito:
+  > Si existe un hábito de ejercicio, ofrecer en el perfil un interruptor para marcarlo cumplido al terminar una sesión. Si es complejo, déjalo fuera y avísame.
+- **S11** — Fases (commit al final de cada una):
+  > 1. Modelo + migraciones + importación del catálogo.
+  > 2. Capa de servicios (incluido el servicio de métricas) + todas las tools MCP + script de prueba que ejecute cada tool.
+  > 3. UI: Hoy, Semana, Perfil y Biblioteca.
+  > 4. Modo sesión + terminar/omitir + Historial + Progreso.
+  > 5. Guía del coach, créditos de licencia, README del módulo y matriz UI↔MCP.
+- **S12** — Criterios de aceptación:
+  > - Solo con el MCP puedo: configurar mi perfil, crear la rutina de hoy, mañana y pasado, editarla, reordenarla, borrarla, marcarla terminada u omitida (cuando se lo pido), registrar una sesión y consultar historial y métricas.
+  > - Nada se marca como terminado sin que yo lo apriete o se lo pida a Hermes.
+  > - Una sesión terminada queda guardada y aparece en get_context, en history_by_exercise y en history_by_muscle con lo que hice.
+  > - Hermes ve las métricas (adherencia, volumen, variedad, progresión, esfuerzo, hints) con las mismas cifras que la UI.
+  > - Lo que Hermes crea aparece en la UI sin pasos extra.
+  > - La matriz UI↔MCP no tiene huecos.
+  > - La importación se puede repetir sin duplicar y la app funciona sin imágenes.
+  > - Sin APIs de pago ni scraping. No modificar ni borrar datos de otros módulos.
+- **S13** — Decisión del dueño (L2): sesiones **solo ligadas a la rutina del día**; no existen sesiones ad-hoc (`session_start` exige un workout). El hábito opcional de S10 queda fuera de esta entrega por ser escritura cruzada en hábitos (no trivial) y se avisa al dueño.
+
+## Tasks
+
+- **T0** (S9) Propuestas de diseño con gentle-design (sync de `design/system.md` + 3 direcciones) — Route: worker (`design/**`). Commit: pending.
+- **T1** (S2, S3, S13) Fase 1: modelo + migraciones + importación idempotente del catálogo — Route: worker (`backend/**`, `scripts/**`). Commit: pending.
+- **T2** (S1, S4, S5, S8, S13) Fase 2a: capa de servicios backend + API REST + servicio único de métricas — Route: worker (`backend/**`). Commit: pending.
+- **T3** (S6, S7, S8, S13) Fase 2b: todas las tools MCP + resource/prompt del coach + script de prueba que ejecute cada tool — Route: worker (`mcp-dashboard/**`). Commit: pending.
+- **T4** (S9, S12) Fase 3: UI Hoy, Semana, Perfil y Biblioteca — Route: worker (`frontend/**`). Commit: pending.
+- **T5** (S4, S9) Fase 4: Modo sesión + terminar/omitir + Historial + Progreso — Route: worker (`frontend/**`). Commit: pending.
+- **T6** (S7, S11, S12) Fase 5: guía del coach (`docs/exercise-coach.md`), créditos de licencia, README del módulo y matriz UI↔MCP — Route: inline (`docs/**`, `openspec/**`, `odd/tasks/exercise-module.md`). Commit: pending.
+- **T7** (S12) Verificación integral (matriz backend/MCP/frontend/CI) y entrega — Route: inline. Commit: pending.
+
+## Log
+
+- **L1** (original request, verbatim):
+
+```text
+# Tarea: nuevo módulo "Ejercicio" en Control Deck (con control total por MCP)
+
+## Contexto y objetivo
+Control Deck es mi app personal (finanzas, productividad, hábitos, ajustes) y ya expone un servidor MCP para que mis agentes (Hermes u OpenClaw) lean y operen mis datos. Quiero un módulo nuevo, "Ejercicio", para mantenerme en forma con rutinas en casa.
+
+Lo más importante: el agente debe tener control TOTAL del módulo por MCP. Yo le digo por chat "tengo 20 minutos, solo tapete y una banda" y él crea la rutina de hoy (y la de mañana y pasado); yo solo abro la página y la veo lista. También puedo crear y editar rutinas a mano, pero el diseño es agent-first.
+
+Regla de oro: toda acción posible en la UI debe tener su herramienta MCP equivalente, y viceversa. Nada de lógica que exista solo de un lado. Las métricas se calculan en UN solo servicio del servidor, y tanto la UI como el MCP leen de ahí.
+
+## Antes de programar
+1. Explora el repo: stack, ORM y migraciones, auth (todo es por usuario), sistema de diseño del Dashboard y cómo está montado el MCP actual (registro de tools, auth, convención de nombres, formato de errores). Imita lo que ya existe.
+2. Dame un resumen de máximo 10 líneas y un plan por fases. Solo detente a preguntarme si algo es realmente ambiguo; si no, sigue.
+
+## Datos: catálogo de ejercicios (licencia libre)
+- Base: https://github.com/yuhonas/free-exercise-db (más de 800 ejercicios en JSON, datos bajo Unlicense). Campos: id, name, force, level, mechanic, equipment, primaryMuscles, secondaryMuscles, instructions[], category, images[]. Fija una versión (release/tag o commit), no "main".
+- Las imágenes vienen de un proyecto upstream y el README advierte que no se asuman de dominio público: úsalas solo como URL remota (raw.githubusercontent.com o jsDelivr), no las copies al repo, y la UI debe funcionar sin imagen. Agrega un crédito del dataset en el módulo.
+- Escribe un script de importación idempotente (upsert por id) que normalice los datos y los guarde con source='free-exercise-db'. Antes inspecciona los valores reales de equipment/level/category en el JSON; no los asumas.
+- "Apto para casa" NO es un campo fijo: se calcula en la consulta según el equipo disponible en mi perfil (incluye ejercicios sin equipo).
+- Los datos están en inglés. Agrega columnas opcionales name_es e instructions_es que el agente pueda llenar luego por MCP. La UI muestra español si existe y, si no, inglés.
+- Permite ejercicios personalizados (source='custom') creados por mí o por el agente.
+
+## Modelo de datos (adáptalo al ORM del proyecto; todo con user_id)
+- exercise_catalog: lo anterior + active.
+- exercise_profile (1 por usuario): equipo disponible por defecto[], nivel, objetivos, limitaciones/lesiones (texto), días por semana, minutos por defecto, notas.
+- workout (rutina de un día): date (zona America/Bogota), title, focus, planned_minutes, estimated_minutes, equipment[], status (planned|in_progress|done|skipped), source (agent|manual|template), coach_notes (por qué el agente la armó así), user_notes (mi feedback para el coach), is_template, completed_at, completed_by (ui|agent_on_user_request).
+- workout_item: workout_id, position, phase (warmup|main|cooldown), exercise_id o custom_name, sets, reps o duration_seconds, rest_seconds, target_weight opcional, notes.
+- session + set_log: registro real de lo que hice (reps/segundos/peso por serie, RPE 1-10, energía 1-5, molestias o dolor (texto), notas, started_at/ended_at, duración real).
+- Una rutina por día; crear sobre un día ocupado exige replace=true.
+
+## Terminar sesiones y guardar historial (IMPORTANTE)
+- Una rutina NUNCA se marca como terminada sola: ni por tiempo, ni por iniciativa del agente. Solo hay dos caminos: (a) yo aprieto el botón "Sesión terminada" en la UI, o (b) Hermes llama a workout_complete SOLO cuando yo se lo pido por chat (por ejemplo, "terminé la sesión, márcala como terminada"). Guarda completed_by y completed_at.
+- Basta un toque para terminar: RPE, energía, molestias y notas son opcionales. Si termino sin haber registrado series, crea la sesión con quick_complete=true y cuenta lo planificado como hecho, pero marcado así para que el agente sepa que no hay detalle real.
+- Al terminar se guarda un snapshot inmutable de lo hecho: nombre del ejercicio, músculos primarios y secundarios, series, reps, tiempo y peso de ese momento. Así el historial no cambia aunque el catálogo se actualice. Puedo corregir una sesión después (session_update), pero nunca se borra al terminar; solo con una acción de borrado explícita.
+- Rutinas con fecha pasada que siguen en "planned" no cuentan como hechas. La UI las muestra como "¿La hiciste?" con botones "Terminada" y "Omitida" (workout_complete y workout_skip). Hermes las recibe en get_context como unconfirmed_past y debe preguntarme en vez de asumir.
+- Omitida (skipped) cuenta en la adherencia, pero no en el historial de músculos trabajados.
+
+## Métricas (un solo servicio; las usan la UI y el MCP)
+- Adherencia: rutinas planeadas vs terminadas vs omitidas (7 y 30 días), racha actual y mejor racha.
+- Volumen: sesiones y minutos por semana, series totales, volumen por músculo (7 y 30 días) y días desde la última vez que se trabajó cada músculo.
+- Variedad: ejercicios distintos usados en 14 y 30 días, los más repetidos, y ejercicios que llevan mucho sin usarse.
+- Progresión por ejercicio: última vez, mejor serie, tendencia de reps, tiempo o peso, y comparación con la sesión anterior.
+- Esfuerzo y recuperación: RPE y energía promedio con su tendencia, molestias reportadas, duración real vs planeada.
+- Balance: distribución por grupo muscular y por patrón de movimiento (force: push/pull, si el dataset lo trae).
+- Hints automáticos: lista corta de señales calculadas por reglas (por ejemplo "pecho sin trabajar hace 5 días", "RPE promedio ≥8 en las últimas 3 sesiones", "2 semanas completas: se puede subir la progresión"). Solo señalan; la decisión es del agente.
+
+## Herramientas MCP (sigue la convención actual de nombres; prefijos exercise_/workout_/session_)
+- Contexto: get_context(days_back=14, days_ahead=3) → perfil + sesiones recientes con detalle (ejercicios, músculos, series/reps/peso, RPE, energía, molestias, quick_complete) + last_done_by_exercise (última fecha y veces en 30 días) + muscle_status (días desde la última vez y volumen de 7 días por músculo) + adherencia + unconfirmed_past + rutinas planificadas + mis user_notes + hints + profile_complete. Es lo primero que el agente llama antes de planificar.
+- Perfil: get_profile, update_profile.
+- Catálogo: search_catalog (texto, músculo, equipo, nivel, categoría, home_only, límite), get_exercise, upsert_exercise (custom y traducciones), delete_exercise (solo custom).
+- Rutinas: workout_create (con items[] completos), workout_list(from,to,status), workout_get, workout_update, workout_replace_items, add/update/remove/reorder item, workout_set_status, workout_complete, workout_skip, workout_delete, workout_duplicate(new_date), save_as_template, list_templates, create_from_template.
+- Sesiones e historial: session_start, session_log_set, session_finish, session_list(from,to), session_get, session_update, history_by_exercise(exercise_id), history_by_muscle(muscle).
+- Estadísticas: stats_get(range) con todas las métricas de arriba.
+
+## Guía del coach: exponla como MCP resource/prompt (y en docs/exercise-coach.md) con reglas cortas para el agente:
+1. Llamar get_context primero.
+2. Si profile_complete=false, preguntarme por chat equipo, nivel y limitaciones y guardarlos.
+3. Si hay unconfirmed_past, preguntarme antes de planificar.
+4. No repetir los mismos ejercicios que en las últimas sesiones salvo que sea para progresar; rotar usando last_done_by_exercise.
+5. No cargar fuerte el mismo grupo muscular dos días seguidos; usar muscle_status para elegir lo que lleva más tiempo sin trabajarse.
+6. Progresar gradualmente según mi historial, y bajar intensidad si el RPE es alto, la energía es baja o hay molestias.
+7. Respetar mis limitaciones.
+8. Que la duración total (calentamiento + trabajo + descansos + enfriamiento) coincida con los minutos que pedí (±10%).
+9. Incluir calentamiento y enfriamiento.
+10. Dejar en coach_notes una explicación breve de por qué armó la rutina así.
+11. Marcar una sesión como terminada solo si yo se lo pido.
+12. Sin consejos médicos: ante dolor, sugerir descansar o consultar a un profesional.
+- Calidad de las tools: descripciones claras pensadas para un LLM, esquemas con ejemplos, validación en servidor (el ejercicio existe, hay reps o duración, rangos razonables, advertencia si estimated_minutes se desvía más de 15% de planned_minutes) y errores que expliquen cómo corregir.
+
+## UI (sección "Ejercicio" en el sidebar; mismo estilo del resto; todo en español)
+- Hoy: tarjeta grande con la rutina del día (título, foco, duración, equipo, insignia "Coach" o "Manual", coach_notes), botón "Empezar" y botón "Sesión terminada" (un toque; RPE, energía y nota opcionales) junto a "Omitir". Debajo, tarjetas de mañana y pasado mañana. Sin rutina: estado vacío que sugiera pedírsela a Hermes, más un botón para crearla a mano. Si hay rutinas pasadas sin confirmar, aviso "¿La hiciste?" arriba.
+- Modo sesión: ejercicio actual (imagen si hay, instrucciones, series), temporizador de trabajo/descanso, marcar series, siguiente/anterior, terminar con RPE, energía y nota.
+- Semana: próximos días y semana pasada.
+- Historial: lista de sesiones terminadas con su detalle, editables para corregir; filtro por ejercicio y por músculo.
+- Biblioteca: buscar y filtrar el catálogo, ver detalle y crear rutina a mano desde ahí.
+- Progreso: KPIs (racha, sesiones y minutos de la semana, adherencia) y gráficas con los componentes que ya usa el Dashboard (minutos por semana, volumen por músculo, progresión de un ejercicio, RPE y energía en el tiempo).
+- Perfil: equipo, nivel, objetivos, limitaciones y un campo de notas para el coach.
+- Fechas y horas en America/Bogota; "hoy" se calcula en esa zona.
+
+## Opcional (solo si es trivial)
+Si existe un hábito de ejercicio, ofrecer en el perfil un interruptor para marcarlo cumplido al terminar una sesión. Si es complejo, déjalo fuera y avísame.
+
+## Fases (commit al final de cada una)
+1. Modelo + migraciones + importación del catálogo.
+2. Capa de servicios (incluido el servicio de métricas) + todas las tools MCP + script de prueba que ejecute cada tool.
+3. UI: Hoy, Semana, Perfil y Biblioteca.
+4. Modo sesión + terminar/omitir + Historial + Progreso.
+5. Guía del coach, créditos de licencia, README del módulo y matriz UI↔MCP.
+
+## Criterios de aceptación
+- Solo con el MCP puedo: configurar mi perfil, crear la rutina de hoy, mañana y pasado, editarla, reordenarla, borrarla, marcarla terminada u omitida (cuando se lo pido), registrar una sesión y consultar historial y métricas.
+- Nada se marca como terminado sin que yo lo apriete o se lo pida a Hermes.
+- Una sesión terminada queda guardada y aparece en get_context, en history_by_exercise y en history_by_muscle con lo que hice.
+- Hermes ve las métricas (adherencia, volumen, variedad, progresión, esfuerzo, hints) con las mismas cifras que la UI.
+- Lo que Hermes crea aparece en la UI sin pasos extra.
+- La matriz UI↔MCP no tiene huecos.
+- La importación se puede repetir sin duplicar y la app funciona sin imágenes.
+- Sin APIs de pago ni scraping. No modificar ni borrar datos de otros módulos.
+```
+
+- **L2** (user answer to product question): «Solo ligadas a la rutina del día» — "Recomendado: una rutina por día y la sesión pertenece a ella; si querés entrenar sin rutina, el agente la crea primero. Modelo, UI y MCP más simples y sin estados ambiguos." Derived decisions: `session_start` requires a workout; no ad-hoc sessions; the optional habit toggle (S10) is deferred because linking habit completion is a cross-module write (not trivial), documented as out of scope and reported to the owner.
