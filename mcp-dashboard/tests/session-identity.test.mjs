@@ -98,6 +98,33 @@ test("the same identity — through either of its credentials — attaches and c
   assert.equal(sessions.size, 0);
 });
 
+test("per-owner session quota leaves slots for another principal", async (t) => {
+  const { base, sessions } = await boot(t, { maxSessions: 4 });
+
+  // Default per-owner quota for maxSessions=4 is 2.
+  assert.equal((await initialize(base, ALPHA)).status, 200);
+  assert.equal((await initialize(base, ALPHA)).status, 200);
+  assert.equal(sessions.size, 2);
+
+  const refused = await initialize(base, ALPHA_SECOND);
+  assert.equal(refused.status, 503);
+  assert.equal(refused.messages[0].error.code, -32002);
+  assert.equal(sessions.size, 2);
+
+  // Another owner still has slots despite the first owner's flood.
+  const bravo1 = await initialize(base, BRAVO);
+  assert.equal(bravo1.status, 200);
+  assert.equal(sessions.size, 3);
+  const bravo2 = await initialize(base, BRAVO);
+  assert.equal(bravo2.status, 200);
+  assert.equal(sessions.size, 4);
+
+  // At the global cap, both owners are refused without evicting a live session.
+  assert.equal((await initialize(base, BRAVO)).status, 503);
+  assert.equal((await initialize(base, ALPHA)).status, 503);
+  assert.equal(sessions.size, 4);
+});
+
 test("another valid identity gets the unknown-session answer for POST/GET/DELETE", async (t) => {
   const { base, sessions } = await boot(t);
   const init = await initialize(base, ALPHA);

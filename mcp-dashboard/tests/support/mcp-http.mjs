@@ -72,12 +72,13 @@ export function parseMessages(text, contentType) {
   return messages;
 }
 
-/** Consume a response into { status, sessionId, messages, text }. */
+/** Consume a response into { status, sessionId, headers, messages, text }. */
 export async function readResponse(res) {
   const text = await res.text();
   return {
     status: res.status,
     sessionId: res.headers.get("mcp-session-id") ?? undefined,
+    headers: res.headers,
     messages: parseMessages(text, res.headers.get("content-type")),
     text,
   };

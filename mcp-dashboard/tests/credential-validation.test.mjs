@@ -453,7 +453,7 @@ test("a validator that throws the backend's 401 is still a definitive rejection"
   assert.equal(cache.size, 1);
 });
 
-test("HTTP gate: a transport failure answers 401 but is retried, not cached", async (t) => {
+test("HTTP gate: an indeterminate transport failure answers 503 with Retry-After and is retried, not cached", async (t) => {
   let calls = 0;
   const { base } = await boot(t, {
     validateToken: async () => {
@@ -464,8 +464,9 @@ test("HTTP gate: a transport failure answers 401 but is retried, not cached", as
 
   for (let i = 0; i < 2; i += 1) {
     const res = await initialize(base, "pd_valid_during_outage");
-    assert.equal(res.status, 401);
-    assert.equal(res.messages[0].error.code, -32001);
+    assert.equal(res.status, 503);
+    assert.equal(res.messages[0].error.code, -32004);
+    assert.ok(res.headers.get("retry-after"), "503 must carry Retry-After");
   }
   assert.equal(calls, 2);
 });

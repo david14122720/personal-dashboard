@@ -24,6 +24,7 @@ test("S2c: missing, malformed and non-positive values fall back to the defaults"
       maxSessions: 64,
       ttlMs: 30 * 60 * 1000,
       admissionPerWindow: 120,
+      validationPerWindow: 240,
     });
   }
 });
@@ -34,8 +35,14 @@ test("S2c: valid values inside the bounds are honored", () => {
       MCP_MAX_SESSIONS: "128",
       MCP_SESSION_TTL_MS: "60000",
       MCP_ADMISSION_PER_MINUTE: "300",
+      MCP_VALIDATION_PER_MINUTE: "200",
     }),
-    { maxSessions: 128, ttlMs: 60_000, admissionPerWindow: 300 },
+    {
+      maxSessions: 128,
+      ttlMs: 60_000,
+      admissionPerWindow: 300,
+      validationPerWindow: 200,
+    },
   );
 });
 
@@ -45,16 +52,28 @@ test("S2c: out-of-range values are clamped to the documented ceilings and floors
       MCP_MAX_SESSIONS: "999999",
       MCP_SESSION_TTL_MS: "999999999999",
       MCP_ADMISSION_PER_MINUTE: "999999999",
+      MCP_VALIDATION_PER_MINUTE: "999999999",
     }),
-    { maxSessions: 512, ttlMs: 86_400_000, admissionPerWindow: 10_000 },
+    {
+      maxSessions: 512,
+      ttlMs: 86_400_000,
+      admissionPerWindow: 10_000,
+      validationPerWindow: 480,
+    },
   );
   assert.deepEqual(
     runtimeConfigFromEnv({
       MCP_MAX_SESSIONS: "1",
       MCP_SESSION_TTL_MS: "1",
       MCP_ADMISSION_PER_MINUTE: "1",
+      MCP_VALIDATION_PER_MINUTE: "1",
     }),
-    { maxSessions: 1, ttlMs: 1_000, admissionPerWindow: 1 },
+    {
+      maxSessions: 1,
+      ttlMs: 1_000,
+      admissionPerWindow: 1,
+      validationPerWindow: 1,
+    },
   );
   // Fractional input floors before clamping, so 0.5 never yields a zero cap.
   assert.deepEqual(
@@ -62,7 +81,18 @@ test("S2c: out-of-range values are clamped to the documented ceilings and floors
       MCP_MAX_SESSIONS: "0.5",
       MCP_SESSION_TTL_MS: "1500.9",
       MCP_ADMISSION_PER_MINUTE: "2.9",
+      MCP_VALIDATION_PER_MINUTE: "2.9",
     }),
-    { maxSessions: 1, ttlMs: 1_500, admissionPerWindow: 2 },
+    { maxSessions: 1, ttlMs: 1_500, admissionPerWindow: 2, validationPerWindow: 2 },
+  );
+});
+
+test("S5: the default outbound validation budget stays below the backend /api default (600/min)", () => {
+  const config = runtimeConfigFromEnv({});
+  assert.equal(config.validationPerWindow, 240);
+  assert.ok(config.validationPerWindow < 600, "must leave headroom below 600/min");
+  // Even the clamped ceiling keeps headroom below the backend default.
+  assert.ok(
+    runtimeConfigFromEnv({ MCP_VALIDATION_PER_MINUTE: "10000" }).validationPerWindow < 600,
   );
 });

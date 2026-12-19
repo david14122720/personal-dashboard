@@ -13,7 +13,9 @@
 // - Before any session is allocated or any `tools/call` dispatched, the token
 //   is checked with the backend `GET /api/me` and the request is rejected with
 //   JSON-RPC -32001 if the backend does not accept it. Verdicts are cached per
-//   token hash in a bounded map for at most 60 s (auth.ts).
+//   token hash in a bounded map for at most 15 s (auth.ts). An undetermined
+//   backend answer (transport failure, timeout, 5xx/429, or local validation
+//   budget exhaustion) answers 503 with Retry-After, never 401.
 // - The credential is bound to the request's AsyncLocalStorage scope and
 //   forwarded as the backend Bearer token; the audit principal comes from the
 //   validated `user_id`, never from unverified input. Concurrent requests on
@@ -33,7 +35,10 @@
 //   credential is checked (hardening round 4, S2): a source that sprays random
 //   bearers answers 429 without touching the backend validator, so it cannot
 //   spend the backend's shared /api budget nor open sessions. The budget is per
-//   process and rolls over; see admission.ts.
+//   process and rolls over; see admission.ts. Outbound credential validation
+//   also has a global bounded budget with headroom below the backend's default
+//   /api budget (security round 11): distributed sources cannot exceed it, and
+//   requests past it fail fast with 503 + Retry-After without calling backend.
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import express, { type Request, type Response, type NextFunction } from "express";
@@ -56,6 +61,8 @@ import {
 } from "./admission.js";
 import {
   createApiValidator,
+  DEFAULT_VALIDATION_BUDGET_PER_WINDOW,
+  MAX_VALIDATION_BUDGET_PER_WINDOW,
   TokenValidationCache,
   type CallerIdentity,
   type TokenValidator,
@@ -272,10 +279,20 @@ export interface AppOptions {
    * backend request is made.
    */
   validateToken?: TokenValidator;
-  /** How long a validation verdict is reused. Clamped to 60 s (S1). */
+  /** How long a validation verdict is reused. Clamped to 15 s (S1). */
   validationTtlMs?: number;
   /** Upper bound on cached verdicts, so the cache cannot grow unbounded. */
   validationCacheSize?: number;
+  /**
+   * Outbound credential-validation calls allowed per window (security round
+   * 11). Defaults below the backend's 600/min `/api` budget; requests past it
+   * fail fast with 503 + Retry-After without calling the backend.
+   */
+  validationPerWindow?: number;
+  /** Window length for the outbound validation budget (default 60 s). */
+  validationWindowMs?: number;
+  /** Bounded stale-if-error grace for positive validation verdicts. */
+  validationStaleIfErrorMs?: number;
   /**
    * /mcp admissions allowed per source inside one window (hardening round 4,
    * S2). Requests past it answer 429 before any credential validation.
@@ -400,17 +417,22 @@ export function createApp(options: AppOptions = {}): McpApp {
   app.use(express.json({ limit: "100kb" }));
 
   // Audit F-09/S1: the credential is validated by the backend before any
-  // session exists, with the verdict cached per token hash (≤60 s, bounded).
+  // session exists, with the verdict cached per token hash (≤15 s, bounded).
   const validator = new TokenValidationCache(options.validateToken ?? createApiValidator(), {
     ttlMs: options.validationTtlMs,
     maxEntries: options.validationCacheSize,
     now: options.now,
+    validationPerWindow: options.validationPerWindow,
+    validationWindowMs: options.validationWindowMs,
+    staleIfErrorMs: options.validationStaleIfErrorMs,
   });
 
   /**
-   * Turn a request into { token, identity }, or write the 401 and return
+   * Turn a request into { token, identity }, or write the 401/503 and return
    * undefined. Shared by every /mcp method, so GET/DELETE cannot reach a
-   * session with an unvalidated credential either.
+   * session with an unvalidated credential either. Only a definitive backend
+   * rejection is 401; an unavailable/indeterminate validator is 503 with
+   * Retry-After, never misreported as an invalid token.
    */
   async function authenticate(req: Request, res: Response): Promise<RequestContext | undefined> {
     const token = extractRequestToken(req);
@@ -418,12 +440,25 @@ export function createApp(options: AppOptions = {}): McpApp {
       replyJsonRpcError(res, 401, -32001, "Unauthorized: Bearer token required");
       return undefined;
     }
-    const identity = await validator.check(token);
-    if (identity === undefined) {
+    const result = await validator.checkDetailed(token);
+    if (result.state === "valid") {
+      return { token, identity: result.identity };
+    }
+    if (result.state === "invalid") {
       replyJsonRpcError(res, 401, -32001, "Unauthorized: invalid or expired Bearer token");
       return undefined;
     }
-    return { token, identity };
+    res.setHeader(
+      "Retry-After",
+      String(Math.max(1, Math.ceil(result.retryAfterMs / 1000))),
+    );
+    replyJsonRpcError(
+      res,
+      503,
+      -32004,
+      "Service Unavailable: credential validation unavailable",
+    );
+    return undefined;
   }
 
   // Session routing state only: transport per MCP session (no credentials
@@ -458,8 +493,9 @@ export function createApp(options: AppOptions = {}): McpApp {
         return;
       }
       if (!sessionId && isInitializeRequest(req.body)) {
-        if (!sessions.canOpen()) {
+        if (!sessions.canOpen(identity.userId)) {
           // Never evict a live session to admit a new one: the caller waits.
+          // The per-owner quota also leaves slots for other principals.
           replyJsonRpcError(res, 503, -32002, "Server busy: too many active sessions");
           return;
         }
@@ -540,11 +576,14 @@ export const DEFAULT_SESSION_TTL_MS = 30 * 60 * 1000;
 export const MIN_SESSION_TTL_MS = 1_000;
 export const MAX_SESSION_TTL_MS = 86_400_000;
 export const MAX_ADMISSION_PER_MINUTE = 10_000;
+export const DEFAULT_VALIDATION_PER_MINUTE = DEFAULT_VALIDATION_BUDGET_PER_WINDOW;
+export const MAX_VALIDATION_PER_MINUTE = MAX_VALIDATION_BUDGET_PER_WINDOW;
 
 export interface RuntimeConfig {
   maxSessions: number;
   ttlMs: number;
   admissionPerWindow: number;
+  validationPerWindow: number;
 }
 
 /**
@@ -590,15 +629,23 @@ export function runtimeConfigFromEnv(
       1,
       MAX_ADMISSION_PER_MINUTE,
     ),
+    validationPerWindow: boundedFromEnv(
+      env.MCP_VALIDATION_PER_MINUTE,
+      DEFAULT_VALIDATION_PER_MINUTE,
+      1,
+      MAX_VALIDATION_PER_MINUTE,
+    ),
   };
 }
 
 export async function main(): Promise<void> {
-  const { maxSessions, ttlMs, admissionPerWindow } = runtimeConfigFromEnv();
+  const { maxSessions, ttlMs, admissionPerWindow, validationPerWindow } =
+    runtimeConfigFromEnv();
   const { app, sessions } = createApp({
     maxSessions,
     ttlMs,
     admissionPerWindow,
+    validationPerWindow,
     trustedProxies: parseTrustedProxies(process.env.MCP_TRUSTED_PROXIES),
   });
   // Evict idle sessions on a timer; `unref` keeps the sweeper from pinning the

@@ -69,8 +69,14 @@ Auth is **per-request**, never cached globally:
    (audit F-09/F-10).
 3. Definitive validation verdicts are cached per token for at most 15 s (default 5 s), so a
    revocation can take that long to take effect. A transient backend failure
-   (network error, timeout, 5xx/429) is **not** cached: the next request
-   retries instead of serving a stale `401` for the rest of the TTL.
+   (network error, timeout, 5xx/429) is **not** cached as a rejection: the client
+   gets `503` with `Retry-After` instead of `401`, and a previously valid token
+   is served stale for a bounded 60 s grace window. Outbound validation calls
+   are also capped by `MCP_VALIDATION_PER_MINUTE` (default 240/min, below the
+   backend's default 600/min `/api` budget), so a distributed random-token
+   flood cannot exhaust the bucket shared with valid tokens and tool calls;
+   requests past the local budget fail fast with `503` + `Retry-After` without
+   calling the backend.
 
 ## Runtime config
 
@@ -83,7 +89,8 @@ or clamp to the bounds below (hardening round 9, S2c).
 | `PERSONAL_DASHBOARD_API_URL` | `http://localhost:3001/api` | URL | Backend API base. |
 | `MCP_ALLOWED_HOSTS` | localhost only | comma list of hosts | Extra Host/Origin values allowed by the `/mcp` guard. |
 | `MCP_ADMISSION_PER_MINUTE` | `120` | clamped 1–10000 | Per-source `/mcp` requests per minute before authentication. |
-| `MCP_MAX_SESSIONS` | `64` | clamped 1–512 | Maximum simultaneously retained MCP sessions. |
+| `MCP_VALIDATION_PER_MINUTE` | `240` | clamped 1–480 | Outbound `/api/me` credential-validation calls per minute (leaves headroom below the backend's 600/min `/api` default; over budget answers `503` + `Retry-After`). |
+| `MCP_MAX_SESSIONS` | `64` | clamped 1–512 | Maximum simultaneously retained MCP sessions (each owner is limited to half the cap by default, leaving slots for other principals). |
 | `MCP_SESSION_TTL_MS` | `1800000` (30 min) | clamped 1000–86400000 | Idle session eviction TTL. |
 | `MCP_TRUSTED_PROXIES` | empty | comma list of IPs/CIDRs | Reverse proxies whose `X-Forwarded-For` is trusted to derive the admission source. |
 
@@ -230,8 +237,10 @@ frontend-only) — aggregate `list_movements` locally for charts/totals
 (see gap G4 in `odd/tasks/mcp-review-tokens.md`).
 
 Audit log (T7, optional demo): `list_audit_log` — read-only view of the
-in-memory ring buffer (last 200 `tools/call` outcomes, newest-first,
-optional `limit` 1–200 default 50). Every entry stores only
+in-memory, per-caller partitioned buffer (up to 100 `tools/call` outcomes
+per caller, 200 total, newest-first, optional `limit` 1–200 default 50). A
+flooding caller can only evict its own rows, never another principal's.
+Every entry stores only
 `occurred_at`, `tool`, `success`, `error_code` (`UNKNOWN_TOOL` |
 `TOOL_ERROR` | null), `token_prefix` (masked: 8-char display prefix for
 `pd_...` tokens, `session` for opaque session tokens, `none` when

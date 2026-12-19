@@ -1228,7 +1228,7 @@ const entries: ToolEntry[] = [
     def: {
       name: "list_audit_log",
       description:
-        "Read-only view of YOUR OWN in-memory MCP audit entries (T7, scoped per caller since audit F-04). Returns recent tools/call entries newest-first: occurred_at, tool, success, error_code, token_prefix (masked display prefix only, never a secret), request_id. Requires the same Bearer credential as every other tool. Optional limit (1-200, default 50). The log is a ring buffer of the last 200 calls and resets on server restart — it is a demo, not durable storage (durable table design is pending owner decision, see backend/migrations/0017_mcp_audit_log.sql).",
+        "Read-only view of YOUR OWN in-memory MCP audit entries (T7, scoped per caller since audit F-04). Returns recent tools/call entries newest-first: occurred_at, tool, success, error_code, token_prefix (masked display prefix only, never a secret), request_id. Requires the same Bearer credential as every other tool. Optional limit (1-200, default 50). The log is partitioned per caller and bounded (up to 100 entries per caller, 200 total), so one caller cannot evict another caller's entries, and it resets on server restart — it is a demo, not durable storage (durable table design is pending owner decision, see backend/migrations/0017_mcp_audit_log.sql).",
       inputSchema: {
         type: "object",
         properties: {
@@ -1273,11 +1273,22 @@ export interface AuditEntry {
   principal?: string;
 }
 
-const MAX_AUDIT_ENTRIES = 200;
+export const MAX_AUDIT_ENTRIES = 200;
+export const MAX_AUDIT_ENTRIES_PER_PRINCIPAL = 100;
 const MAX_TOOL_NAME_LEN = 64;
 const TOOL_NAME_SAFE = /^[A-Za-z0-9_.-]+$/;
 
-const auditLog: AuditEntry[] = [];
+interface StoredAuditEntry {
+  seq: number;
+  entry: AuditEntry;
+}
+
+// Partitioned per principal (audit X-e59130e9ee): one caller flooding the log
+// can only trim its own quota and can never erase another principal's rows.
+// Total retained entries stay bounded by MAX_AUDIT_ENTRIES.
+const auditBuckets = new Map<string, StoredAuditEntry[]>();
+let auditSequence = 0;
+let auditCount = 0;
 
 /**
  * Bound what goes into the log (audit F-03). A tool name is attacker-controlled
@@ -1295,8 +1306,8 @@ export function sanitizeToolName(raw: unknown): string {
 
 /**
  * Stable, non-reversible caller id: shortened SHA-256 of the credential. The
- * raw token is never stored, and two different tokens cannot collide in the
- * buffer's 200 entries by accident.
+ * raw token is never stored, and two different tokens cannot collide by
+ * accident.
  */
 export function principalForToken(token?: RequestToken): string | undefined {
   if (token === undefined) return undefined;
@@ -1331,12 +1342,31 @@ export function tokenPrefixForLog(token?: RequestToken): string {
   return "session";
 }
 
-/** Append an entry, evicting the oldest once the buffer is full. */
+/**
+ * Append an entry to its principal's partition. A principal trims only its
+ * own bucket (per-principal cap); when the global cap is reached, overflow is
+ * removed from the recording principal's bucket first, and a brand-new
+ * principal's entry is dropped rather than evicting someone else's rows.
+ */
 export function recordAudit(entry: AuditEntry): void {
-  auditLog.push({ ...entry, tool: sanitizeToolName(entry.tool) });
-  if (auditLog.length > MAX_AUDIT_ENTRIES) {
-    auditLog.splice(0, auditLog.length - MAX_AUDIT_ENTRIES);
+  const sanitized: AuditEntry = { ...entry, tool: sanitizeToolName(entry.tool) };
+  const key = sanitized.principal ?? "";
+  let bucket = auditBuckets.get(key);
+  if (bucket === undefined) {
+    bucket = [];
+    auditBuckets.set(key, bucket);
   }
+  bucket.push({ seq: ++auditSequence, entry: sanitized });
+  auditCount += 1;
+  while (bucket.length > MAX_AUDIT_ENTRIES_PER_PRINCIPAL) {
+    bucket.shift();
+    auditCount -= 1;
+  }
+  while (auditCount > MAX_AUDIT_ENTRIES && bucket.length > 0) {
+    bucket.shift();
+    auditCount -= 1;
+  }
+  if (bucket.length === 0) auditBuckets.delete(key);
 }
 
 /**
@@ -1349,9 +1379,18 @@ export function recordAudit(entry: AuditEntry): void {
 export function readAuditLog(limit?: number, principal?: string): AuditEntry[] {
   const n =
     limit === undefined ? 50 : Math.max(1, Math.min(Math.floor(limit), MAX_AUDIT_ENTRIES));
-  const scoped =
-    principal === undefined ? auditLog : auditLog.filter((entry) => entry.principal === principal);
-  return scoped.slice(-n).reverse();
+  if (principal !== undefined) {
+    const bucket = auditBuckets.get(principal);
+    if (bucket === undefined) return [];
+    return bucket
+      .slice(-n)
+      .reverse()
+      .map((stored) => stored.entry);
+  }
+  const all: StoredAuditEntry[] = [];
+  for (const bucket of auditBuckets.values()) all.push(...bucket);
+  all.sort((a, b) => b.seq - a.seq);
+  return all.slice(0, n).map((stored) => stored.entry);
 }
 
 export const toolDefinitions: McpToolDef[] = entries.map((e) => e.def);

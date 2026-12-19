@@ -157,3 +157,44 @@ test("a mismatched lookup does not refresh the idle timer", () => {
   assert.deepEqual(sessions.sweep(), ["a"]);
   assert.equal(a.closed, 1);
 });
+
+test("per-owner quota refuses one principal without consuming slots for another", () => {
+  let clock = 0;
+  const sessions = new SessionRegistry(4, TTL, () => clock);
+  const a1 = fakeSession();
+  const a2 = fakeSession();
+  const a3 = fakeSession();
+
+  assert.equal(sessions.open("a1", a1, "user-a"), true);
+  assert.equal(sessions.open("a2", a2, "user-a"), true);
+  // Default quota for max=4 is 2: a third session for user-a is refused.
+  assert.equal(sessions.canOpen("user-a"), false);
+  assert.equal(sessions.open("a3", a3, "user-a"), false);
+  assert.equal(a3.closed, 0);
+  assert.equal(sessions.size, 2);
+
+  // The remaining slots are reserved for other principals.
+  const b1 = fakeSession();
+  const b2 = fakeSession();
+  const b3 = fakeSession();
+  assert.equal(sessions.canOpen("user-b"), true);
+  assert.equal(sessions.open("b1", b1, "user-b"), true);
+  assert.equal(sessions.open("b2", b2, "user-b"), true);
+  assert.equal(sessions.open("b3", b3, "user-b"), false);
+  assert.equal(sessions.size, 4);
+  assert.equal(sessions.canOpen("user-c"), false, "global cap still applies");
+});
+
+test("expired sessions release their owner's quota", () => {
+  let clock = 0;
+  const sessions = new SessionRegistry(4, TTL, () => clock);
+  const a = fakeSession();
+  assert.equal(sessions.open("a", a, "user-a"), true);
+  sessions.open("a2", fakeSession(), "user-a");
+  assert.equal(sessions.canOpen("user-a"), false);
+
+  clock = TTL + 1;
+  assert.equal(sessions.canOpen("user-a"), true);
+  assert.equal(a.closed, 1);
+  assert.equal(sessions.size, 0);
+});
