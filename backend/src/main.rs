@@ -4,6 +4,7 @@ mod config;
 mod csp;
 mod db;
 mod error;
+mod exercise;
 mod finance;
 mod routes;
 #[cfg(test)]
@@ -14,7 +15,7 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
     http::{HeaderName, HeaderValue, StatusCode},
-    routing::{delete, get, patch, post},
+    routing::{delete, get, patch, post, put},
     Json, Router,
 };
 use serde_json::json;
@@ -354,6 +355,109 @@ fn api_routes() -> Router<AppState> {
                 .delete(routes::tokens::revoke_all_tokens_handler),
         )
         .route("/tokens/{id}", delete(routes::tokens::delete_token_handler))
+        // Exercise module (S1/S4/S5/S8/S13): service-backed routines,
+        // sessions, catalog, history and the single shared metrics service.
+        .route(
+            "/exercise/context",
+            get(routes::exercise::get_context_handler),
+        )
+        .route(
+            "/exercise/profile",
+            get(routes::exercise::get_profile_handler)
+                .put(routes::exercise::put_profile_handler),
+        )
+        .route(
+            "/exercise/catalog",
+            get(routes::exercise::list_catalog_handler)
+                .post(routes::exercise::create_catalog_handler),
+        )
+        .route(
+            "/exercise/catalog/{id}",
+            get(routes::exercise::get_catalog_handler)
+                .patch(routes::exercise::patch_catalog_handler)
+                .delete(routes::exercise::delete_catalog_handler),
+        )
+        .route(
+            "/exercise/workouts",
+            get(routes::exercise::list_workouts_handler)
+                .post(routes::exercise::create_workout_handler),
+        )
+        .route(
+            "/exercise/workouts/{id}",
+            get(routes::exercise::get_workout_handler)
+                .patch(routes::exercise::patch_workout_handler)
+                .delete(routes::exercise::delete_workout_handler),
+        )
+        .route(
+            "/exercise/workouts/{id}/items",
+            put(routes::exercise::replace_items_handler)
+                .post(routes::exercise::add_item_handler),
+        )
+        .route(
+            "/exercise/workouts/{id}/items/reorder",
+            post(routes::exercise::reorder_items_handler),
+        )
+        .route(
+            "/exercise/workouts/{id}/items/{item_id}",
+            patch(routes::exercise::patch_item_handler)
+                .delete(routes::exercise::delete_item_handler),
+        )
+        .route(
+            "/exercise/workouts/{id}/status",
+            patch(routes::exercise::update_workout_status_handler),
+        )
+        .route(
+            "/exercise/workouts/{id}/complete",
+            post(routes::exercise::complete_workout_handler),
+        )
+        .route(
+            "/exercise/workouts/{id}/skip",
+            post(routes::exercise::skip_workout_handler),
+        )
+        .route(
+            "/exercise/workouts/{id}/duplicate",
+            post(routes::exercise::duplicate_workout_handler),
+        )
+        .route(
+            "/exercise/workouts/{id}/save-as-template",
+            post(routes::exercise::save_as_template_handler),
+        )
+        .route(
+            "/exercise/templates",
+            get(routes::exercise::list_templates_handler),
+        )
+        .route(
+            "/exercise/templates/{id}/create",
+            post(routes::exercise::create_from_template_handler),
+        )
+        .route(
+            "/exercise/sessions",
+            get(routes::exercise::list_sessions_handler)
+                .post(routes::exercise::create_session_handler),
+        )
+        .route(
+            "/exercise/sessions/{id}",
+            get(routes::exercise::get_session_handler)
+                .patch(routes::exercise::patch_session_handler)
+                .delete(routes::exercise::delete_session_handler),
+        )
+        .route(
+            "/exercise/sessions/{session_id}/sets",
+            put(routes::exercise::log_set_handler),
+        )
+        .route(
+            "/exercise/sessions/{session_id}/finish",
+            post(routes::exercise::finish_session_handler),
+        )
+        .route(
+            "/exercise/history/by-exercise/{exercise_id}",
+            get(routes::exercise::history_by_exercise_handler),
+        )
+        .route(
+            "/exercise/history/by-muscle/{muscle}",
+            get(routes::exercise::history_by_muscle_handler),
+        )
+        .route("/exercise/stats", get(routes::exercise::get_stats_handler))
         // A5 (login hardening): session listing and revoke-all. Mounted next
         // to `/tokens`; both handlers are session-only (API tokens get 401).
         .route(
