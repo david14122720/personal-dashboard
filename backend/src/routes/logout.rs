@@ -80,7 +80,7 @@ pub async fn logout_handler(
     };
 
     if let Some(user_id) = revoked_user {
-        security_events::logout(user_id, true);
+        security_events::persist_logout(&state.pool, user_id, true).await;
     } else {
         // Check if an active-owner session exists at all -> 401 generic,
         // else treat as success (idempotent but spec says revoke).
@@ -98,7 +98,7 @@ pub async fn logout_handler(
         match existing {
             // The session was already revoked or expired: still a real
             // logout of a real owner, so it is recorded as such.
-            Some(user_id) => security_events::logout(user_id, false),
+            Some(user_id) => security_events::persist_logout(&state.pool, user_id, false).await,
             // An unattributed rejection is not an audit fact about a user.
             None => return unauthorized_with_cleared_cookie(cleared_cookie),
         }
@@ -181,6 +181,14 @@ mod tests {
             .execute(pool)
             .await
             .expect("cleanup user");
+    }
+
+    async fn cleanup_security_events_for_user(pool: &sqlx::PgPool, user_id: Uuid) {
+        sqlx::query("DELETE FROM security_events WHERE user_id = $1")
+            .bind(user_id)
+            .execute(pool)
+            .await
+            .expect("cleanup security events for user");
     }
 
     #[tokio::test]
@@ -489,6 +497,61 @@ mod tests {
                 "the event must never carry the token or its hash"
             );
         }
+        cleanup(&pool, user_id).await;
+    }
+
+    // -- S5 (round 10): durable security event for logout --
+
+    #[tokio::test]
+    async fn logout_persists_a_security_event_without_the_session_token() {
+        let Some(pool) = test_pool() else {
+            eprintln!(
+                "SKIP logout_persists_a_security_event_without_the_session_token: no DATABASE_URL"
+            );
+            return;
+        };
+        type StoredEvent = (
+            String,
+            Option<Uuid>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            bool,
+            serde_json::Value,
+        );
+        let (user_id, raw) = seed_user_and_session(&pool, true).await;
+        cleanup_security_events_for_user(&pool, user_id).await;
+        let res = logout_handler(State(state(pool.clone())), headers(&raw))
+            .await
+            .into_response();
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+
+        let rows: Vec<StoredEvent> = sqlx::query_as(
+            "SELECT event, user_id, account_ref, ip, user_agent, success, detail \
+             FROM security_events WHERE user_id = $1 ORDER BY id ASC",
+        )
+        .bind(user_id)
+        .fetch_all(&pool)
+        .await
+        .expect("read persisted logout security event");
+        assert_eq!(rows.len(), 1, "one logout row expected: {rows:?}");
+        let (event, user, account_ref, ip, user_agent, success, detail) = &rows[0];
+        assert_eq!(event, "logout");
+        assert_eq!(*user, Some(user_id));
+        assert_eq!(*account_ref, None);
+        assert_eq!(*ip, None);
+        assert_eq!(*user_agent, None);
+        assert!(*success);
+        assert_eq!(*detail, serde_json::json!({"revoked": true}));
+
+        let rendered = format!("{rows:?}");
+        for forbidden in [raw.as_str(), middleware::bearer_hash(&raw).as_str()] {
+            assert!(
+                !rendered.contains(forbidden),
+                "persisted logout event leaked {forbidden:?}: {rendered}"
+            );
+        }
+        cleanup_security_events_for_user(&pool, user_id).await;
         cleanup(&pool, user_id).await;
     }
 }

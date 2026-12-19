@@ -41,6 +41,18 @@ pub const REMEMBER_ME_TTL_HOURS: i64 = 72;
 /// grow the row without bound nor inject lines into the logs that quote it.
 const INSERT_SESSION_SQL: &str = "INSERT INTO sessions (user_id, token_hash, expires_at, ip_address, user_agent) VALUES ($1,$2,$3,$4::inet,$5) RETURNING id";
 
+/// S6 (round 10, amended Log L3): durable account lockout. Failures are
+/// counted per closed account pseudonym over a rolling 15-minute window; ten
+/// failures lock the account before any user lookup or Argon2 verification.
+const DURABLE_LOGIN_FAILURE_COUNT_SQL: &str = "SELECT count(*) FROM security_events WHERE event = 'login.failure' AND account_ref = $1 AND occurred_at > now() - interval '15 minutes'";
+const DURABLE_LOGIN_LOCKOUT_THRESHOLD: i64 = 10;
+const DURABLE_LOGIN_LOCKOUT_RETRY_SECS: u64 = 900;
+/// Bound on the durable lockout read, so a sick/unreachable database falls
+/// back to the in-memory limiter instead of stalling the login route until the
+/// API timeout. A healthy query finishes in well under a millisecond.
+const DURABLE_LOCKOUT_QUERY_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(500);
+
 #[derive(Clone, Deserialize)]
 pub struct LoginRequest {
     pub email: String,
@@ -257,10 +269,54 @@ pub async fn login_handler(
         Ok(admission) => admission,
         Err(throttle) => {
             let secs = throttle.retry_after.as_secs().max(1);
-            security_events::login_throttled(&account, ip, throttle.scope, secs);
+            security_events::persist_login_throttled(
+                &state.pool,
+                &account,
+                ip,
+                throttle.scope,
+                secs,
+            )
+            .await;
             return Err(AppError::RateLimited(secs));
         }
     };
+
+    // S6 (round 10, amended Log L3): durable account lockout across restarts
+    // and IP rotation. The count is over persisted `login.failure` rows for
+    // the closed account pseudonym inside the last 15 minutes. It runs before
+    // the user lookup and Argon2 verification, so a locked account answers
+    // 429 without querying the user row or hashing anything. The durable layer
+    // is account-scoped only; the in-memory IP budget and pacing above stay
+    // unchanged. A count failure falls back to the in-memory limits.
+    let durable_lock = tokio::time::timeout(
+        DURABLE_LOCKOUT_QUERY_TIMEOUT,
+        sqlx::query_scalar::<_, i64>(DURABLE_LOGIN_FAILURE_COUNT_SQL)
+            .bind(security_events::account_ref(&account))
+            .fetch_one(&state.pool),
+    )
+    .await;
+    let locked = match durable_lock {
+        Ok(Ok(count)) => count >= DURABLE_LOGIN_LOCKOUT_THRESHOLD,
+        Ok(Err(_)) | Err(_) => {
+            tracing::warn!(
+                target: "security",
+                event = "login.lockout_check_failed",
+                "failed to read persisted login failures; continuing with in-memory limits only"
+            );
+            false
+        }
+    };
+    if locked {
+        // Sync emit only: persisting a refusal here would add a row per
+        // attempt while the account stays locked, growing without bound.
+        security_events::login_throttled(
+            &account,
+            ip,
+            ThrottleScope::Account,
+            DURABLE_LOGIN_LOCKOUT_RETRY_SECS,
+        );
+        return Err(AppError::RateLimited(DURABLE_LOGIN_LOCKOUT_RETRY_SECS));
+    }
 
     // S1/S3: sanitize once; the session row and the audit event get the same
     // bounded value, with control characters stripped.
@@ -296,13 +352,26 @@ pub async fn login_handler(
         }
     };
     let Some(user_id) = verified_user_id else {
-        security_events::login_failure(&account, ip, user_agent.as_deref());
+        security_events::persist_login_failure(
+            &state.pool,
+            &account,
+            ip,
+            user_agent.as_deref(),
+        )
+        .await;
         // The same gate `try_admit_login` uses, so the hint is the truth and
         // an attacker who knows the e-mail cannot renew an unbounded lockout
         // against the owner: the delay is capped and a success clears it.
         if let Some(retry) = state.rate_limiter.account_retry(&account) {
             let secs = retry.as_secs().max(1);
-            security_events::login_throttled(&account, ip, ThrottleScope::Account, secs);
+            security_events::persist_login_throttled(
+                &state.pool,
+                &account,
+                ip,
+                ThrottleScope::Account,
+                secs,
+            )
+            .await;
             return Err(AppError::RateLimited(secs));
         }
         return Err(AppError::Auth);
@@ -337,14 +406,16 @@ pub async fn login_handler(
     // A2: a successful login clears the account bucket (failures + pacing) and
     // never consumes the IP budget. S2: the slot is released in the same
     // critical section, so the next attempt sees a consistent state.
-    security_events::login_success(
+    security_events::persist_login_success(
+        &state.pool,
         user_id,
         session_id,
         &account,
         ip,
         user_agent.as_deref(),
         ttl_hours,
-    );
+    )
+    .await;
 
     // A7: the response sets a freshly minted session cookie, so it must
     // never be cached. Set here, on this handler only: a global header layer
@@ -812,6 +883,14 @@ mod tests {
             .execute(pool)
             .await
             .expect("cleanup user");
+    }
+
+    async fn cleanup_security_events_for_account(pool: &sqlx::PgPool, account_ref: &str) {
+        sqlx::query("DELETE FROM security_events WHERE account_ref = $1")
+            .bind(account_ref)
+            .execute(pool)
+            .await
+            .expect("cleanup security events for account");
     }
 
     /// The throwaway fixture must not outlive its test: neither the user row
@@ -2782,6 +2861,304 @@ mod tests {
             0,
             "a successful login must clear the pacing bucket"
         );
+        cleanup_user(&pool, user_id).await;
+    }
+
+    // -- S5/S6 (round 10): durable security events and durable login lockout --
+
+    #[tokio::test]
+    async fn durable_security_events_persist_login_failure_and_success_without_secrets() {
+        let Some(pool) = test_pool() else {
+            eprintln!(
+                "SKIP durable_security_events_persist_login_failure_and_success_without_secrets: no DATABASE_URL"
+            );
+            return;
+        };
+        type StoredEvent = (
+            String,
+            Option<uuid::Uuid>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            bool,
+            serde_json::Value,
+        );
+
+        let ttl_hours = configured_ttl_hours();
+        let (email, password, user_id) = seed_login_user(&pool, "audit-persist").await;
+        let acct_ref = security_events::account_ref(&email);
+        cleanup_security_events_for_account(&pool, &acct_ref).await;
+
+        let limiter = Arc::new(LoginRateLimiter::with_trusted_proxies(Vec::new()));
+        let state = AppState {
+            pool: pool.clone(),
+            session_ttl_hours: ttl_hours,
+            rate_limiter: limiter,
+        };
+        let wrong_password = "Wrong!Persist?Secret#1";
+        let mut headers = user_agent_headers("Mozilla/5.0 audit-agent/1.0");
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            "Bearer header-token-must-not-persist".parse().unwrap(),
+        );
+        header_cookie(
+            &mut headers,
+            &format!(
+                "{}={}",
+                middleware::SESSION_COOKIE_NAME, "cookie-token-must-not-persist"
+            ),
+        );
+
+        let failed = login_handler(
+            State(state.clone()),
+            PeerAddr(Some(peer("203.0.113.201"))),
+            headers.clone(),
+            Json(LoginRequest {
+                email: email.clone(),
+                password: wrong_password.into(),
+                remember_me: false,
+            }),
+        )
+        .await;
+        assert!(
+            matches!(failed, Err(AppError::Auth)),
+            "wrong password must stay a generic 401: {failed:?}"
+        );
+
+        let (response_headers, _) = login_handler(
+            State(state),
+            PeerAddr(Some(peer("203.0.113.201"))),
+            headers,
+            Json(LoginRequest {
+                email: email.clone(),
+                password: password.clone(),
+                remember_me: false,
+            }),
+        )
+        .await
+        .expect("correct login must succeed");
+        let raw_session_token = cookie_token(&set_cookie(&response_headers));
+        let session_token_hash = tokens::hash_token(&raw_session_token);
+
+        let rows: Vec<StoredEvent> = sqlx::query_as(
+            "SELECT event, user_id, account_ref, ip, user_agent, success, detail \
+             FROM security_events WHERE account_ref = $1 ORDER BY id ASC",
+        )
+        .bind(&acct_ref)
+        .fetch_all(&pool)
+        .await
+        .expect("read persisted login security events");
+        assert_eq!(
+            rows.len(),
+            2,
+            "one persisted failure and one persisted success expected: {rows:?}"
+        );
+
+        let (event, user, stored_account, stored_ip, agent, success, detail) = &rows[0];
+        assert_eq!(event, "login.failure");
+        assert_eq!(*user, None, "failures stay unattributed");
+        assert_eq!(stored_account.as_deref(), Some(acct_ref.as_str()));
+        assert_eq!(stored_ip.as_deref(), Some("203.0.113.201"));
+        assert_eq!(agent.as_deref(), Some("Mozilla/5.0 audit-agent/1.0"));
+        assert!(!*success);
+        assert_eq!(*detail, serde_json::json!({}));
+
+        let (event, user, stored_account, stored_ip, agent, success, detail) = &rows[1];
+        assert_eq!(event, "login.success");
+        assert_eq!(*user, Some(user_id));
+        assert_eq!(stored_account.as_deref(), Some(acct_ref.as_str()));
+        assert_eq!(stored_ip.as_deref(), Some("203.0.113.201"));
+        assert_eq!(agent.as_deref(), Some("Mozilla/5.0 audit-agent/1.0"));
+        assert!(*success);
+        let session_id: uuid::Uuid =
+            sqlx::query_scalar("SELECT id FROM sessions WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_one(&pool)
+                .await
+                .expect("read created session id");
+        assert_eq!(
+            *detail,
+            serde_json::json!({
+                "session_id": session_id,
+                "ttl_hours": ttl_hours as i64,
+            })
+        );
+
+        let rendered = format!("{rows:?}");
+        for forbidden in [
+            wrong_password,
+            password.as_str(),
+            raw_session_token.as_str(),
+            session_token_hash.as_str(),
+            "header-token-must-not-persist",
+            "cookie-token-must-not-persist",
+            email.as_str(),
+        ] {
+            assert!(
+                !rendered.contains(forbidden),
+                "persisted security events leaked {forbidden:?}: {rendered}"
+            );
+        }
+
+        cleanup_security_events_for_account(&pool, &acct_ref).await;
+        cleanup_user(&pool, user_id).await;
+    }
+
+    #[tokio::test]
+    async fn ten_persisted_login_failures_lock_the_account_before_argon2() {
+        use crate::auth::password::{reset_verify_count, verify_count};
+        let Some(pool) = test_pool() else {
+            eprintln!(
+                "SKIP ten_persisted_login_failures_lock_the_account_before_argon2: no DATABASE_URL"
+            );
+            return;
+        };
+        let ttl_hours = configured_ttl_hours();
+        let (email, password, user_id) = seed_login_user(&pool, "durable-lock").await;
+        let acct_ref = security_events::account_ref(&email);
+        cleanup_security_events_for_account(&pool, &acct_ref).await;
+        for _ in 0..10 {
+            sqlx::query(
+                "INSERT INTO security_events (event, account_ref, ip, success, detail) \
+                 VALUES ('login.failure', $1, '198.51.100.210', false, '{}'::jsonb)",
+            )
+            .bind(&acct_ref)
+            .execute(&pool)
+            .await
+            .expect("seed a recent persisted login failure");
+        }
+        let limiter = Arc::new(LoginRateLimiter::with_trusted_proxies(Vec::new()));
+        let state = AppState {
+            pool: pool.clone(),
+            session_ttl_hours: ttl_hours,
+            rate_limiter: limiter,
+        };
+        security_events::clear_events();
+        reset_verify_count();
+        let err = login_handler(
+            State(state),
+            PeerAddr(Some(peer("198.51.100.210"))),
+            HeaderMap::new(),
+            Json(LoginRequest {
+                email: email.clone(),
+                password,
+                remember_me: false,
+            }),
+        )
+        .await
+        .expect_err("ten recent persisted failures must lock the account");
+        let response = axum::response::IntoResponse::into_response(err);
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            "a durably locked account must answer 429"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()),
+            Some("900"),
+            "the durable lockout must advertise the 15-minute retry window"
+        );
+        assert_eq!(
+            verify_count(),
+            0,
+            "the durable lockout must skip Argon2 verification"
+        );
+        let sessions: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM sessions WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_one(&pool)
+                .await
+                .expect("count sessions");
+        assert_eq!(sessions, 0, "a locked login must not create a session");
+        let persisted: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM security_events WHERE account_ref = $1",
+        )
+        .bind(&acct_ref)
+        .fetch_one(&pool)
+        .await
+        .expect("count persisted security events");
+        assert_eq!(
+            persisted, 10,
+            "the durable pre-check must not persist its own throttle rows"
+        );
+
+        let events = security_events::take_events();
+        assert_eq!(events.len(), 1, "one sync refusal event expected: {events:?}");
+        assert!(
+            matches!(
+                &events[0],
+                SecurityEvent::LoginThrottled {
+                    account_ref,
+                    scope: ThrottleScope::Account,
+                    retry_after_secs,
+                    ..
+                } if account_ref == &acct_ref && *retry_after_secs == 900
+            ),
+            "unexpected durable lockout event: {:?}",
+            events[0]
+        );
+
+        cleanup_security_events_for_account(&pool, &acct_ref).await;
+        cleanup_user(&pool, user_id).await;
+    }
+
+    #[tokio::test]
+    async fn persisted_login_failures_older_than_fifteen_minutes_do_not_lock_the_account() {
+        use crate::auth::password::{reset_verify_count, verify_count};
+        let Some(pool) = test_pool() else {
+            eprintln!(
+                "SKIP persisted_login_failures_older_than_fifteen_minutes_do_not_lock_the_account: no DATABASE_URL"
+            );
+            return;
+        };
+        let ttl_hours = configured_ttl_hours();
+        let (email, password, user_id) = seed_login_user(&pool, "durable-old").await;
+        let acct_ref = security_events::account_ref(&email);
+        cleanup_security_events_for_account(&pool, &acct_ref).await;
+        for _ in 0..10 {
+            sqlx::query(
+                "INSERT INTO security_events (event, account_ref, ip, success, detail, occurred_at) \
+                 VALUES ('login.failure', $1, '198.51.100.211', false, '{}'::jsonb, now() - interval '16 minutes')",
+            )
+            .bind(&acct_ref)
+            .execute(&pool)
+            .await
+            .expect("seed an expired persisted login failure");
+        }
+        let limiter = Arc::new(LoginRateLimiter::with_trusted_proxies(Vec::new()));
+        let state = AppState {
+            pool: pool.clone(),
+            session_ttl_hours: ttl_hours,
+            rate_limiter: limiter,
+        };
+        reset_verify_count();
+        let res = login_handler(
+            State(state),
+            PeerAddr(Some(peer("198.51.100.211"))),
+            HeaderMap::new(),
+            Json(LoginRequest {
+                email,
+                password,
+                remember_me: false,
+            }),
+        )
+        .await;
+        assert!(
+            res.is_ok(),
+            "failures older than 15 minutes must not lock the account: {res:?}"
+        );
+        assert_eq!(verify_count(), 1, "an unlocked login verifies exactly once");
+        let sessions: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM sessions WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_one(&pool)
+                .await
+                .expect("count sessions");
+        assert_eq!(sessions, 1, "the unlocked correct login must create a session");
+        cleanup_security_events_for_account(&pool, &acct_ref).await;
         cleanup_user(&pool, user_id).await;
     }
 }

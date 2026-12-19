@@ -231,7 +231,7 @@ pub async fn create_token_handler(
     reservation.commit();
     // S3: the mint is auditable by id and non-secret display prefix. The raw
     // secret is returned to the caller and never logged.
-    security_events::token_created(user_id, row.0, &row.2, row.4);
+    security_events::persist_token_created(&state.pool, user_id, row.0, &row.2, row.4).await;
     // A7: the raw `pd_` secret is returned exactly once in this response, so
     // it must never be cached. Set here, on this handler only: a global
     // header layer would blanket-stamp every read route and static asset.
@@ -304,13 +304,13 @@ pub async fn delete_token_handler(
     .fetch_optional(&state.pool)
     .await
     .map_err(|_| AppError::Internal)?;
-    row.map(|r| {
-        // S3: the revoke is a security fact; a repeat emits again because the
-        // call is idempotent (the row keeps its original `revoked_at`).
-        security_events::token_revoked(user_id, r.0);
-        Json(ApiTokenResponse::from(r))
-    })
-    .ok_or(AppError::NotFound)
+    let Some(r) = row else {
+        return Err(AppError::NotFound);
+    };
+    // S3: the revoke is a security fact; a repeat emits again because the call
+    // is idempotent (the row keeps its original `revoked_at`).
+    security_events::persist_token_revoked(&state.pool, user_id, r.0).await;
+    Ok(Json(ApiTokenResponse::from(r)))
 }
 
 /// `DELETE /api/tokens`: revoke every still-live token of the caller in one
@@ -334,7 +334,7 @@ pub async fn revoke_all_tokens_handler(
         .map_err(|_| AppError::Internal)?;
     // S3: revoke-all is the "my session was stolen" control, so the fact and
     // the number of closed credentials are always audited, including 0.
-    security_events::tokens_revoked(user_id, res.rows_affected());
+    security_events::persist_tokens_revoked(&state.pool, user_id, res.rows_affected()).await;
     Ok(Json(RevokeAllTokensResponse {
         revoked: res.rows_affected(),
     }))
@@ -436,6 +436,14 @@ mod tokens_tests {
             .execute(pool)
             .await
             .expect("cleanup user");
+    }
+
+    async fn cleanup_security_events_for_user(pool: &sqlx::PgPool, user_id: Uuid) {
+        sqlx::query("DELETE FROM security_events WHERE user_id=$1")
+            .bind(user_id)
+            .execute(pool)
+            .await
+            .expect("cleanup security events for user");
     }
 
     async fn read_last_used(pool: &sqlx::PgPool, hash: &str) -> Option<DateTime<Utc>> {
@@ -1462,6 +1470,88 @@ mod tokens_tests {
                 "the audit event must never carry the raw token or its hash"
             );
         }
+        cleanup_user(&pool, user_id).await;
+    }
+
+    // -- S5 (round 10): durable security events for token revoke --
+
+    #[tokio::test]
+    async fn token_create_and_revoke_persist_security_events_without_secrets() {
+        let Some(pool) = test_pool() else {
+            eprintln!(
+                "SKIP token_create_and_revoke_persist_security_events_without_secrets: no DATABASE_URL"
+            );
+            return;
+        };
+        type StoredEvent = (
+            String,
+            Option<Uuid>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            bool,
+            serde_json::Value,
+        );
+        let (state, headers, user_id) = db_user_with_session(&pool).await;
+        cleanup_security_events_for_user(&pool, user_id).await;
+
+        let (status, _headers, created) = create_token_handler(
+            State(state.clone()),
+            headers.clone(),
+            Json(CreateTokenRequest {
+                name: "durable-audit".into(),
+                expires_in_days: Some(1),
+            }),
+        )
+        .await
+        .expect("create is 201");
+        assert_eq!(status, StatusCode::CREATED);
+        let raw = created.token.clone();
+        let hash = token_crypto::hash_token(&raw);
+        let token_id = created.id;
+        let _ = delete_token_handler(State(state), headers, Path(token_id))
+            .await
+            .expect("revoke is 200");
+
+        let rows: Vec<StoredEvent> = sqlx::query_as(
+            "SELECT event, user_id, account_ref, ip, user_agent, success, detail \
+             FROM security_events WHERE user_id = $1 ORDER BY id ASC",
+        )
+        .bind(user_id)
+        .fetch_all(&pool)
+        .await
+        .expect("read persisted token security events");
+        assert_eq!(rows.len(), 2, "create + revoke persisted rows: {rows:?}");
+        let (event, user, account_ref, ip, user_agent, success, detail) = &rows[0];
+        assert_eq!(event, "token.created");
+        assert_eq!(*user, Some(user_id));
+        assert_eq!(*account_ref, None);
+        assert_eq!(*ip, None);
+        assert_eq!(*user_agent, None);
+        assert!(*success);
+        assert_eq!(detail["token_id"], serde_json::json!(token_id));
+        assert_eq!(detail["prefix"], serde_json::json!(token_prefix(&raw)));
+        assert!(
+            detail["expires_at"].is_string(),
+            "token.created must persist expires_at: {detail}"
+        );
+        let (event, user, account_ref, ip, user_agent, success, detail) = &rows[1];
+        assert_eq!(event, "token.revoked");
+        assert_eq!(*user, Some(user_id));
+        assert_eq!(*account_ref, None);
+        assert_eq!(*ip, None);
+        assert_eq!(*user_agent, None);
+        assert!(*success);
+        assert_eq!(*detail, serde_json::json!({"token_id": token_id}));
+
+        let rendered = format!("{rows:?}");
+        for forbidden in [raw.as_str(), hash.as_str()] {
+            assert!(
+                !rendered.contains(forbidden),
+                "persisted token events leaked {forbidden:?}: {rendered}"
+            );
+        }
+        cleanup_security_events_for_user(&pool, user_id).await;
         cleanup_user(&pool, user_id).await;
     }
 }

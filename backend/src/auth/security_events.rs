@@ -38,13 +38,13 @@
 //!
 //! Limitations (documented on purpose, not a complete audit solution):
 //!
-//! - events are **not durable**: they go to the process `tracing` log only.
-//!   There is no database write, no shipping and no retention here, so a
-//!   restart/redeploy loses anything the sink had not already shipped.
-//!   `backend/migrations/0017_mcp_audit_log.sql` exists in the repository, but
-//!   its own header marks it pending owner decision (not applied to
-//!   production) and it is an MCP tool-audit table, not auth security events:
-//!   it is not a durable store for this module even if it were applied;
+//! - events are emitted to the process `tracing` log and, on request paths
+//!   that call the `persist_*` wrappers, written best-effort to the
+//!   `security_events` table (migration 0021). A failed insert is logged at
+//!   WARN on the `security` target and never breaks the auth flow, so delivery
+//!   is best-effort and not transactional with the auth action;
+//! - retention, shipping and access to the persisted rows are operator
+//!   decisions; this module only writes rows and never deletes them;
 //! - events capture what the application observes. A trial-verified audit
 //!   trail needs clock-synchronized hosts, a retained sink and the owner's
 //!   retention decision;
@@ -55,6 +55,7 @@ use std::net::IpAddr;
 
 use axum::http::{header, HeaderMap};
 use chrono::{DateTime, Utc};
+use serde_json::json;
 use uuid::Uuid;
 
 use crate::auth::{rate_limit::ThrottleScope, tokens};
@@ -159,6 +160,79 @@ pub enum SecurityEvent {
     TokensRevoked { user_id: Uuid, revoked: u64 },
 }
 
+/// Event names persisted in `security_events.event`.
+pub(crate) const EVENT_LOGIN_SUCCESS: &str = "login.success";
+pub(crate) const EVENT_LOGIN_FAILURE: &str = "login.failure";
+pub(crate) const EVENT_LOGIN_THROTTLED: &str = "login.throttled";
+pub(crate) const EVENT_LOGOUT: &str = "logout";
+pub(crate) const EVENT_SESSIONS_REVOKED: &str = "sessions.revoked";
+pub(crate) const EVENT_TOKEN_CREATED: &str = "token.created";
+pub(crate) const EVENT_TOKEN_REVOKED: &str = "token.revoked";
+pub(crate) const EVENT_TOKENS_REVOKED: &str = "tokens.revoked_all";
+
+const INSERT_SECURITY_EVENT_SQL: &str = "INSERT INTO security_events (event, user_id, account_ref, ip, user_agent, success, detail) VALUES ($1,$2,$3,$4,$5,$6,$7)";
+/// Upper bound on the best-effort audit insert, so a sick/unreachable database
+/// logs a warning and lets the auth flow finish instead of stalling it until
+/// the API timeout. A healthy insert completes in well under a millisecond.
+const PERSIST_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+fn login_success_event(
+    user_id: Uuid,
+    session_id: Uuid,
+    account: &str,
+    ip: IpAddr,
+    user_agent: Option<&str>,
+    ttl_hours: i64,
+) -> SecurityEvent {
+    SecurityEvent::LoginSuccess {
+        user_id,
+        session_id,
+        account_ref: account_ref(account),
+        ip,
+        user_agent: user_agent.map(str::to_string),
+        ttl_hours,
+    }
+}
+
+fn login_failure_event(account: &str, ip: IpAddr, user_agent: Option<&str>) -> SecurityEvent {
+    SecurityEvent::LoginFailure {
+        account_ref: account_ref(account),
+        ip,
+        user_agent: user_agent.map(str::to_string),
+    }
+}
+
+fn login_throttled_event(
+    account: &str,
+    ip: IpAddr,
+    scope: ThrottleScope,
+    retry_after_secs: u64,
+) -> SecurityEvent {
+    SecurityEvent::LoginThrottled {
+        account_ref: account_ref(account),
+        ip,
+        scope,
+        retry_after_secs,
+    }
+}
+
+fn token_created_event(
+    user_id: Uuid,
+    token_id: Uuid,
+    prefix: &str,
+    expires_at: Option<DateTime<Utc>>,
+) -> SecurityEvent {
+    SecurityEvent::TokenCreated {
+        user_id,
+        token_id,
+        // Defence in depth: even the display prefix is re-bounded here, so a
+        // future caller cannot log a whole secret through this field.
+        prefix: prefix.chars().take(8).collect(),
+        expires_at,
+    }
+}
+
+#[allow(dead_code)] // synchronous emitter kept for tests/tracing callers
 pub fn login_success(
     user_id: Uuid,
     session_id: Uuid,
@@ -167,63 +241,296 @@ pub fn login_success(
     user_agent: Option<&str>,
     ttl_hours: i64,
 ) {
-    emit(SecurityEvent::LoginSuccess {
+    emit(login_success_event(
         user_id,
         session_id,
-        account_ref: account_ref(account),
+        account,
         ip,
-        user_agent: user_agent.map(str::to_string),
+        user_agent,
         ttl_hours,
-    });
+    ));
 }
 
-pub fn login_failure(account: &str, ip: IpAddr, user_agent: Option<&str>) {
-    emit(SecurityEvent::LoginFailure {
-        account_ref: account_ref(account),
+/// Emit `login.success` to tracing/the test sink and persist it (S5).
+pub(crate) async fn persist_login_success(
+    pool: &sqlx::PgPool,
+    user_id: Uuid,
+    session_id: Uuid,
+    account: &str,
+    ip: IpAddr,
+    user_agent: Option<&str>,
+    ttl_hours: i64,
+) {
+    let event = login_success_event(
+        user_id,
+        session_id,
+        account,
         ip,
-        user_agent: user_agent.map(str::to_string),
-    });
+        user_agent,
+        ttl_hours,
+    );
+    emit(event.clone());
+    persist(pool, &event).await;
 }
 
+#[allow(dead_code)] // synchronous emitter kept for tests/tracing callers
+pub fn login_failure(account: &str, ip: IpAddr, user_agent: Option<&str>) {
+    emit(login_failure_event(account, ip, user_agent));
+}
+
+/// Emit `login.failure` to tracing/the test sink and persist it (S5).
+pub(crate) async fn persist_login_failure(
+    pool: &sqlx::PgPool,
+    account: &str,
+    ip: IpAddr,
+    user_agent: Option<&str>,
+) {
+    let event = login_failure_event(account, ip, user_agent);
+    emit(event.clone());
+    persist(pool, &event).await;
+}
+
+#[allow(dead_code)] // synchronous emitter kept for tests/tracing callers
 pub fn login_throttled(account: &str, ip: IpAddr, scope: ThrottleScope, retry_after_secs: u64) {
-    emit(SecurityEvent::LoginThrottled {
-        account_ref: account_ref(account),
+    emit(login_throttled_event(
+        account,
         ip,
         scope,
         retry_after_secs,
-    });
+    ));
 }
 
+/// Emit `login.throttled` to tracing/the test sink and persist it (S5).
+pub(crate) async fn persist_login_throttled(
+    pool: &sqlx::PgPool,
+    account: &str,
+    ip: IpAddr,
+    scope: ThrottleScope,
+    retry_after_secs: u64,
+) {
+    let event = login_throttled_event(account, ip, scope, retry_after_secs);
+    emit(event.clone());
+    persist(pool, &event).await;
+}
+
+#[allow(dead_code)] // synchronous emitter kept for tests/tracing callers
 pub fn logout(user_id: Uuid, revoked: bool) {
     emit(SecurityEvent::Logout { user_id, revoked });
 }
 
+/// Emit `logout` to tracing/the test sink and persist it (S5).
+pub(crate) async fn persist_logout(pool: &sqlx::PgPool, user_id: Uuid, revoked: bool) {
+    let event = SecurityEvent::Logout { user_id, revoked };
+    emit(event.clone());
+    persist(pool, &event).await;
+}
+
+#[allow(dead_code)] // synchronous emitter kept for tests/tracing callers
 pub fn sessions_revoked(user_id: Uuid, revoked: u64) {
     emit(SecurityEvent::SessionsRevoked { user_id, revoked });
 }
 
+/// Emit `sessions.revoked` to tracing/the test sink and persist it (S5).
+pub(crate) async fn persist_sessions_revoked(
+    pool: &sqlx::PgPool,
+    user_id: Uuid,
+    revoked: u64,
+) {
+    let event = SecurityEvent::SessionsRevoked { user_id, revoked };
+    emit(event.clone());
+    persist(pool, &event).await;
+}
+
+#[allow(dead_code)] // synchronous emitter kept for tests/tracing callers
 pub fn token_created(
     user_id: Uuid,
     token_id: Uuid,
     prefix: &str,
     expires_at: Option<DateTime<Utc>>,
 ) {
-    emit(SecurityEvent::TokenCreated {
-        user_id,
-        token_id,
-        // Defence in depth: even the display prefix is re-bounded here, so a
-        // future caller cannot log a whole secret through this field.
-        prefix: prefix.chars().take(8).collect(),
-        expires_at,
-    });
+    emit(token_created_event(user_id, token_id, prefix, expires_at));
 }
 
+/// Emit `token.created` to tracing/the test sink and persist it (S5).
+pub(crate) async fn persist_token_created(
+    pool: &sqlx::PgPool,
+    user_id: Uuid,
+    token_id: Uuid,
+    prefix: &str,
+    expires_at: Option<DateTime<Utc>>,
+) {
+    let event = token_created_event(user_id, token_id, prefix, expires_at);
+    emit(event.clone());
+    persist(pool, &event).await;
+}
+
+#[allow(dead_code)] // synchronous emitter kept for tests/tracing callers
 pub fn token_revoked(user_id: Uuid, token_id: Uuid) {
     emit(SecurityEvent::TokenRevoked { user_id, token_id });
 }
 
+/// Emit `token.revoked` to tracing/the test sink and persist it (S5).
+pub(crate) async fn persist_token_revoked(pool: &sqlx::PgPool, user_id: Uuid, token_id: Uuid) {
+    let event = SecurityEvent::TokenRevoked { user_id, token_id };
+    emit(event.clone());
+    persist(pool, &event).await;
+}
+
+#[allow(dead_code)] // synchronous emitter kept for tests/tracing callers
 pub fn tokens_revoked(user_id: Uuid, revoked: u64) {
     emit(SecurityEvent::TokensRevoked { user_id, revoked });
+}
+
+/// Emit `tokens.revoked_all` to tracing/the test sink and persist it (S5).
+pub(crate) async fn persist_tokens_revoked(pool: &sqlx::PgPool, user_id: Uuid, revoked: u64) {
+    let event = SecurityEvent::TokensRevoked { user_id, revoked };
+    emit(event.clone());
+    persist(pool, &event).await;
+}
+
+/// Persist one already-redacted event to `security_events` (S5).
+///
+/// The mapping is total and fixed, so only the documented fields ever reach a
+/// row: no password, raw token, token hash, cookie, Authorization header or
+/// request body exists in [`SecurityEvent`] to begin with. A database failure
+/// is logged at WARN on the `security` target and swallowed: an audit sink
+/// outage must never break the auth flow.
+pub(crate) async fn persist(pool: &sqlx::PgPool, event: &SecurityEvent) {
+    let (event_name, user_id, account_ref, ip, user_agent, success, detail) = match event {
+        SecurityEvent::LoginSuccess {
+            user_id,
+            session_id,
+            account_ref,
+            ip,
+            user_agent,
+            ttl_hours,
+        } => (
+            EVENT_LOGIN_SUCCESS,
+            Some(*user_id),
+            Some(account_ref.clone()),
+            Some(ip.to_string()),
+            user_agent.clone(),
+            true,
+            json!({
+                "session_id": session_id,
+                "ttl_hours": ttl_hours,
+            }),
+        ),
+        SecurityEvent::LoginFailure {
+            account_ref,
+            ip,
+            user_agent,
+        } => (
+            EVENT_LOGIN_FAILURE,
+            None,
+            Some(account_ref.clone()),
+            Some(ip.to_string()),
+            user_agent.clone(),
+            false,
+            json!({}),
+        ),
+        SecurityEvent::LoginThrottled {
+            account_ref,
+            ip,
+            scope,
+            retry_after_secs,
+        } => (
+            EVENT_LOGIN_THROTTLED,
+            None,
+            Some(account_ref.clone()),
+            Some(ip.to_string()),
+            None,
+            false,
+            json!({
+                "scope": scope.as_str(),
+                "retry_after_secs": retry_after_secs,
+            }),
+        ),
+        SecurityEvent::Logout { user_id, revoked } => (
+            EVENT_LOGOUT,
+            Some(*user_id),
+            None,
+            None,
+            None,
+            true,
+            json!({ "revoked": revoked }),
+        ),
+        SecurityEvent::SessionsRevoked { user_id, revoked } => (
+            EVENT_SESSIONS_REVOKED,
+            Some(*user_id),
+            None,
+            None,
+            None,
+            true,
+            json!({ "revoked": revoked }),
+        ),
+        SecurityEvent::TokenCreated {
+            user_id,
+            token_id,
+            prefix,
+            expires_at,
+        } => (
+            EVENT_TOKEN_CREATED,
+            Some(*user_id),
+            None,
+            None,
+            None,
+            true,
+            json!({
+                "token_id": token_id,
+                "prefix": prefix,
+                "expires_at": expires_at,
+            }),
+        ),
+        SecurityEvent::TokenRevoked { user_id, token_id } => (
+            EVENT_TOKEN_REVOKED,
+            Some(*user_id),
+            None,
+            None,
+            None,
+            true,
+            json!({ "token_id": token_id }),
+        ),
+        SecurityEvent::TokensRevoked { user_id, revoked } => (
+            EVENT_TOKENS_REVOKED,
+            Some(*user_id),
+            None,
+            None,
+            None,
+            true,
+            json!({ "revoked": revoked }),
+        ),
+    };
+
+    let insert = sqlx::query(INSERT_SECURITY_EVENT_SQL)
+        .bind(event_name)
+        .bind(user_id)
+        .bind(account_ref)
+        .bind(ip)
+        .bind(user_agent)
+        .bind(success)
+        .bind(detail)
+        .execute(pool);
+    match tokio::time::timeout(PERSIST_TIMEOUT, insert).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => {
+            tracing::warn!(
+                target: "security",
+                event = "security.persist_failed",
+                persisted_event = event_name,
+                %error,
+                "failed to persist security event"
+            );
+        }
+        Err(_) => {
+            tracing::warn!(
+                target: "security",
+                event = "security.persist_failed",
+                persisted_event = event_name,
+                "timed out persisting security event"
+            );
+        }
+    }
 }
 
 fn emit(event: SecurityEvent) {
@@ -650,5 +957,191 @@ mod tests {
                 "the formatted log leaked {forbidden:?}: {captured}"
             );
         }
+    }
+
+    // -- S5 (round 10): every variant maps to the documented durable row --
+
+    async fn test_pool() -> Option<sqlx::PgPool> {
+        std::env::var("DATABASE_URL")
+            .ok()
+            .map(|url| sqlx::PgPool::connect_lazy(&url).expect("lazy pool from DATABASE_URL"))
+    }
+
+    #[tokio::test]
+    async fn persist_maps_every_variant_to_the_documented_row() {
+        let Some(pool) = test_pool().await else {
+            eprintln!("SKIP persist_maps_every_variant_to_the_documented_row: no DATABASE_URL");
+            return;
+        };
+        type StoredEvent = (
+            String,
+            Option<Uuid>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            bool,
+            serde_json::Value,
+        );
+        let email = format!("security-events-{}@example.com", Uuid::new_v4());
+        let user_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO users (email, password_hash, display_name) VALUES ($1,$2,$3) RETURNING id",
+        )
+        .bind(&email)
+        .bind("not-a-real-hash")
+        .bind("security events test")
+        .fetch_one(&pool)
+        .await
+        .expect("seed user");
+        let acct_ref = account_ref(&email);
+        let delete_rows = || async {
+            sqlx::query("DELETE FROM security_events WHERE user_id = $1 OR account_ref = $2")
+                .bind(user_id)
+                .bind(&acct_ref)
+                .execute(&pool)
+                .await
+                .expect("cleanup security events");
+        };
+        delete_rows().await;
+
+        let session_id = Uuid::new_v4();
+        let token_id = Uuid::new_v4();
+        let expires_at = Some(Utc::now() + chrono::Duration::hours(1));
+        let events = vec![
+            SecurityEvent::LoginSuccess {
+                user_id,
+                session_id,
+                account_ref: acct_ref.clone(),
+                ip: ip(),
+                user_agent: Some("curl/8.5.0".into()),
+                ttl_hours: 24,
+            },
+            SecurityEvent::LoginFailure {
+                account_ref: acct_ref.clone(),
+                ip: ip(),
+                user_agent: Some("curl/8.5.0".into()),
+            },
+            SecurityEvent::LoginThrottled {
+                account_ref: acct_ref.clone(),
+                ip: ip(),
+                scope: ThrottleScope::Account,
+                retry_after_secs: 900,
+            },
+            SecurityEvent::Logout {
+                user_id,
+                revoked: true,
+            },
+            SecurityEvent::SessionsRevoked {
+                user_id,
+                revoked: 2,
+            },
+            SecurityEvent::TokenCreated {
+                user_id,
+                token_id,
+                prefix: "pd_Ab12C".into(),
+                expires_at,
+            },
+            SecurityEvent::TokenRevoked { user_id, token_id },
+            SecurityEvent::TokensRevoked {
+                user_id,
+                revoked: 3,
+            },
+        ];
+        for event in &events {
+            persist(&pool, event).await;
+        }
+
+        let rows: Vec<StoredEvent> = sqlx::query_as(
+            "SELECT event, user_id, account_ref, ip, user_agent, success, detail \
+             FROM security_events WHERE user_id = $1 OR account_ref = $2 ORDER BY id ASC",
+        )
+        .bind(user_id)
+        .bind(&acct_ref)
+        .fetch_all(&pool)
+        .await
+        .expect("read persisted security events");
+        assert_eq!(rows.len(), 8, "one row per event variant: {rows:?}");
+        let expected_ip = ip().to_string();
+
+        // login.success
+        assert_eq!(rows[0].0, "login.success");
+        assert_eq!(rows[0].1, Some(user_id));
+        assert_eq!(rows[0].2.as_deref(), Some(acct_ref.as_str()));
+        assert_eq!(rows[0].3.as_deref(), Some(expected_ip.as_str()));
+        assert_eq!(rows[0].4.as_deref(), Some("curl/8.5.0"));
+        assert!(rows[0].5);
+        assert_eq!(
+            rows[0].6,
+            json!({"session_id": session_id, "ttl_hours": 24})
+        );
+
+        // login.failure
+        assert_eq!(rows[1].0, "login.failure");
+        assert_eq!(rows[1].1, None);
+        assert_eq!(rows[1].2.as_deref(), Some(acct_ref.as_str()));
+        assert_eq!(rows[1].3.as_deref(), Some(expected_ip.as_str()));
+        assert_eq!(rows[1].4.as_deref(), Some("curl/8.5.0"));
+        assert!(!rows[1].5);
+        assert_eq!(rows[1].6, json!({}));
+
+        // login.throttled
+        assert_eq!(rows[2].0, "login.throttled");
+        assert_eq!(rows[2].1, None);
+        assert_eq!(rows[2].2.as_deref(), Some(acct_ref.as_str()));
+        assert_eq!(rows[2].3.as_deref(), Some(expected_ip.as_str()));
+        assert_eq!(rows[2].4, None);
+        assert!(!rows[2].5);
+        assert_eq!(
+            rows[2].6,
+            json!({"scope": "account", "retry_after_secs": 900})
+        );
+
+        // logout
+        assert_eq!(rows[3].0, "logout");
+        assert_eq!(rows[3].1, Some(user_id));
+        assert_eq!(rows[3].2, None);
+        assert_eq!(rows[3].3, None);
+        assert_eq!(rows[3].4, None);
+        assert!(rows[3].5);
+        assert_eq!(rows[3].6, json!({"revoked": true}));
+
+        // sessions.revoked
+        assert_eq!(rows[4].0, "sessions.revoked");
+        assert_eq!(rows[4].1, Some(user_id));
+        assert!(rows[4].5);
+        assert_eq!(rows[4].6, json!({"revoked": 2}));
+
+        // token.created
+        assert_eq!(rows[5].0, "token.created");
+        assert_eq!(rows[5].1, Some(user_id));
+        assert!(rows[5].5);
+        assert_eq!(
+            rows[5].6,
+            json!({"token_id": token_id, "prefix": "pd_Ab12C", "expires_at": expires_at})
+        );
+
+        // token.revoked
+        assert_eq!(rows[6].0, "token.revoked");
+        assert_eq!(rows[6].1, Some(user_id));
+        assert!(rows[6].5);
+        assert_eq!(rows[6].6, json!({"token_id": token_id}));
+
+        // tokens.revoked_all
+        assert_eq!(rows[7].0, "tokens.revoked_all");
+        assert_eq!(rows[7].1, Some(user_id));
+        assert!(rows[7].5);
+        assert_eq!(rows[7].6, json!({"revoked": 3}));
+
+        let rendered = format!("{rows:?}");
+        assert!(
+            !rendered.contains(&email),
+            "persisted events must carry the pseudonym, not the address: {rendered}"
+        );
+
+        delete_rows().await;
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .expect("cleanup user");
     }
 }

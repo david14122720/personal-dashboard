@@ -103,7 +103,8 @@ pub async fn delete_sessions_handler(
         .map_err(|_| AppError::Internal)?;
     // S3: the count is what an investigator needs ("how many sessions did the
     // revoke-all close?"), and it never includes the presenting hash.
-    security_events::sessions_revoked(user_id, res.rows_affected());
+    security_events::persist_sessions_revoked(&state.pool, user_id, res.rows_affected())
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
