@@ -21,7 +21,14 @@ interface LoginBody {
   remember_me?: boolean;
 }
 
+interface MfaBody {
+  challenge_token: string;
+  code: string;
+}
+
 const loginBodies: LoginBody[] = [];
+const mfaBodies: MfaBody[] = [];
+let mfaCalls = 0;
 let meCalls = 0;
 
 const server = setupServer(
@@ -35,8 +42,25 @@ const server = setupServer(
         headers: { "Set-Cookie": "pd_session=session-token; HttpOnly; SameSite=Strict; Path=/" },
       });
     }
+    if (body.email === "mfa@example.com" && body.password === "secret") {
+      return HttpResponse.json({ mfa_required: true, challenge_token: "challenge-abc" });
+    }
     return HttpResponse.json(
       { error: { code: "UNAUTHORIZED", message: "Invalid credentials" } },
+      { status: 401 },
+    );
+  }),
+  http.post("/api/login/mfa", async ({ request }) => {
+    mfaCalls += 1;
+    const body = (await request.json()) as MfaBody;
+    mfaBodies.push(body);
+    if (body.challenge_token === "challenge-abc" && body.code === "123456") {
+      return HttpResponse.json({ expires_at: "2026-09-08T00:00:00Z" }, {
+        headers: { "Set-Cookie": "pd_session=session-token; HttpOnly; SameSite=Strict; Path=/" },
+      });
+    }
+    return HttpResponse.json(
+      { error: { code: "UNAUTHORIZED", message: "Invalid code" } },
       { status: 401 },
     );
   }),
@@ -53,6 +77,8 @@ afterEach(() => {
   localStorage.clear();
   replace.mockClear();
   loginBodies.length = 0;
+  mfaBodies.length = 0;
+  mfaCalls = 0;
   meCalls = 0;
   resetAuthRedirectForTests();
   vi.restoreAllMocks();
@@ -191,6 +217,62 @@ describe("login screen auth flow", () => {
 
     await waitFor(() => expect(meCalls).toBeGreaterThanOrEqual(1));
     expect(replace).not.toHaveBeenCalledWith("/dashboard/");
+  });
+});
+
+describe("login screen MFA step (S8)", () => {
+  function submitMfaCode(code: string) {
+    fireEvent.change(screen.getByLabelText("Código de verificación"), {
+      target: { value: code },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Verificar" }));
+  }
+
+  it("shows the second step on an MFA challenge and completes it with a valid code", async () => {
+    renderLogin();
+
+    submit("mfa@example.com", "secret");
+
+    const codeInput = await screen.findByLabelText("Código de verificación");
+    expect(codeInput).toBeInTheDocument();
+    expect(screen.queryByLabelText("Correo electrónico")).toBeNull();
+    expect(replace).not.toHaveBeenCalled();
+
+    submitMfaCode("123456");
+
+    await waitFor(() => expect(replace).toHaveBeenCalledWith("/dashboard/"));
+    expect(mfaBodies).toEqual([{ challenge_token: "challenge-abc", code: "123456" }]);
+    expect(mfaCalls).toBe(1);
+    expect(localStorage.getItem("dashboard-token")).toBeNull();
+  });
+
+  it("shows a generic error on an invalid MFA code without leaving the step", async () => {
+    renderLogin();
+
+    submit("mfa@example.com", "secret");
+    await screen.findByLabelText("Código de verificación");
+
+    submitMfaCode("000000");
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("No se pudo verificar el código. Intentá de nuevo.");
+    expect(alert.textContent).not.toContain("Invalid code");
+    expect(replace).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("Código de verificación")).toBeInTheDocument();
+  });
+
+  it("lets the user go back to email and password", async () => {
+    renderLogin();
+
+    submit("mfa@example.com", "secret");
+    await screen.findByLabelText("Código de verificación");
+
+    fireEvent.click(screen.getByRole("button", { name: "Volver" }));
+
+    expect(screen.getByLabelText("Correo electrónico")).toBeInTheDocument();
+    expect(screen.getByLabelText("Contraseña")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Código de verificación")).toBeNull();
+    expect(mfaCalls).toBe(0);
   });
 });
 

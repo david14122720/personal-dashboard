@@ -48,6 +48,7 @@ const server = setupServer(
     ]);
   }),
   http.post("http://test.local/api/accounts", () => HttpResponse.json({ id: "a9" })),
+  http.get("http://test.local/api/mfa/status", () => HttpResponse.json({ enabled: false })),
   http.delete("http://test.local/api/accounts/:id", () => new HttpResponse(null, { status: 204 })),
   http.get("http://test.local/api/categories", ({ request }) => {
     const kind = new URL(request.url).searchParams.get("kind");
@@ -152,6 +153,10 @@ describe("ajustes page", () => {
       "href",
       "/dashboard/ajustes/sesiones/",
     );
+    // S8: the MFA panel is discoverable on the general tab.
+    expect(
+      await screen.findByRole("button", { name: "Activar verificación en dos pasos" }),
+    ).toBeInTheDocument();
   });
 
   // Both settings children leave the five-item mobile tab bar, so the unified

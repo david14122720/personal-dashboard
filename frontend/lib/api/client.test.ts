@@ -8,7 +8,9 @@ import {
   apiGet,
   apiPatch,
   checkSession,
+  isMfaChallenge,
   login,
+  loginMfa,
   logout,
   resetAuthRedirectForTests,
   serverMessage,
@@ -26,7 +28,9 @@ const seenPatchAuth: (string | null)[] = [];
 const seenPatchBodies: unknown[] = [];
 const seenPatchContentTypes: (string | null)[] = [];
 const seenLoginBodies: { email: string; password: string; remember_me?: boolean }[] = [];
+const seenMfaBodies: { challenge_token: string; code: string }[] = [];
 let loginCalls = 0;
+let mfaLoginCalls = 0;
 let logoutCalls = 0;
 let meCalls = 0;
 const seenLogoutAuth: (string | null)[] = [];
@@ -66,8 +70,26 @@ const server = setupServer(
         headers: { "Set-Cookie": "pd_session=session-token; HttpOnly; SameSite=Strict; Path=/" },
       });
     }
+    if (body.email === "mfa@example.com" && body.password === "secret") {
+      // S8: no session cookie yet; this is only a challenge.
+      return HttpResponse.json({ mfa_required: true, challenge_token: "challenge-abc" });
+    }
     return HttpResponse.json(
       { error: { code: "UNAUTHORIZED", message: "Invalid credentials" } },
+      { status: 401 },
+    );
+  }),
+  http.post("/api/login/mfa", async ({ request }) => {
+    mfaLoginCalls += 1;
+    const body = (await request.json()) as { challenge_token: string; code: string };
+    seenMfaBodies.push(body);
+    if (body.challenge_token === "challenge-abc" && body.code === "123456") {
+      return HttpResponse.json({ expires_at: "2026-09-08T00:00:00Z" }, {
+        headers: { "Set-Cookie": "pd_session=session-token; HttpOnly; SameSite=Strict; Path=/" },
+      });
+    }
+    return HttpResponse.json(
+      { error: { code: "UNAUTHORIZED", message: "Invalid code" } },
       { status: 401 },
     );
   }),
@@ -99,7 +121,9 @@ afterEach(() => {
   seenPatchBodies.length = 0;
   seenPatchContentTypes.length = 0;
   seenLoginBodies.length = 0;
+  seenMfaBodies.length = 0;
   loginCalls = 0;
+  mfaLoginCalls = 0;
   logoutCalls = 0;
   meCalls = 0;
   seenLogoutAuth.length = 0;
@@ -274,6 +298,42 @@ describe("login auth flow", () => {
       status: 401,
     });
     expect(setItem).not.toHaveBeenCalled();
+  });
+
+  it("returns the MFA challenge without an expires_at", async () => {
+    const data = await login("mfa@example.com", "secret");
+    expect(data).toEqual({ mfa_required: true, challenge_token: "challenge-abc" });
+    expect(isMfaChallenge(data)).toBe(true);
+    expect(data).not.toHaveProperty("expires_at");
+  });
+
+  it("does not trigger the global 401 redirect on bad credentials", async () => {
+    window.history.replaceState(null, "", "/dashboard/");
+    const assign = mockRedirect();
+
+    await expect(login("you@example.com", "wrong")).rejects.toMatchObject({ status: 401 });
+
+    expect(assign).not.toHaveBeenCalled();
+  });
+});
+
+describe("login MFA step (S8)", () => {
+  it("completes the challenge and returns the session expiry", async () => {
+    const data = await loginMfa("challenge-abc", "123456");
+    expect(data).toEqual({ expires_at: "2026-09-08T00:00:00Z" });
+    expect(mfaLoginCalls).toBe(1);
+    expect(seenMfaBodies).toEqual([{ challenge_token: "challenge-abc", code: "123456" }]);
+  });
+
+  it("throws UNAUTHORIZED for a bad code without redirecting", async () => {
+    window.history.replaceState(null, "", "/dashboard/");
+    const assign = mockRedirect();
+
+    await expect(loginMfa("challenge-abc", "000000")).rejects.toMatchObject({
+      status: 401,
+    });
+
+    expect(assign).not.toHaveBeenCalled();
   });
 });
 

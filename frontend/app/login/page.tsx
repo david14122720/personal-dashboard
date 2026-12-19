@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { checkSession, login, serverMessage } from "@/lib/api/client";
+import { ApiError, checkSession, isMfaChallenge, login, loginMfa, serverMessage } from "@/lib/api/client";
 import { t } from "@/lib/i18n";
 import { deck } from "@/components/ui/deckStyles";
 
@@ -79,8 +79,12 @@ export default function LoginPage() {
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [remember, setRemember] = useState(false);
+  const [challengeToken, setChallengeToken] = useState<string | null>(null);
+  const [code, setCode] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
+
+  const mfaStep = challengeToken !== null;
 
   useEffect(() => {
     // S5: an existing session is only visible through `GET /me` (the
@@ -99,16 +103,45 @@ export default function LoginPage() {
     setError(null);
     setPending(true);
     try {
-      await login(email.trim(), password, remember);
+      if (challengeToken) {
+        await loginMfa(challengeToken, code.trim());
+        router.replace("/dashboard/");
+        return;
+      }
+      const result = await login(email.trim(), password, remember);
+      if (isMfaChallenge(result)) {
+        // S8: no cookie yet; the second step completes the challenge. Drop the
+        // password from state so it does not linger during the second step.
+        setChallengeToken(result.challenge_token);
+        setPassword("");
+        setCode("");
+        return;
+      }
       router.replace("/dashboard/");
     } catch (err) {
-      // S3a: never surface raw server text. `serverMessage` only forwards the
-      // two Spanish-gated codes; a 500/401 body (stack traces, DSNs) becomes
-      // the generic Spanish copy.
-      setError(serverMessage(err, t("login.error")));
+      if (challengeToken) {
+        // S8: invalid codes are 401 (generic copy) or 429 (rate limited);
+        // never echo the server body.
+        setError(
+          err instanceof ApiError && err.status === 429
+            ? t("login.mfaRateLimited")
+            : t("login.mfaError"),
+        );
+      } else {
+        // S3a: never surface raw server text. `serverMessage` only forwards the
+        // two Spanish-gated codes; a 500/401 body (stack traces, DSNs) becomes
+        // the generic Spanish copy.
+        setError(serverMessage(err, t("login.error")));
+      }
     } finally {
       setPending(false);
     }
+  }
+
+  function onBack() {
+    setChallengeToken(null);
+    setCode("");
+    setError(null);
   }
 
   return (
@@ -147,82 +180,112 @@ export default function LoginPage() {
               </h1>
               <span className={deck.loginVersionBadge}>{t("login.version")}</span>
             </div>
-            <p className="mt-2 text-sm leading-relaxed text-slate-400">{t("login.subtitle")}</p>
+            <p className="mt-2 text-sm leading-relaxed text-slate-400">
+              {mfaStep ? t("login.mfaSubtitle") : t("login.subtitle")}
+            </p>
           </header>
 
           <form onSubmit={onSubmit} className="mt-7 flex flex-col gap-5">
-            <div>
-              <label htmlFor="login-email" className={deck.loginFieldLabel}>
-                {t("login.email")}
-              </label>
-              <div className="group relative mt-2">
-                <span aria-hidden="true" className={deck.loginFieldIcon}>
-                  <MailIcon className="h-[18px] w-[18px]" />
-                </span>
-                <input
-                  id="login-email"
-                  type="email"
-                  autoComplete="email"
-                  required
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  className={`${deck.loginField} pl-10 pr-4`}
-                  placeholder="you@example.com"
-                />
+            {mfaStep ? (
+              <div>
+                <label htmlFor="login-mfa-code" className={deck.loginFieldLabel}>
+                  {t("login.mfaCode")}
+                </label>
+                <div className="group relative mt-2">
+                  <span aria-hidden="true" className={deck.loginFieldIcon}>
+                    <ShieldIcon className="h-[18px] w-[18px]" />
+                  </span>
+                  <input
+                    id="login-mfa-code"
+                    type="text"
+                    inputMode="text"
+                    autoComplete="one-time-code"
+                    autoFocus
+                    required
+                    value={code}
+                    onChange={(e) => setCode(e.target.value)}
+                    className={`${deck.loginField} pl-10 pr-4`}
+                    placeholder={t("login.mfaCodePlaceholder")}
+                  />
+                </div>
+                <p className="mt-2 text-xs text-slate-400">{t("login.mfaHint")}</p>
               </div>
-            </div>
+            ) : (
+              <>
+                <div>
+                  <label htmlFor="login-email" className={deck.loginFieldLabel}>
+                    {t("login.email")}
+                  </label>
+                  <div className="group relative mt-2">
+                    <span aria-hidden="true" className={deck.loginFieldIcon}>
+                      <MailIcon className="h-[18px] w-[18px]" />
+                    </span>
+                    <input
+                      id="login-email"
+                      type="email"
+                      autoComplete="email"
+                      required
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                      className={`${deck.loginField} pl-10 pr-4`}
+                      placeholder="you@example.com"
+                    />
+                  </div>
+                </div>
 
-            <div>
-              <label htmlFor="login-password" className={deck.loginFieldLabel}>
-                {t("login.password")}
-              </label>
-              <div className="group relative mt-2">
-                <span aria-hidden="true" className={deck.loginFieldIcon}>
-                  <LockIcon className="h-[18px] w-[18px]" />
-                </span>
-                <input
-                  id="login-password"
-                  type={showPassword ? "text" : "password"}
-                  autoComplete="current-password"
-                  required
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  className={`${deck.loginField} pl-10 pr-12`}
-                  placeholder="••••••••"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowPassword((v) => !v)}
-                  aria-label={showPassword ? "Ocultar contraseña" : "Mostrar contraseña"}
-                  aria-pressed={showPassword}
-                  className={deck.loginEyeToggle}
-                >
-                  {showPassword ? (
-                    <EyeOffIcon className="h-[18px] w-[18px]" />
-                  ) : (
-                    <EyeIcon className="h-[18px] w-[18px]" />
-                  )}
-                </button>
-              </div>
-            </div>
+                <div>
+                  <label htmlFor="login-password" className={deck.loginFieldLabel}>
+                    {t("login.password")}
+                  </label>
+                  <div className="group relative mt-2">
+                    <span aria-hidden="true" className={deck.loginFieldIcon}>
+                      <LockIcon className="h-[18px] w-[18px]" />
+                    </span>
+                    <input
+                      id="login-password"
+                      type={showPassword ? "text" : "password"}
+                      autoComplete="current-password"
+                      required
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      className={`${deck.loginField} pl-10 pr-12`}
+                      placeholder="••••••••"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword((v) => !v)}
+                      aria-label={showPassword ? "Ocultar contraseña" : "Mostrar contraseña"}
+                      aria-pressed={showPassword}
+                      className={deck.loginEyeToggle}
+                    >
+                      {showPassword ? (
+                        <EyeOffIcon className="h-[18px] w-[18px]" />
+                      ) : (
+                        <EyeIcon className="h-[18px] w-[18px]" />
+                      )}
+                    </button>
+                  </div>
+                </div>
 
-            {/* S4/S5: `Recordarme` is real — it travels as `remember_me` in the
-                login body and widens the server-side session TTL from the
-                configured default to 72h. It sits between the password field
-                and the submit CTA. The prototype's `¿Olvidaste tu contraseña?`
-                anchor, `Passkey` / `Token CLI` buttons and footer links stay
-                omitted: the app has no password-recovery flow behind them, and
-                a visible control must not claim behaviour the app lacks. */}
-            <label className={deck.loginRememberRow}>
-              <input
-                id="login-remember"
-                type="checkbox"
-                checked={remember}
-                onChange={(e) => setRemember(e.target.checked)}
-                className={deck.loginRememberBox}
-              />
-              <span className={deck.loginFieldLabel}>{t("login.remember")}</span>
-            </label>
+                {/* S4/S5: `Recordarme` is real — it travels as `remember_me` in the
+                    login body and widens the server-side session TTL from the
+                    configured default to 72h. It sits between the password field
+                    and the submit CTA. The prototype's `¿Olvidaste tu contraseña?`
+                    anchor, `Passkey` / `Token CLI` buttons and footer links stay
+                    omitted: the app has no password-recovery flow behind them, and
+                    a visible control must not claim behaviour the app lacks. */}
+                <label className={deck.loginRememberRow}>
+                  <input
+                    id="login-remember"
+                    type="checkbox"
+                    checked={remember}
+                    onChange={(e) => setRemember(e.target.checked)}
+                    className={deck.loginRememberBox}
+                  />
+                  <span className={deck.loginFieldLabel}>{t("login.remember")}</span>
+                </label>
+              </>
+            )}
             {error ? (
               <p role="alert" className="rounded-xl border border-alert/50 bg-alert/10 px-3 py-2 text-sm text-red-300">
                 {error}
@@ -231,9 +294,27 @@ export default function LoginPage() {
 
             <button type="submit" disabled={pending} className={deck.loginCta}>
               <span aria-hidden="true" className={deck.loginCtaOverlay} />
-              <span>{pending ? t("login.pending") : t("login.submit")}</span>
+              <span>
+                {mfaStep
+                  ? pending
+                    ? t("login.mfaPending")
+                    : t("login.mfaSubmit")
+                  : pending
+                    ? t("login.pending")
+                    : t("login.submit")}
+              </span>
               <ArrowIcon className="h-[18px] w-[18px] motion-safe:transition-transform motion-safe:duration-200 motion-safe:group-hover:translate-x-1" />
             </button>
+            {mfaStep ? (
+              <button
+                type="button"
+                onClick={onBack}
+                disabled={pending}
+                className={`${deck.headerAction} justify-center disabled:cursor-not-allowed disabled:opacity-50`}
+              >
+                {t("login.mfaBack")}
+              </button>
+            ) : null}
           </form>
 
           <div className={deck.loginSecureNote}>

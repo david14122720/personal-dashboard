@@ -166,16 +166,33 @@ export function handleUnauthorized(): void {
   navigateToLogin(loginPath());
 }
 
-/** `POST /login` body (S5): the session token never reaches JS, it only
+/** `POST /login` success (S5): the session token never reaches JS, it only
  * arrives in the HttpOnly `pd_session` cookie. */
-export interface LoginResponse {
+export interface LoginSuccessResponse {
   expires_at: string;
+}
+
+/** `POST /login` challenge for an MFA-enabled account (S8): no session cookie
+ * is set yet; `POST /login/mfa` must complete the challenge. */
+export interface LoginMfaChallengeResponse {
+  mfa_required: true;
+  challenge_token: string;
+}
+
+export type LoginResponse = LoginSuccessResponse | LoginMfaChallengeResponse;
+
+export function isMfaChallenge(res: LoginResponse): res is LoginMfaChallengeResponse {
+  return "mfa_required" in res && res.mfa_required === true;
 }
 
 /**
  * Authenticate. `rememberMe` widens the server-side session TTL to 72h; the
  * default keeps the configured 24h. The `pd_session` cookie is stored by the
  * browser from the response headers — nothing is persisted by this module.
+ *
+ * Login endpoints deliberately use raw `fetch`, not `apiFetch`: a 401 here is
+ * bad credentials (or a bad MFA code), not an expired session, so it must not
+ * trigger the global 401 redirect loop.
  */
 export async function login(
   email: string,
@@ -191,6 +208,26 @@ export async function login(
     throw await toApiError(res);
   }
   return (await res.json()) as LoginResponse;
+}
+
+/**
+ * Complete an MFA login challenge (`POST /login/mfa`, S8). Accepts a TOTP code
+ * or a single-use recovery code. Like `login`, this uses raw `fetch` so a 401
+ * (generic invalid code) never triggers the global session-expiry redirect.
+ */
+export async function loginMfa(
+  challengeToken: string,
+  code: string,
+): Promise<LoginSuccessResponse> {
+  const res = await fetch(`${apiBaseUrl()}/login/mfa`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ challenge_token: challengeToken, code }),
+  });
+  if (!res.ok) {
+    throw await toApiError(res);
+  }
+  return (await res.json()) as LoginSuccessResponse;
 }
 
 /** How long `logout` waits for the server to revoke the session before
