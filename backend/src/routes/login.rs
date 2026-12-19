@@ -52,6 +52,15 @@ const DURABLE_LOGIN_LOCKOUT_RETRY_SECS: u64 = 900;
 /// API timeout. A healthy query finishes in well under a millisecond.
 const DURABLE_LOCKOUT_QUERY_TIMEOUT: std::time::Duration =
     std::time::Duration::from_millis(500);
+/// Canonical account key derived locally before the atomic admission decision
+/// (round 11, F-c3c880139e / JD-B-001 / JD-A-001). `normalize_account` uses
+/// single-scalar lowercasing, so U+0130 maps to ASCII `i` just like the
+/// deployed PostgreSQL `lower($1::citext)` mapping; this keeps the limiter key
+/// and `account_ref` aligned with the CITEXT identity without performing any
+/// database work before admission.
+pub(crate) fn canonical_account(email: &str) -> String {
+    LoginRateLimiter::normalize_account(email)
+}
 
 #[derive(Clone, Deserialize)]
 pub struct LoginRequest {
@@ -278,7 +287,7 @@ pub async fn login_handler(
         state.rate_limiter.trusted_proxies(),
         state.rate_limiter.client_ip_header(),
     );
-    let account = LoginRateLimiter::normalize_account(&email);
+    let account = canonical_account(&email);
 
     // S2 (L4): one atomic admission decision before any DB or Argon2 work. It
     // enforces the IP budget (bounds work from one source), the process-wide
@@ -421,6 +430,61 @@ pub async fn login_handler(
         let challenge_hash = tokens::hash_token(&challenge_token);
         let challenge_expires_at =
             Utc::now() + Duration::minutes(crate::routes::mfa::MFA_CHALLENGE_TTL_MINUTES);
+        // Round 11 (F-f890428cb2): serialize issuance per user, prune rows
+        // older than the issuance window, and cap fresh challenges per window
+        // so a password holder can neither flood mfa_challenges nor reset the
+        // second-factor budget with unbounded fresh tokens.
+        let mut challenge_tx = state
+            .pool
+            .begin()
+            .await
+            .map_err(|_| AppError::Internal)?;
+        let locked_user: Option<uuid::Uuid> =
+            sqlx::query_scalar("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+                .bind(user_id)
+                .fetch_optional(&mut *challenge_tx)
+                .await
+                .map_err(|_| AppError::Internal)?;
+        if locked_user.is_none() {
+            return Err(AppError::Internal);
+        }
+        let window_minutes = crate::routes::mfa::MFA_CHALLENGE_ISSUANCE_WINDOW_MINUTES;
+        sqlx::query(
+            "DELETE FROM mfa_challenges WHERE user_id = $1 \
+             AND created_at <= now() - make_interval(mins => $2::int)",
+        )
+        .bind(user_id)
+        .bind(window_minutes as i32)
+        .execute(&mut *challenge_tx)
+        .await
+        .map_err(|_| AppError::Internal)?;
+        // Only active (unconsumed, unexpired) challenges count against the
+        // issuance cap: a completed MFA login consumes its challenge and must
+        // not turn successful logins into a 429 later in the same window,
+        // while an attacker's still-usable unconsumed challenges stay capped
+        // (round 11, JD-A-005).
+        let (recent_challenges, oldest_created_at): (i64, Option<chrono::DateTime<Utc>>) =
+            sqlx::query_as(
+                "SELECT count(*)::bigint, min(created_at) FROM mfa_challenges \
+                 WHERE user_id = $1 AND created_at > now() - make_interval(mins => $2::int) \
+                 AND consumed_at IS NULL AND expires_at > now()",
+            )
+            .bind(user_id)
+            .bind(window_minutes as i32)
+            .fetch_one(&mut *challenge_tx)
+            .await
+            .map_err(|_| AppError::Internal)?;
+        if recent_challenges >= crate::routes::mfa::MAX_MFA_CHALLENGES_PER_WINDOW {
+            let retry_secs = oldest_created_at
+                .map(|oldest| {
+                    let deadline = oldest + Duration::minutes(window_minutes);
+                    (deadline - Utc::now()).num_seconds().max(1) as u64
+                })
+                .unwrap_or(1);
+            challenge_tx.commit().await.map_err(|_| AppError::Internal)?;
+            security_events::persist_mfa_failure(&state.pool, user_id, Some(retry_secs)).await;
+            return Err(AppError::RateLimited(retry_secs));
+        }
         sqlx::query(
             "INSERT INTO mfa_challenges (user_id, token_hash, remember_me, expires_at) VALUES ($1,$2,$3,$4)",
         )
@@ -428,9 +492,10 @@ pub async fn login_handler(
         .bind(&challenge_hash)
         .bind(body.remember_me)
         .bind(challenge_expires_at)
-        .execute(&state.pool)
+        .execute(&mut *challenge_tx)
         .await
         .map_err(|_| AppError::Internal)?;
+        challenge_tx.commit().await.map_err(|_| AppError::Internal)?;
         let mut response_headers = HeaderMap::new();
         response_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         return Ok((
@@ -3249,5 +3314,310 @@ mod tests {
         assert_eq!(sessions, 1, "the unlocked correct login must create a session");
         cleanup_security_events_for_account(&pool, &acct_ref).await;
         cleanup_user(&pool, user_id).await;
+    }
+
+    // -- Round 11: local canonical account identity and pre-admission refusal --
+
+    #[test]
+    fn canonical_account_is_local_and_folds_u0130_like_citext() {
+        let variant = "  P\u{0130}ng@Example.COM ";
+        assert_eq!(canonical_account(variant), "ping@example.com");
+        assert_eq!(
+            canonical_account(variant),
+            LoginRateLimiter::normalize_account(variant)
+        );
+    }
+
+    #[tokio::test]
+    async fn non_ascii_admission_refusal_does_not_wait_for_pre_admission_db_work() {
+        use crate::auth::password::{reset_verify_count, verify_count};
+
+        // A TCP listener that accepts and never answers: any PostgreSQL query
+        // attempted before admission blocks until its 500 ms timeout. The
+        // refusal itself must happen before that (only the best-effort audit
+        // persist may wait), so a pre-admission round trip is observable as a
+        // second timeout.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind hanging postgres stub");
+        let addr = listener.local_addr().expect("stub addr");
+        let stub = tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                match listener.accept().await {
+                    Ok((stream, _)) => held.push(stream),
+                    Err(_) => break,
+                }
+            }
+            drop(held);
+        });
+        let limiter = Arc::new(LoginRateLimiter::with_trusted_proxies(Vec::new()));
+        let email = "\u{0130}anced-\u{0130}ser@Example.com";
+        for i in 0..5u8 {
+            limiter.record_failure(ip(&format!("10.9.3.{i}")), email);
+        }
+        let state = AppState {
+            pool: sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy(&format!("postgres://postgres:test@{addr}/unused"))
+                .expect("lazy stub pool"),
+            session_ttl_hours: 24,
+            rate_limiter: limiter.clone(),
+        };
+        reset_verify_count();
+        let started = std::time::Instant::now();
+        let res = login_handler(
+            State(state),
+            PeerAddr(Some(peer("198.51.100.92"))),
+            HeaderMap::new(),
+            Json(LoginRequest {
+                email: email.into(),
+                password: "whatever".into(),
+                remember_me: false,
+            }),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        stub.abort();
+        assert!(
+            matches!(res, Err(AppError::RateLimited(secs)) if secs >= 1),
+            "a paced non-ASCII account must be throttled before verification, got {res:?}"
+        );
+        assert_eq!(
+            verify_count(),
+            0,
+            "a refused non-ASCII attempt must not run Argon2"
+        );
+        assert_eq!(limiter.count_account(email), 5);
+        assert!(
+            elapsed < std::time::Duration::from_millis(800),
+            "admission refusal must not query the database first, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_ascii_login_enforces_ip_admission_before_verification() {
+        use crate::auth::password::{reset_verify_count, verify_count};
+
+        let limiter = Arc::new(LoginRateLimiter::with_trusted_proxies(Vec::new()));
+        block_ip(&limiter, ip("198.51.100.93"), 10);
+        let state = test_state(limiter);
+        reset_verify_count();
+        let res = login_handler(
+            State(state),
+            PeerAddr(Some(peer("198.51.100.93"))),
+            HeaderMap::new(),
+            Json(LoginRequest {
+                email: "v\u{0130}ct\u{0130}m@example.com".into(),
+                password: "whatever".into(),
+                remember_me: false,
+            }),
+        )
+        .await;
+        assert!(
+            matches!(res, Err(AppError::RateLimited(secs)) if secs >= 1),
+            "a blocked source must throttle a non-ASCII email too, got {res:?}"
+        );
+        assert_eq!(verify_count(), 0, "a throttled attempt must not verify");
+    }
+
+    // -- Round 11: CITEXT canonical account identity --
+
+    #[tokio::test]
+    async fn citext_case_variants_share_one_limiter_and_lockout_identity_db() {
+        let Some(pool) = test_pool() else {
+            eprintln!(
+                "SKIP citext_case_variants_share_one_limiter_and_lockout_identity_db: no DATABASE_URL"
+            );
+            return;
+        };
+        let ttl_hours = configured_ttl_hours();
+        let (stored_email, password, user_id) = seed_login_user(&pool, "citext-key").await;
+        // U+0130 (capital dotted I) folds to ASCII i under the test DB's
+        // CITEXT collation, while Rust's full to_lowercase expands it to i +
+        // combining dot. Both spellings select the same users row.
+        let variant_email = stored_email.replace('i', "\u{0130}");
+        // The pre-admission key is derived locally (no DB query before
+        // admission) and must still match the DB's CITEXT lowercase mapping.
+        assert_eq!(canonical_account(&stored_email), canonical_account(&variant_email));
+        let citext_equal: bool = sqlx::query_scalar("SELECT $1::citext = $2::citext")
+            .bind(&stored_email)
+            .bind(&variant_email)
+            .fetch_one(&pool)
+            .await
+            .expect("check CITEXT equality");
+        if !citext_equal {
+            eprintln!(
+                "SKIP citext_case_variants_share_one_limiter_and_lockout_identity_db: test collation does not fold U+0130 to i"
+            );
+            cleanup_user(&pool, user_id).await;
+            return;
+        }
+        let canonical: String = sqlx::query_scalar("SELECT lower($1::citext)::text")
+            .bind(&stored_email)
+            .fetch_one(&pool)
+            .await
+            .expect("canonical stored email");
+        let canonical_variant: String = sqlx::query_scalar("SELECT lower($1::citext)::text")
+            .bind(&variant_email)
+            .fetch_one(&pool)
+            .await
+            .expect("canonical variant email");
+        assert_eq!(canonical, canonical_variant);
+        assert_eq!(
+            canonical_account(&variant_email),
+            canonical,
+            "the local pre-admission key must match the CITEXT lower() identity"
+        );
+        let canonical_ref = security_events::account_ref(&canonical);
+        let stored_ref = security_events::account_ref(&stored_email);
+        let variant_ref = security_events::account_ref(&variant_email);
+        assert_eq!(stored_ref, canonical_ref);
+        assert_eq!(variant_ref, canonical_ref);
+        for reference in [&canonical_ref, &stored_ref, &variant_ref] {
+            cleanup_security_events_for_account(&pool, reference).await;
+        }
+
+        let limiter = Arc::new(LoginRateLimiter::with_trusted_proxies(Vec::new()));
+        let state = AppState {
+            pool: pool.clone(),
+            session_ttl_hours: ttl_hours,
+            rate_limiter: limiter,
+        };
+        // Five failures split across the two CITEXT-equivalent spellings and
+        // distinct source addresses must burn ONE account budget.
+        for attempt in 0..5u8 {
+            let email = if attempt % 2 == 0 {
+                stored_email.clone()
+            } else {
+                variant_email.clone()
+            };
+            let source = format!("198.51.100.{}", 120 + attempt);
+            let err = login_handler(
+                State(state.clone()),
+                PeerAddr(Some(peer(&source))),
+                HeaderMap::new(),
+                Json(LoginRequest {
+                    email,
+                    password: "wrong-password".into(),
+                    remember_me: false,
+                }),
+            )
+            .await
+            .expect_err("wrong password must fail");
+            assert!(
+                matches!(err, AppError::Auth | AppError::RateLimited(_)),
+                "failure {attempt} must stay a generic auth/throttle answer, got {err:?}"
+            );
+        }
+        let err = login_handler(
+            State(state),
+            PeerAddr(Some(peer("198.51.100.126"))),
+            HeaderMap::new(),
+            Json(LoginRequest {
+                email: variant_email.clone(),
+                password: "wrong-password".into(),
+                remember_me: false,
+            }),
+        )
+        .await
+        .expect_err("the shared account budget must pace the sixth attempt");
+        assert!(
+            matches!(err, AppError::RateLimited(_)),
+            "both CITEXT spellings must share one pacing budget, got {err:?}"
+        );
+
+        let (failure_rows, distinct_refs): (i64, i64) = sqlx::query_as(
+            "SELECT count(*), count(DISTINCT account_ref) FROM security_events \
+             WHERE event = 'login.failure' AND account_ref = $1",
+        )
+        .bind(&canonical_ref)
+        .fetch_one(&pool)
+        .await
+        .expect("count canonical failure rows");
+        assert_eq!(
+            (failure_rows, distinct_refs),
+            (5, 1),
+            "all five failures must persist under one canonical account_ref"
+        );
+
+        // ASCII login still works after a fresh limiter is used (the durable
+        // lockout threshold of ten failures has not been reached).
+        let fresh_state = AppState {
+            pool: pool.clone(),
+            session_ttl_hours: ttl_hours,
+            rate_limiter: Arc::new(LoginRateLimiter::with_trusted_proxies(Vec::new())),
+        };
+        let _ = login_handler(
+            State(fresh_state),
+            PeerAddr(Some(peer("198.51.100.127"))),
+            HeaderMap::new(),
+            Json(LoginRequest {
+                email: stored_email.clone(),
+                password,
+                remember_me: false,
+            }),
+        )
+        .await
+        .expect("ASCII login must keep working");
+
+        for reference in [&canonical_ref, &stored_ref, &variant_ref] {
+            cleanup_security_events_for_account(&pool, reference).await;
+        }
+        cleanup_user(&pool, user_id).await;
+    }
+
+    #[tokio::test]
+    async fn repeated_throttled_login_persists_bounded_throttle_rows_db() {
+        let Some(pool) = test_pool() else {
+            eprintln!(
+                "SKIP repeated_throttled_login_persists_bounded_throttle_rows_db: no DATABASE_URL"
+            );
+            return;
+        };
+        let ttl_hours = configured_ttl_hours();
+        let email = format!("login-throttle-bound-{}@example.com", uuid::Uuid::new_v4());
+        let acct_ref = security_events::account_ref(&email);
+        cleanup_security_events_for_account(&pool, &acct_ref).await;
+        let limiter = Arc::new(LoginRateLimiter::with_trusted_proxies(Vec::new()));
+        let source = "198.51.100.230";
+        block_ip(&limiter, ip(source), 10);
+        let state = AppState {
+            pool: pool.clone(),
+            session_ttl_hours: ttl_hours,
+            rate_limiter: limiter,
+        };
+        for _ in 0..12 {
+            let res = login_handler(
+                State(state.clone()),
+                PeerAddr(Some(peer(source))),
+                HeaderMap::new(),
+                Json(LoginRequest {
+                    email: email.clone(),
+                    password: "whatever".into(),
+                    remember_me: false,
+                }),
+            )
+            .await;
+            assert!(
+                matches!(res, Err(AppError::RateLimited(_))),
+                "a blocked source must answer 429, got {res:?}"
+            );
+        }
+        let persisted: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM security_events WHERE event = 'login.throttled' AND account_ref = $1",
+        )
+        .bind(&acct_ref)
+        .fetch_one(&pool)
+        .await
+        .expect("count persisted throttle rows");
+        assert!(
+            persisted <= 1,
+            "repeated throttled login attempts must persist bounded throttle rows, got {persisted}"
+        );
+        assert_eq!(
+            persisted, 1,
+            "the first throttle refusal must still leave one persisted audit row"
+        );
+        cleanup_security_events_for_account(&pool, &acct_ref).await;
     }
 }

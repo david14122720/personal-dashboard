@@ -324,10 +324,22 @@ impl LoginRateLimiter {
         )
     }
 
-    /// Normalized account key: trimmed and lowercased, matching the `CITEXT`
-    /// lookup semantics of `users.email`.
+    /// Normalized account key: trimmed and lowercased, approximating the
+    /// `CITEXT`/`lower()` lookup semantics of `users.email`.
+    ///
+    /// PostgreSQL `lower()` maps one code point to one code point (for example
+    /// U+0130 -> `i` under the deployed UTF-8 collation), whereas Rust's full
+    /// `to_lowercase()` may expand a code point into several (U+0130 -> `i` +
+    /// combining dot). Keeping the first lowered scalar aligns the common
+    /// discrepancy, and the login path derives the pre-admission key locally
+    /// from this function (no DB query before the atomic admission decision),
+    /// so the limiter and `account_ref` stay aligned with the CITEXT identity.
     pub fn normalize_account(email: &str) -> String {
-        email.trim().to_lowercase()
+        email
+            .trim()
+            .chars()
+            .map(|ch| ch.to_lowercase().next().unwrap_or(ch))
+            .collect()
     }
 
     /// Gate `POST /login` on the IP bucket alone, without reserving anything.

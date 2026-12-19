@@ -97,6 +97,38 @@ pub fn extract_cookie_session(headers: &HeaderMap) -> Option<String> {
     None
 }
 
+/// Every session-cookie credential accepted from this request, in appearance
+/// order and deduplicated. In the Secure default only `__Host-pd_session` is
+/// accepted; under the `COOKIE_SECURE=false` LAN opt-out both accepted names
+/// are collected so logout can revoke/clear every credential a browser may
+/// present (round 11, F-c5c32e3a04). Tokens are never logged here.
+pub fn extract_cookie_sessions(headers: &HeaderMap) -> Vec<String> {
+    let lan_opt_out = !crate::config::cookie_secure_from_env().unwrap_or(true);
+    let mut tokens = Vec::new();
+    for header_value in headers.get_all(header::COOKIE).iter() {
+        let Ok(cookie) = header_value.to_str() else {
+            continue;
+        };
+        for pair in cookie.split(';') {
+            let Some((name, value)) = pair.split_once('=') else {
+                continue;
+            };
+            let name = name.trim();
+            let accepted = name == SESSION_COOKIE_NAME
+                || (lan_opt_out && name == LAN_SESSION_COOKIE_NAME);
+            if !accepted {
+                continue;
+            }
+            let value = value.trim();
+            if value.is_empty() || tokens.iter().any(|existing| existing == value) {
+                continue;
+            }
+            tokens.push(value.to_string());
+        }
+    }
+    tokens
+}
+
 /// The credential the request presents (S5 / D2): the `Authorization` header
 /// when present, otherwise the session cookie (`__Host-pd_session` in the
 /// Secure default, `pd_session` under the LAN opt-out).
@@ -246,6 +278,77 @@ pub async fn api_token_scope_middleware(
         return insufficient_scope_response();
     }
     next.run(request).await
+}
+
+/// Round 11 (F-13bb75f504): whether `path` names one of the two public
+/// credential-issuing routes that must stay reachable without a session.
+///
+/// Axum's `/api` nest strips the prefix before this layer sees the request,
+/// so the nested router supplies `/login` or `/login/mfa`; accepting the
+/// unstripped `/api/...` forms too keeps the middleware safe if it is ever
+/// mounted on an un-nested router. Only exact paths match (never a suffix or
+/// substring), so a protected route can never be skipped by path confusion.
+pub fn is_public_api_path(path: &str) -> bool {
+    let path = path.trim_end_matches('/');
+    matches!(
+        path,
+        "/login" | "/login/mfa" | "/api/login" | "/api/login/mfa"
+    )
+}
+
+/// Test-only routes used by the `/api` layer placement tests are not part of
+/// the production surface. Exempting them under `cfg(test)` lets the DB-free
+/// timeout/cache/header harness keep exercising those layers; production
+/// builds contain no such routes and no bypass.
+#[cfg(test)]
+fn is_test_only_api_path(path: &str) -> bool {
+    let path = path.trim_end_matches('/');
+    let path = path.strip_prefix("/api").unwrap_or(path);
+    path == "/__test__" || path.starts_with("/__test__/")
+}
+
+/// Round 11 (F-13bb75f504): authentication gate for protected `/api` routes.
+///
+/// Mounted as a routing-layer (`route_layer`) so unknown `/api/*` suffixes
+/// still reach the JSON 404 fallback instead of becoming 401. It runs after
+/// the rate-limit and CSRF layers and inside the timeout, but before any
+/// handler extractor: an unauthenticated caller can therefore never force
+/// `Json` (or any other body extractor) to buffer and parse the request body
+/// on a protected route. Safe methods (GET/HEAD/OPTIONS), which have no body
+/// extractors, are left to the handlers so their Query/Path validation order
+/// is unchanged. The existing credential resolution is reused so session
+/// cookies, session bearers and API tokens keep their exact
+/// 401/`UNAUTHORIZED` and 500/`INTERNAL_ERROR` semantics.
+pub async fn api_auth_gate_middleware(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    // Safe methods carry no JSON body extractor; let their Query/Path
+    // extractors keep their existing validation ordering (e.g. an unknown
+    // query field on GET /api/habits/logs is 422 before handler auth). The
+    // pre-extraction body-buffering risk this gate closes only exists on
+    // body-bearing methods.
+    if matches!(
+        *request.method(),
+        axum::http::Method::GET
+            | axum::http::Method::HEAD
+            | axum::http::Method::OPTIONS
+    ) {
+        return next.run(request).await;
+    }
+    let path = request.uri().path();
+    if is_public_api_path(path) {
+        return next.run(request).await;
+    }
+    #[cfg(test)]
+    if is_test_only_api_path(path) {
+        return next.run(request).await;
+    }
+    match crate::auth::helper::require_user_id(request.headers(), &state.pool).await {
+        Ok(_) => next.run(request).await,
+        Err(err) => err.into_response(),
+    }
 }
 
 /// Resolve the authenticated user id from a raw Bearer token.
@@ -573,6 +676,27 @@ mod tests {
     }
 
     #[test]
+    fn extract_cookie_sessions_collects_every_accepted_cookie_in_lan_mode() {
+        let _guard = crate::config::cookie_env_test_lock();
+        let _env = crate::config::CookieSecureEnv::set(Some("false"));
+        let cookie = format!(
+            "pd_session=lan-token; theme=dark; {SESSION_COOKIE_NAME}=host-token"
+        );
+        let headers = headers_with_cookie(&cookie);
+        assert_eq!(
+            extract_cookie_sessions(&headers),
+            vec!["lan-token".to_string(), "host-token".to_string()],
+            "LAN logout must see both accepted session cookies"
+        );
+        // Deduplicates an identical token presented under both names.
+        let duplicate = format!("pd_session=same; {SESSION_COOKIE_NAME}=same");
+        assert_eq!(
+            extract_cookie_sessions(&headers_with_cookie(&duplicate)),
+            vec!["same".to_string()]
+        );
+    }
+
+    #[test]
     fn api_token_touch_is_throttled_by_a_staleness_window() {
         // S5: this UPDATE is the only avoidable write on the authenticated hot
         // path, so the window predicate lives in the statement itself: one
@@ -631,6 +755,37 @@ mod tests {
             assert!(
                 API_TOKEN_SCOPES_SQL.contains(predicate),
                 "the scope lookup must enforce {predicate}, got: {API_TOKEN_SCOPES_SQL}"
+            );
+        }
+    }
+
+    // -- Round 11 (F-13bb75f504): pre-extraction auth gate --
+
+    #[test]
+    fn public_auth_gate_paths_are_exact_and_cover_nested_and_unstripped_forms() {
+        for path in [
+            "/login",
+            "/login/mfa",
+            "/api/login",
+            "/api/login/mfa",
+            "/login/",
+            "/api/login/mfa/",
+        ] {
+            assert!(is_public_api_path(path), "{path} must be public");
+        }
+        for path in [
+            "/",
+            "/loginx",
+            "/login/mfa/extra",
+            "/me",
+            "/notes",
+            "/api/categories",
+            "/api/login/../me",
+            "/api/login%2f..%2fme",
+        ] {
+            assert!(
+                !is_public_api_path(path),
+                "{path} must NOT bypass the auth gate"
             );
         }
     }

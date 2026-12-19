@@ -24,6 +24,7 @@ use crate::{
             generate_totp_secret, hash_recovery_code, is_six_digit_code, otpauth_uri,
             verify_totp_code,
         },
+        password::verify_password_blocking_then,
         security_events,
         tokens,
     },
@@ -34,6 +35,15 @@ use crate::{
 
 /// Maximum second-factor attempts allowed for one login challenge.
 pub const MAX_MFA_ATTEMPTS: i32 = 5;
+/// Account/user-scoped failed second-factor budget across all challenges and
+/// MFA-disable verification attempts (round 11, F-e097d90a19/F-f890428cb2).
+pub const MAX_MFA_FAILURES: i64 = 5;
+/// Rolling window for the MFA failure budget (minutes).
+pub const MFA_FAILURE_WINDOW_MINUTES: i64 = 15;
+/// Maximum fresh MFA challenges issued per user inside the issuance window.
+pub const MAX_MFA_CHALLENGES_PER_WINDOW: i64 = 10;
+/// Rolling window for the per-user MFA challenge issuance cap (minutes).
+pub const MFA_CHALLENGE_ISSUANCE_WINDOW_MINUTES: i64 = 15;
 /// Challenge lifetime (minutes).
 pub const MFA_CHALLENGE_TTL_MINUTES: i64 = 5;
 const MAX_CODE_LEN: usize = 64;
@@ -55,12 +65,19 @@ const INSERT_RECOVERY_SQL: &str =
 const CONSUME_RECOVERY_SQL: &str = "UPDATE mfa_recovery_codes SET used_at = now() WHERE user_id = $1 AND code_hash = $2 AND used_at IS NULL RETURNING id";
 const DELETE_MFA_SQL: &str = "DELETE FROM user_mfa WHERE user_id = $1";
 const USER_PASSWORD_SQL: &str =
-    "SELECT password_hash FROM users WHERE id = $1 AND is_active";
+    "SELECT password_hash, lower(email::citext)::text FROM users WHERE id = $1 AND is_active";
 const CHALLENGE_FOR_UPDATE_SQL: &str = "SELECT id, user_id, remember_me, attempts, expires_at > now(), consumed_at IS NULL FROM mfa_challenges WHERE token_hash = $1 FOR UPDATE";
 const INCREMENT_ATTEMPTS_SQL: &str =
     "UPDATE mfa_challenges SET attempts = attempts + 1 WHERE id = $1";
 const CONSUME_CHALLENGE_SQL: &str =
     "UPDATE mfa_challenges SET consumed_at = now() WHERE id = $1 AND consumed_at IS NULL RETURNING id";
+const LOCK_MFA_ROW_SQL: &str =
+    "SELECT user_id FROM user_mfa WHERE user_id = $1 FOR UPDATE";
+const UPSERT_MFA_BUDGET_FOR_UPDATE_SQL: &str = "INSERT INTO mfa_failure_budgets (user_id, window_started_at, failures, updated_at) VALUES ($1, now(), 0, now()) ON CONFLICT (user_id) DO UPDATE SET user_id = EXCLUDED.user_id RETURNING failures, window_started_at <= now() - make_interval(mins => $2::int), GREATEST(1, CEIL(EXTRACT(EPOCH FROM (window_started_at + make_interval(mins => $2::int) - now())))::bigint)";
+const SELECT_MFA_BUDGET_SQL: &str = "SELECT failures, window_started_at <= now() - make_interval(mins => $2::int), GREATEST(1, CEIL(EXTRACT(EPOCH FROM (window_started_at + make_interval(mins => $2::int) - now())))::bigint) FROM mfa_failure_budgets WHERE user_id = $1";
+const RESET_MFA_BUDGET_SQL: &str = "UPDATE mfa_failure_budgets SET failures = 0, window_started_at = now(), updated_at = now() WHERE user_id = $1";
+const INCREMENT_MFA_BUDGET_SQL: &str = "UPDATE mfa_failure_budgets SET failures = failures + 1, updated_at = now() WHERE user_id = $1";
+const DELETE_MFA_BUDGET_SQL: &str = "DELETE FROM mfa_failure_budgets WHERE user_id = $1";
 
 #[derive(Debug, Serialize)]
 pub struct MfaStatusResponse {
@@ -103,6 +120,86 @@ pub struct LoginMfaRequest {
     pub challenge_token: Option<String>,
     #[serde(default)]
     pub code: Option<String>,
+}
+
+enum MfaBudgetAdmission {
+    Allowed,
+    Exhausted(u64),
+}
+
+/// Atomically reserve one MFA verification attempt in the durable per-user
+/// failure budget. Runs inside the caller's transaction with the budget row
+/// upserted and locked in one statement (round 11, JD-A-003): a concurrent
+/// success/delete cannot drop the row between an INSERT and a separate
+/// SELECT, so there is no RowNotFound/500 window. Callers must lock
+/// `user_mfa` first (JD-A-002 / JD-B-004) so login and disable share one lock
+/// order (`user_mfa` -> `mfa_failure_budgets`) and cannot ABBA-deadlock. The
+/// attempt is provisionally counted as a failure; a successful MFA
+/// verification resets/deletes the row in its own transaction.
+async fn reserve_mfa_attempt(
+    conn: &mut sqlx::PgConnection,
+    user_id: Uuid,
+) -> Result<MfaBudgetAdmission, AppError> {
+    let (failures, expired, retry_secs): (i64, bool, i64) =
+        sqlx::query_as(UPSERT_MFA_BUDGET_FOR_UPDATE_SQL)
+            .bind(user_id)
+            .bind(MFA_FAILURE_WINDOW_MINUTES)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|_| AppError::Internal)?;
+    let failures = if expired {
+        sqlx::query(RESET_MFA_BUDGET_SQL)
+            .bind(user_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(|_| AppError::Internal)?;
+        0
+    } else {
+        failures
+    };
+    if failures >= MAX_MFA_FAILURES {
+        return Ok(MfaBudgetAdmission::Exhausted(retry_secs.max(1) as u64));
+    }
+    sqlx::query(INCREMENT_MFA_BUDGET_SQL)
+        .bind(user_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(|_| AppError::Internal)?;
+    Ok(MfaBudgetAdmission::Allowed)
+}
+
+/// Read-only view of the durable failure budget used to reject exhausted MFA
+/// attempts before spending any Argon2 work.
+async fn mfa_failure_retry_after(
+    pool: &sqlx::PgPool,
+    user_id: Uuid,
+) -> Result<Option<u64>, AppError> {
+    let row: Option<(i64, bool, i64)> = sqlx::query_as(SELECT_MFA_BUDGET_SQL)
+        .bind(user_id)
+        .bind(MFA_FAILURE_WINDOW_MINUTES)
+        .fetch_optional(pool)
+        .await
+        .map_err(|_| AppError::Internal)?;
+    match row {
+        Some((failures, expired, retry_secs))
+            if !expired && failures >= MAX_MFA_FAILURES =>
+        {
+            Ok(Some(retry_secs.max(1) as u64))
+        }
+        _ => Ok(None),
+    }
+}
+
+async fn reset_mfa_failure_budget(
+    conn: &mut sqlx::PgConnection,
+    user_id: Uuid,
+) -> Result<(), AppError> {
+    sqlx::query(DELETE_MFA_BUDGET_SQL)
+        .bind(user_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(|_| AppError::Internal)?;
+    Ok(())
 }
 
 fn no_store_headers() -> HeaderMap {
@@ -263,6 +360,7 @@ pub async fn enable_handler(
 /// generic 401; a missing/invalid key answers 503.
 pub async fn disable_handler(
     State(state): State<AppState>,
+    peer: PeerAddr,
     headers: HeaderMap,
     Json(body): Json<DisableMfaRequest>,
 ) -> Result<Json<MfaDisableResponse>, AppError> {
@@ -276,12 +374,12 @@ pub async fn disable_handler(
             "password and code are required".into(),
         ));
     }
-    let password_hash: Option<String> = sqlx::query_scalar(USER_PASSWORD_SQL)
+    let password_row: Option<(String, String)> = sqlx::query_as(USER_PASSWORD_SQL)
         .bind(user_id)
         .fetch_optional(&state.pool)
         .await
         .map_err(|_| AppError::Internal)?;
-    let Some(password_hash) = password_hash else {
+    let Some((password_hash, account)) = password_row else {
         return Err(AppError::Auth);
     };
     let row: Option<(String, bool, Option<i64>)> = sqlx::query_as(PENDING_SECRET_SQL)
@@ -296,9 +394,69 @@ pub async fn disable_handler(
         return Err(AppError::Conflict("MFA is not enabled".into()));
     }
     let key = require_mfa_key()?;
-    let verified =
-        crate::auth::password::verify_password_blocking(body.password, password_hash).await;
+
+    // Round 11 (F-ead8ffbf87): the MFA failure budget gates disable before
+    // Argon2, then the password verification runs through the same per-IP,
+    // per-account, process-wide Argon2 admission limiter as login.
+    if let Some(retry) = mfa_failure_retry_after(&state.pool, user_id).await? {
+        security_events::persist_mfa_failure(&state.pool, user_id, Some(retry)).await;
+        return Err(AppError::RateLimited(retry));
+    }
+    let ip = rate_limit_key(
+        peer.0,
+        &headers,
+        state.rate_limiter.trusted_proxies(),
+        state.rate_limiter.client_ip_header(),
+    );
+    let admission = match state.rate_limiter.try_admit_login_owned(ip, &account) {
+        Ok(admission) => admission,
+        Err(throttle) => {
+            let secs = throttle.retry_after.as_secs().max(1);
+            security_events::persist_login_throttled(
+                &state.pool,
+                &account,
+                ip,
+                throttle.scope,
+                secs,
+            )
+            .await;
+            return Err(AppError::RateLimited(secs));
+        }
+    };
+    // Atomically reserve one budget slot before the blocking verification so
+    // concurrent disable requests cannot exceed the failure budget. On refusal
+    // release the login slot without charging a password failure.
+    let mut budget_tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(|_| AppError::Internal)?;
+    match reserve_mfa_attempt(&mut budget_tx, user_id).await? {
+        MfaBudgetAdmission::Allowed => {
+            budget_tx.commit().await.map_err(|_| AppError::Internal)?;
+        }
+        MfaBudgetAdmission::Exhausted(retry) => {
+            let _ = budget_tx.rollback().await;
+            drop(admission);
+            security_events::persist_mfa_failure(&state.pool, user_id, Some(retry)).await;
+            return Err(AppError::RateLimited(retry));
+        }
+    }
+    let verified = verify_password_blocking_then(
+        body.password,
+        password_hash,
+        move |verified| {
+            if verified {
+                admission.success();
+            } else {
+                admission.failure();
+            }
+        },
+    )
+    .await;
     if !verified {
+        // The reservation above already counted this failed attempt.
+        security_events::persist_mfa_failure(&state.pool, user_id, None).await;
         return Err(AppError::Auth);
     }
     let code = body.code.trim();
@@ -308,6 +466,7 @@ pub async fn disable_handler(
         let Some(_matched_step) =
             verify_totp_code(&secret, code, Utc::now().timestamp(), last_used_step)
         else {
+            security_events::persist_mfa_failure(&state.pool, user_id, None).await;
             return Err(AppError::Auth);
         };
     }
@@ -316,6 +475,17 @@ pub async fn disable_handler(
         .begin()
         .await
         .map_err(|_| AppError::Internal)?;
+    // Lock user_mfa before touching mfa_recovery_codes or the failure budget,
+    // matching the MFA login lock order (user_mfa -> mfa_failure_budgets).
+    let locked_mfa: Option<Uuid> = sqlx::query_scalar(LOCK_MFA_ROW_SQL)
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| AppError::Internal)?;
+    if locked_mfa.is_none() {
+        let _ = tx.rollback().await;
+        return Err(AppError::Conflict("MFA is not enabled".into()));
+    }
     if !is_totp {
         let hash = hash_recovery_code(code);
         let consumed: Option<Uuid> = sqlx::query_scalar(CONSUME_RECOVERY_SQL)
@@ -325,6 +495,8 @@ pub async fn disable_handler(
             .await
             .map_err(|_| AppError::Internal)?;
         if consumed.is_none() {
+            let _ = tx.rollback().await;
+            security_events::persist_mfa_failure(&state.pool, user_id, None).await;
             return Err(AppError::Auth);
         }
     }
@@ -338,6 +510,7 @@ pub async fn disable_handler(
         .execute(&mut *tx)
         .await
         .map_err(|_| AppError::Internal)?;
+    reset_mfa_failure_budget(&mut tx, user_id).await?;
     tx.commit().await.map_err(|_| AppError::Internal)?;
     security_events::persist_mfa_disabled(&state.pool, user_id).await;
     Ok(Json(MfaDisableResponse { disabled: true }))
@@ -395,13 +568,8 @@ pub async fn login_handler(
     if !not_expired || !unconsumed || attempts >= MAX_MFA_ATTEMPTS {
         return Err(AppError::Auth);
     }
-    sqlx::query(INCREMENT_ATTEMPTS_SQL)
-        .bind(challenge_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|_| AppError::Internal)?;
     let user: Option<(String, bool)> =
-        sqlx::query_as("SELECT email, is_active FROM users WHERE id = $1")
+        sqlx::query_as("SELECT lower(email::citext)::text, is_active FROM users WHERE id = $1")
             .bind(user_id)
             .fetch_optional(&mut *tx)
             .await
@@ -412,6 +580,9 @@ pub async fn login_handler(
     if !is_active {
         return Err(AppError::Auth);
     }
+    // Lock user_mfa BEFORE reserving the failure budget (JD-A-002 / JD-B-004):
+    // disable locks user_mfa then the budget row, so the same order here
+    // prevents a concurrent login/disable ABBA deadlock.
     let mfa_row: Option<(String, bool, Option<i64>)> = sqlx::query_as(MFA_FOR_UPDATE_SQL)
         .bind(user_id)
         .fetch_optional(&mut *tx)
@@ -423,14 +594,33 @@ pub async fn login_handler(
     if !enabled {
         return Err(AppError::Auth);
     }
+    // Round 11 (F-e097d90a19/F-f890428cb2): reserve one attempt against the
+    // durable per-user second-factor failure budget before any TOTP/recovery
+    // check. The row lock serializes concurrent fresh challenges; a successful
+    // verification resets/deletes the budget below, while failed attempts keep
+    // the reserved count.
+    match reserve_mfa_attempt(&mut tx, user_id).await? {
+        MfaBudgetAdmission::Allowed => {}
+        MfaBudgetAdmission::Exhausted(retry) => {
+            let _ = tx.rollback().await;
+            security_events::persist_mfa_failure(&state.pool, user_id, Some(retry)).await;
+            return Err(AppError::RateLimited(retry));
+        }
+    }
+    sqlx::query(INCREMENT_ATTEMPTS_SQL)
+        .bind(challenge_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| AppError::Internal)?;
     let code = raw_code.trim();
     if is_six_digit_code(code) {
         let secret = decrypt_secret(&key, &ciphertext, &user_id).map_err(|_| AppError::Internal)?;
         let Some(matched_step) =
             verify_totp_code(&secret, code, Utc::now().timestamp(), last_used_step)
         else {
-            // Persist the attempt increment before answering the generic 401.
+            // Persist the attempt + failure-budget count before the generic 401.
             tx.commit().await.map_err(|_| AppError::Internal)?;
+            security_events::persist_mfa_failure(&state.pool, user_id, None).await;
             return Err(AppError::Auth);
         };
         let updated: Option<Uuid> = sqlx::query_scalar(UPDATE_LAST_STEP_SQL)
@@ -441,6 +631,7 @@ pub async fn login_handler(
             .map_err(|_| AppError::Internal)?;
         if updated.is_none() {
             tx.commit().await.map_err(|_| AppError::Internal)?;
+            security_events::persist_mfa_failure(&state.pool, user_id, None).await;
             return Err(AppError::Auth);
         }
     } else {
@@ -453,6 +644,7 @@ pub async fn login_handler(
             .map_err(|_| AppError::Internal)?;
         if consumed.is_none() {
             tx.commit().await.map_err(|_| AppError::Internal)?;
+            security_events::persist_mfa_failure(&state.pool, user_id, None).await;
             return Err(AppError::Auth);
         }
     }
@@ -463,8 +655,11 @@ pub async fn login_handler(
         .map_err(|_| AppError::Internal)?;
     if consumed.is_none() {
         tx.commit().await.map_err(|_| AppError::Internal)?;
+        security_events::persist_mfa_failure(&state.pool, user_id, None).await;
         return Err(AppError::Auth);
     }
+    // A successful second factor clears the failure budget.
+    reset_mfa_failure_budget(&mut tx, user_id).await?;
     tx.commit().await.map_err(|_| AppError::Internal)?;
     issue_session_response(
         &state,
@@ -1294,6 +1489,7 @@ mod tests {
         // Wrong password -> generic 401 and rows untouched.
         let err = disable_handler(
             State(state.clone()),
+            PeerAddr(None),
             headers.clone(),
             Json(DisableMfaRequest {
                 password: "wrong password".into(),
@@ -1310,6 +1506,7 @@ mod tests {
         let bad_code = bad_numeric_code(&secret);
         let err = disable_handler(
             State(state.clone()),
+            PeerAddr(None),
             headers.clone(),
             Json(DisableMfaRequest {
                 password: password.clone(),
@@ -1332,6 +1529,7 @@ mod tests {
         // Correct password + next-step TOTP code clears both tables.
         let Json(disabled) = disable_handler(
             State(state.clone()),
+            PeerAddr(None),
             headers.clone(),
             Json(DisableMfaRequest {
                 password,
@@ -1397,6 +1595,7 @@ mod tests {
         let input = recovery_codes[0].replace('-', "").to_lowercase();
         let Json(disabled) = disable_handler(
             State(state.clone()),
+            PeerAddr(None),
             headers.clone(),
             Json(DisableMfaRequest {
                 password,
@@ -1544,5 +1743,861 @@ mod tests {
 
         cleanup(&pool, enrolled_id, &enrolled_email).await;
         cleanup(&pool, fresh_id, &fresh_email).await;
+    }
+
+    // -- Round 11: cross-challenge MFA failure budget, challenge cap, disable limits --
+
+    #[tokio::test]
+    async fn mfa_second_factor_failure_budget_spans_challenges_and_survives_password_db() {
+        let _guard = mfa_env_test_lock();
+        let _env = MfaKeyEnv::set(Some(TEST_KEY_HEX));
+        let Some(pool) = test_pool() else {
+            eprintln!(
+                "SKIP mfa_second_factor_failure_budget_spans_challenges_and_survives_password_db: no DATABASE_URL"
+            );
+            return;
+        };
+        let state = test_state(&pool);
+        let (user_id, email, password) = seed_user(&pool, "mfa-budget").await;
+        let raw_session = seed_session(&pool, user_id).await;
+        let headers = session_headers(&raw_session);
+        let (secret, _recovery, _matched_step) = enroll_mfa(&state, &headers).await;
+        sqlx::query("DELETE FROM sessions WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .expect("clear management session");
+        let bad_code = bad_numeric_code(&secret);
+
+        // Two failures on challenge 1.
+        let (_, Json(challenge1)) = password_login_handler(
+            State(state.clone()),
+            PeerAddr(None),
+            HeaderMap::new(),
+            Json(LoginRequest {
+                email: email.clone(),
+                password: password.clone(),
+                remember_me: false,
+            }),
+        )
+        .await
+        .expect("password step 1");
+        let token1 = challenge1.challenge_token.expect("challenge 1 token");
+        for _ in 0..2 {
+            let err = login_handler(
+                State(state.clone()),
+                PeerAddr(None),
+                HeaderMap::new(),
+                Json(LoginMfaRequest {
+                    challenge_token: Some(token1.clone()),
+                    code: Some(bad_code.clone()),
+                }),
+            )
+            .await
+            .expect_err("wrong code must fail");
+            assert_auth_error(err);
+        }
+
+        // A fresh challenge from a correct password must NOT reset the budget.
+        let (_, Json(challenge2)) = password_login_handler(
+            State(state.clone()),
+            PeerAddr(None),
+            HeaderMap::new(),
+            Json(LoginRequest {
+                email: email.clone(),
+                password: password.clone(),
+                remember_me: false,
+            }),
+        )
+        .await
+        .expect("password step 2");
+        let token2 = challenge2.challenge_token.expect("challenge 2 token");
+        for _ in 0..3 {
+            let err = login_handler(
+                State(state.clone()),
+                PeerAddr(None),
+                HeaderMap::new(),
+                Json(LoginMfaRequest {
+                    challenge_token: Some(token2.clone()),
+                    code: Some(bad_code.clone()),
+                }),
+            )
+            .await
+            .expect_err("wrong code must fail");
+            assert_auth_error(err);
+        }
+
+        // The budget is now exhausted across both challenges: even a fresh
+        // challenge with a valid code must be throttled before verification.
+        let (_, Json(challenge3)) = password_login_handler(
+            State(state.clone()),
+            PeerAddr(None),
+            HeaderMap::new(),
+            Json(LoginRequest {
+                email: email.clone(),
+                password: password.clone(),
+                remember_me: false,
+            }),
+        )
+        .await
+        .expect("password step 3");
+        let token3 = challenge3.challenge_token.expect("challenge 3 token");
+        let err = login_handler(
+            State(state.clone()),
+            PeerAddr(None),
+            HeaderMap::new(),
+            Json(LoginMfaRequest {
+                challenge_token: Some(token3.clone()),
+                code: Some("123456".into()),
+            }),
+        )
+        .await
+        .expect_err("an exhausted second-factor budget must reject further verification");
+        let (status_code, body) = error_parts(err).await;
+        assert_eq!(status_code, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(body["error"]["code"], "RATE_LIMITED");
+        assert_eq!(body["error"]["message"], "Too many requests");
+
+        let sessions: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM sessions WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_one(&pool)
+                .await
+                .expect("count sessions");
+        assert_eq!(sessions, 0, "throttled MFA must never create a session");
+
+        type Row = (String, Option<Uuid>, bool, serde_json::Value);
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT event, user_id, success, detail FROM security_events \
+             WHERE user_id = $1 AND event = 'mfa.failure' ORDER BY id ASC",
+        )
+        .bind(user_id)
+        .fetch_all(&pool)
+        .await
+        .expect("read mfa.failure rows");
+        let failed_rows = rows
+            .iter()
+            .filter(|(_, _, _, detail)| detail.get("throttled").is_none())
+            .count();
+        let throttled_rows = rows
+            .iter()
+            .filter(|(_, _, _, detail)| detail.get("throttled") == Some(&serde_json::json!(true)))
+            .count();
+        assert_eq!(failed_rows, 5, "five failed factor checks must be persisted");
+        assert_eq!(throttled_rows, 1, "one throttled refusal must be persisted");
+        for (event, row_user, success, _) in &rows {
+            assert_eq!(event, "mfa.failure");
+            assert_eq!(*row_user, Some(user_id));
+            assert!(!*success);
+        }
+        let rendered = format!("{rows:?}");
+        for forbidden in [bad_code.as_str(), token3.as_str(), token1.as_str()] {
+            assert!(
+                !rendered.contains(forbidden),
+                "mfa.failure leaked {forbidden:?}: {rendered}"
+            );
+        }
+
+        cleanup(&pool, user_id, &email).await;
+    }
+
+    #[tokio::test]
+    async fn mfa_successful_verification_resets_second_factor_budget_db() {
+        let _guard = mfa_env_test_lock();
+        let _env = MfaKeyEnv::set(Some(TEST_KEY_HEX));
+        let Some(pool) = test_pool() else {
+            eprintln!(
+                "SKIP mfa_successful_verification_resets_second_factor_budget_db: no DATABASE_URL"
+            );
+            return;
+        };
+        let state = test_state(&pool);
+        let (user_id, email, password) = seed_user(&pool, "mfa-reset").await;
+        let raw_session = seed_session(&pool, user_id).await;
+        let headers = session_headers(&raw_session);
+        let (secret, _recovery, matched_step) = enroll_mfa(&state, &headers).await;
+        sqlx::query("DELETE FROM sessions WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .expect("clear management session");
+        let bad_code = bad_numeric_code(&secret);
+
+        let (_, Json(challenge1)) = password_login_handler(
+            State(state.clone()),
+            PeerAddr(None),
+            HeaderMap::new(),
+            Json(LoginRequest {
+                email: email.clone(),
+                password: password.clone(),
+                remember_me: false,
+            }),
+        )
+        .await
+        .expect("password step 1");
+        let token1 = challenge1.challenge_token.expect("challenge 1 token");
+        for _ in 0..2 {
+            let err = login_handler(
+                State(state.clone()),
+                PeerAddr(None),
+                HeaderMap::new(),
+                Json(LoginMfaRequest {
+                    challenge_token: Some(token1.clone()),
+                    code: Some(bad_code.clone()),
+                }),
+            )
+            .await
+            .expect_err("wrong code must fail");
+            assert_auth_error(err);
+        }
+
+        // A valid second factor resets the failure budget.
+        let _ = login_handler(
+            State(state.clone()),
+            PeerAddr(None),
+            HeaderMap::new(),
+            Json(LoginMfaRequest {
+                challenge_token: Some(token1.clone()),
+                code: Some(code_for_next_step(&secret, matched_step)),
+            }),
+        )
+        .await
+        .expect("valid second factor must log in");
+        sqlx::query("DELETE FROM sessions WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .expect("clear completed session");
+
+        let (_, Json(challenge2)) = password_login_handler(
+            State(state.clone()),
+            PeerAddr(None),
+            HeaderMap::new(),
+            Json(LoginRequest {
+                email: email.clone(),
+                password: password.clone(),
+                remember_me: false,
+            }),
+        )
+        .await
+        .expect("password step 2");
+        let token2 = challenge2.challenge_token.expect("challenge 2 token");
+        // After the reset, four new failures are still admitted (the old two
+        // failures plus these four would have exceeded the budget).
+        for attempt in 0..4 {
+            let err = login_handler(
+                State(state.clone()),
+                PeerAddr(None),
+                HeaderMap::new(),
+                Json(LoginMfaRequest {
+                    challenge_token: Some(token2.clone()),
+                    code: Some(bad_code.clone()),
+                }),
+            )
+            .await
+            .expect_err("wrong code after reset must fail with 401, not 429");
+            assert!(
+                matches!(err, AppError::Auth),
+                "attempt {attempt} after reset must be a generic 401, got {err:?}"
+            );
+        }
+
+        cleanup(&pool, user_id, &email).await;
+    }
+
+    #[tokio::test]
+    async fn mfa_challenge_issuance_is_capped_and_prunes_old_rows_db() {
+        let _guard = mfa_env_test_lock();
+        let _env = MfaKeyEnv::set(Some(TEST_KEY_HEX));
+        let Some(pool) = test_pool() else {
+            eprintln!(
+                "SKIP mfa_challenge_issuance_is_capped_and_prunes_old_rows_db: no DATABASE_URL"
+            );
+            return;
+        };
+        let state = test_state(&pool);
+        let (user_id, email, password) = seed_user(&pool, "mfa-cap").await;
+        let raw_session = seed_session(&pool, user_id).await;
+        let headers = session_headers(&raw_session);
+        let (_secret, _recovery, _step) = enroll_mfa(&state, &headers).await;
+        sqlx::query("DELETE FROM sessions WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .expect("clear management session");
+
+        let mut issued = 0usize;
+        let mut capped = false;
+        for attempt in 0..20 {
+            let res = password_login_handler(
+                State(state.clone()),
+                PeerAddr(None),
+                HeaderMap::new(),
+                Json(LoginRequest {
+                    email: email.clone(),
+                    password: password.clone(),
+                    remember_me: false,
+                }),
+            )
+            .await;
+            match res {
+                Ok(_) => issued += 1,
+                Err(AppError::RateLimited(secs)) => {
+                    assert!(secs >= 1, "capped issuance must return a retry hint");
+                    capped = true;
+                    break;
+                }
+                Err(other) => panic!("attempt {attempt}: unexpected error {other:?}"),
+            }
+        }
+        assert!(capped, "fresh MFA challenge issuance must be capped");
+        assert!(
+            (1..=10).contains(&issued),
+            "the challenge cap must allow a bounded number per window, got {issued}"
+        );
+        let stored: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM mfa_challenges WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_one(&pool)
+                .await
+                .expect("count stored challenges");
+        assert_eq!(
+            stored, issued as i64,
+            "the cap must reject issuance without inserting another row"
+        );
+
+        // Old rows are pruned during issuance (even when the cap refuses).
+        let old_token_hash = tokens::hash_token(&tokens::generate_token());
+        sqlx::query(
+            "INSERT INTO mfa_challenges (user_id, token_hash, remember_me, expires_at, created_at) \
+             VALUES ($1, $2, false, now() - interval '1 hour', now() - interval '16 minutes')",
+        )
+        .bind(user_id)
+        .bind(&old_token_hash)
+        .execute(&pool)
+        .await
+        .expect("seed old challenge row");
+        let res = password_login_handler(
+            State(state.clone()),
+            PeerAddr(None),
+            HeaderMap::new(),
+            Json(LoginRequest {
+                email: email.clone(),
+                password: password.clone(),
+                remember_me: false,
+            }),
+        )
+        .await;
+        assert!(
+            matches!(res, Err(AppError::RateLimited(_))),
+            "still capped after old row seed, got {res:?}"
+        );
+        let old_exists: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM mfa_challenges WHERE token_hash = $1",
+        )
+        .bind(&old_token_hash)
+        .fetch_one(&pool)
+        .await
+        .expect("check old challenge row");
+        assert_eq!(old_exists, 0, "old mfa_challenges rows must be pruned");
+
+        cleanup(&pool, user_id, &email).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn mfa_concurrent_failures_cannot_exceed_the_failure_budget_db() {
+        let _guard = mfa_env_test_lock();
+        let _env = MfaKeyEnv::set(Some(TEST_KEY_HEX));
+        let Some(pool) = test_pool() else {
+            eprintln!(
+                "SKIP mfa_concurrent_failures_cannot_exceed_the_failure_budget_db: no DATABASE_URL"
+            );
+            return;
+        };
+        let state = test_state(&pool);
+        let (user_id, email, password) = seed_user(&pool, "mfa-race").await;
+        let raw_session = seed_session(&pool, user_id).await;
+        let headers = session_headers(&raw_session);
+        let (secret, _recovery, _matched_step) = enroll_mfa(&state, &headers).await;
+        sqlx::query("DELETE FROM sessions WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .expect("clear management session");
+        let bad_code = bad_numeric_code(&secret);
+        let mut tokens = Vec::new();
+        for _ in 0..6 {
+            let (_, Json(challenge)) = password_login_handler(
+                State(state.clone()),
+                PeerAddr(None),
+                HeaderMap::new(),
+                Json(LoginRequest {
+                    email: email.clone(),
+                    password: password.clone(),
+                    remember_me: false,
+                }),
+            )
+            .await
+            .expect("mint challenge");
+            tokens.push(challenge.challenge_token.expect("challenge token"));
+        }
+
+        let mut handles = Vec::new();
+        for token in tokens {
+            let state = state.clone();
+            let bad_code = bad_code.clone();
+            handles.push(tokio::spawn(async move {
+                login_handler(
+                    State(state),
+                    PeerAddr(None),
+                    HeaderMap::new(),
+                    Json(LoginMfaRequest {
+                        challenge_token: Some(token),
+                        code: Some(bad_code),
+                    }),
+                )
+                .await
+            }));
+        }
+        let mut auth_failures = 0usize;
+        let mut throttled = 0usize;
+        for handle in handles {
+            let result = handle.await.expect("task joins");
+            match result {
+                Err(AppError::Auth) => auth_failures += 1,
+                Err(AppError::RateLimited(_)) => throttled += 1,
+                other => panic!("unexpected concurrent MFA result: {other:?}"),
+            }
+        }
+        assert_eq!(
+            auth_failures, 5,
+            "the budget must admit exactly five failed factor checks"
+        );
+        assert_eq!(
+            throttled, 1,
+            "the sixth concurrent attempt must be throttled"
+        );
+
+        cleanup(&pool, user_id, &email).await;
+    }
+
+    #[tokio::test]
+    async fn mfa_disable_failures_share_the_budget_and_persist_redacted_events_db() {
+        let _guard = mfa_env_test_lock();
+        let _env = MfaKeyEnv::set(Some(TEST_KEY_HEX));
+        let Some(pool) = test_pool() else {
+            eprintln!(
+                "SKIP mfa_disable_failures_share_the_budget_and_persist_redacted_events_db: no DATABASE_URL"
+            );
+            return;
+        };
+        let state = test_state(&pool);
+        let (user_id, email, password) = seed_user(&pool, "disable-budget").await;
+        let raw_session = seed_session(&pool, user_id).await;
+        let headers = session_headers(&raw_session);
+        let (secret, _recovery, matched_step) = enroll_mfa(&state, &headers).await;
+        let bad_code = bad_numeric_code(&secret);
+
+        for _ in 0..2 {
+            let err = disable_handler(
+                State(state.clone()),
+                PeerAddr(None),
+                headers.clone(),
+                Json(DisableMfaRequest {
+                    password: "wrong-password".into(),
+                    code: bad_code.clone(),
+                }),
+            )
+            .await
+            .expect_err("wrong password must fail");
+            assert_auth_error(err);
+        }
+        for _ in 0..3 {
+            let err = disable_handler(
+                State(state.clone()),
+                PeerAddr(None),
+                headers.clone(),
+                Json(DisableMfaRequest {
+                    password: password.clone(),
+                    code: bad_code.clone(),
+                }),
+            )
+            .await
+            .expect_err("wrong code must fail");
+            assert_auth_error(err);
+        }
+        let valid_code = code_for_next_step(&secret, matched_step);
+        let err = disable_handler(
+            State(state.clone()),
+            PeerAddr(None),
+            headers.clone(),
+            Json(DisableMfaRequest {
+                password: password.clone(),
+                code: valid_code.clone(),
+            }),
+        )
+        .await
+        .expect_err("the exhausted budget must reject disable attempts");
+        let (status_code, body) = error_parts(err).await;
+        assert_eq!(status_code, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(body["error"]["code"], "RATE_LIMITED");
+        assert_eq!(body["error"]["message"], "Too many requests");
+
+        let mfa_still_present: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM user_mfa WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_one(&pool)
+                .await
+                .expect("count user_mfa");
+        assert_eq!(mfa_still_present, 1, "throttled disable must not remove MFA");
+
+        type Row = (String, Option<Uuid>, bool, serde_json::Value);
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT event, user_id, success, detail FROM security_events \
+             WHERE user_id = $1 AND event = 'mfa.failure' ORDER BY id ASC",
+        )
+        .bind(user_id)
+        .fetch_all(&pool)
+        .await
+        .expect("read mfa.failure rows");
+        let failed_rows = rows
+            .iter()
+            .filter(|(_, _, _, detail)| detail.get("throttled").is_none())
+            .count();
+        let throttled_rows = rows
+            .iter()
+            .filter(|(_, _, _, detail)| detail.get("throttled") == Some(&serde_json::json!(true)))
+            .count();
+        assert_eq!(failed_rows, 5, "failed password and code checks must persist");
+        assert_eq!(throttled_rows, 1, "one throttled refusal must persist");
+        let rendered = format!("{rows:?}");
+        for forbidden in [
+            "wrong-password",
+            password.as_str(),
+            bad_code.as_str(),
+            valid_code.as_str(),
+        ] {
+            assert!(
+                !rendered.contains(forbidden),
+                "mfa.failure leaked {forbidden:?}: {rendered}"
+            );
+        }
+
+        cleanup(&pool, user_id, &email).await;
+    }
+
+    #[tokio::test]
+    async fn mfa_successful_logins_do_not_consume_challenge_issuance_budget_db() {
+        let _guard = mfa_env_test_lock();
+        let _env = MfaKeyEnv::set(Some(TEST_KEY_HEX));
+        let Some(pool) = test_pool() else {
+            eprintln!(
+                "SKIP mfa_successful_logins_do_not_consume_challenge_issuance_budget_db: no DATABASE_URL"
+            );
+            return;
+        };
+        let state = test_state(&pool);
+        let (user_id, email, password) = seed_user(&pool, "mfa-challenge-consumed").await;
+        let raw_session = seed_session(&pool, user_id).await;
+        let headers = session_headers(&raw_session);
+        let (secret, recovery_codes, matched_step) = enroll_mfa(&state, &headers).await;
+        sqlx::query("DELETE FROM sessions WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .expect("clear management session");
+        assert_eq!(recovery_codes.len(), 10, "ten recovery codes are issued");
+
+        // Ten successful recovery-code logins plus one TOTP login: every one
+        // consumes its challenge. Consumed challenges must not count against
+        // the fresh-challenge cap.
+        for (index, recovery_code) in recovery_codes.iter().enumerate() {
+            let (_, Json(challenge)) = password_login_handler(
+                State(state.clone()),
+                PeerAddr(None),
+                HeaderMap::new(),
+                Json(LoginRequest {
+                    email: email.clone(),
+                    password: password.clone(),
+                    remember_me: false,
+                }),
+            )
+            .await
+            .unwrap_or_else(|err| {
+                panic!("password step {index} after successful logins must not be capped: {err:?}")
+            });
+            let token = challenge.challenge_token.expect("challenge token");
+            let _ = login_handler(
+                State(state.clone()),
+                PeerAddr(None),
+                HeaderMap::new(),
+                Json(LoginMfaRequest {
+                    challenge_token: Some(token),
+                    code: Some(recovery_code.clone()),
+                }),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("recovery login {index} must succeed: {err:?}"));
+        }
+        let (_, Json(challenge)) = password_login_handler(
+            State(state.clone()),
+            PeerAddr(None),
+            HeaderMap::new(),
+            Json(LoginRequest {
+                email: email.clone(),
+                password: password.clone(),
+                remember_me: false,
+            }),
+        )
+        .await
+        .expect("the eleventh password step must not be capped by consumed challenges");
+        let token = challenge.challenge_token.expect("challenge token");
+        let _ = login_handler(
+            State(state.clone()),
+            PeerAddr(None),
+            HeaderMap::new(),
+            Json(LoginMfaRequest {
+                challenge_token: Some(token),
+                code: Some(code_for_next_step(&secret, matched_step)),
+            }),
+        )
+        .await
+        .expect("eleventh successful MFA login must succeed");
+
+        let sessions: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM sessions WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_one(&pool)
+                .await
+                .expect("count sessions");
+        assert_eq!(sessions, 11, "all eleven MFA logins must create sessions");
+        let consumed: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM mfa_challenges WHERE user_id = $1 AND consumed_at IS NOT NULL",
+        )
+        .bind(user_id)
+        .fetch_one(&pool)
+        .await
+        .expect("count consumed challenges");
+        assert_eq!(consumed, 11, "all eleven challenges must be consumed");
+        cleanup(&pool, user_id, &email).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn mfa_login_locks_user_mfa_before_failure_budget_db() {
+        let _guard = mfa_env_test_lock();
+        let _env = MfaKeyEnv::set(Some(TEST_KEY_HEX));
+        let Some(pool) = test_pool() else {
+            eprintln!(
+                "SKIP mfa_login_locks_user_mfa_before_failure_budget_db: no DATABASE_URL"
+            );
+            return;
+        };
+        let state = test_state(&pool);
+        let (user_id, email, password) = seed_user(&pool, "mfa-lock-order").await;
+        let raw_session = seed_session(&pool, user_id).await;
+        let headers = session_headers(&raw_session);
+        let (secret, _recovery, _matched_step) = enroll_mfa(&state, &headers).await;
+        sqlx::query("DELETE FROM sessions WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .expect("clear management session");
+        let bad_code = bad_numeric_code(&secret);
+        let (_, Json(challenge)) = password_login_handler(
+            State(state.clone()),
+            PeerAddr(None),
+            HeaderMap::new(),
+            Json(LoginRequest {
+                email: email.clone(),
+                password,
+                remember_me: false,
+            }),
+        )
+        .await
+        .expect("password step must issue a challenge");
+        let token = challenge.challenge_token.expect("challenge token");
+
+        sqlx::query("INSERT INTO mfa_failure_budgets (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .expect("seed committed budget row");
+        let mut blocker = pool.begin().await.expect("begin blocker tx");
+        let locked: Option<Uuid> = sqlx::query_scalar(
+            "SELECT user_id FROM user_mfa WHERE user_id = $1 FOR UPDATE",
+        )
+        .bind(user_id)
+        .fetch_optional(&mut *blocker)
+        .await
+        .expect("lock user_mfa in blocker");
+        assert!(locked.is_some(), "enrolled user must have a user_mfa row");
+
+        let login_state = state.clone();
+        let handle = tokio::spawn(async move {
+            login_handler(
+                State(login_state),
+                PeerAddr(None),
+                HeaderMap::new(),
+                Json(LoginMfaRequest {
+                    challenge_token: Some(token),
+                    code: Some(bad_code),
+                }),
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        // With the user_mfa row held, MFA login must be waiting on it before
+        // touching the budget row, so NOWAIT on the budget row succeeds.
+        let probe = sqlx::query_scalar::<_, Uuid>(
+            "SELECT user_id FROM mfa_failure_budgets WHERE user_id = $1 FOR UPDATE NOWAIT",
+        )
+        .bind(user_id)
+        .fetch_optional(&pool)
+        .await;
+        blocker.rollback().await.expect("release blocker tx");
+        let login_result = handle.await.expect("login task joins");
+        assert!(
+            probe.is_ok(),
+            "MFA login locked mfa_failure_budgets before user_mfa: {:?}",
+            probe.err()
+        );
+        assert_auth_error(login_result.expect_err("wrong code must fail"));
+        cleanup(&pool, user_id, &email).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reserve_mfa_attempt_is_race_safe_against_concurrent_budget_reset_db() {
+        let Some(pool) = test_pool() else {
+            eprintln!(
+                "SKIP reserve_mfa_attempt_is_race_safe_against_concurrent_budget_reset_db: no DATABASE_URL"
+            );
+            return;
+        };
+        let (user_id, email, _password) = seed_user(&pool, "mfa-budget-race").await;
+        let reset_pool = pool.clone();
+        let resetter = tokio::spawn(async move {
+            for _ in 0..150 {
+                let mut tx = reset_pool.begin().await.expect("begin reset tx");
+                sqlx::query("DELETE FROM mfa_failure_budgets WHERE user_id = $1")
+                    .bind(user_id)
+                    .execute(&mut *tx)
+                    .await
+                    .expect("delete budget row");
+                tx.commit().await.expect("commit reset tx");
+            }
+        });
+        let mut failures = Vec::new();
+        for _ in 0..150 {
+            let mut tx = pool.begin().await.expect("begin reserve tx");
+            match reserve_mfa_attempt(&mut tx, user_id).await {
+                Ok(_) => tx.commit().await.expect("commit reserve tx"),
+                Err(err) => {
+                    let _ = tx.rollback().await;
+                    failures.push(err);
+                }
+            }
+        }
+        resetter.await.expect("resetter task joins");
+        assert!(
+            failures.is_empty(),
+            "concurrent budget delete must never surface RowNotFound/500: {failures:?}"
+        );
+        cleanup(&pool, user_id, &email).await;
+    }
+
+    #[tokio::test]
+    async fn mfa_disable_routes_password_through_login_admission_limiter_db() {
+        let _guard = mfa_env_test_lock();
+        let _env = MfaKeyEnv::set(Some(TEST_KEY_HEX));
+        let Some(pool) = test_pool() else {
+            eprintln!(
+                "SKIP mfa_disable_routes_password_through_login_admission_limiter_db: no DATABASE_URL"
+            );
+            return;
+        };
+        let (user_id, email, password) = seed_user(&pool, "disable-limiter").await;
+        let raw_session = seed_session(&pool, user_id).await;
+        let headers = session_headers(&raw_session);
+        let limiter = Arc::new(LoginRateLimiter::with_trusted_proxies(Vec::new()));
+        let state = AppState {
+            pool: pool.clone(),
+            session_ttl_hours: configured_ttl_hours(),
+            rate_limiter: limiter.clone(),
+        };
+        let (secret, _recovery, matched_step) = enroll_mfa(&state, &headers).await;
+        let valid_code = code_for_next_step(&secret, matched_step);
+
+        // Spend the source IP budget: disable must refuse before Argon2.
+        let blocked_ip = "203.0.113.151";
+        for i in 0..10u8 {
+            limiter.record_failure(
+                crate::routes::login::LOCAL_PEER_FALLBACK,
+                &format!("blocker-{i}@example.com"),
+            );
+        }
+        for i in 0..10u8 {
+            limiter.record_failure(
+                blocked_ip.parse().unwrap(),
+                &format!("blocker-ip-{i}@example.com"),
+            );
+        }
+        crate::auth::password::reset_verify_count();
+        let blocked_peer: std::net::SocketAddr = "203.0.113.151:443".parse().expect("peer");
+        let err = disable_handler(
+            State(state.clone()),
+            PeerAddr(Some(blocked_peer)),
+            headers.clone(),
+            Json(DisableMfaRequest {
+                password: password.clone(),
+                code: valid_code.clone(),
+            }),
+        )
+        .await
+        .expect_err("a blocked source must be throttled");
+        assert!(matches!(err, AppError::RateLimited(_)));
+        assert_eq!(
+            crate::auth::password::verify_count(),
+            0,
+            "a throttled disable must not run Argon2"
+        );
+
+        // The process-wide Argon2 cap also gates disable.
+        let free_state = AppState {
+            pool: pool.clone(),
+            session_ttl_hours: configured_ttl_hours(),
+            rate_limiter: Arc::new(LoginRateLimiter::with_trusted_proxies(Vec::new())),
+        };
+        let free_limiter = Arc::clone(&free_state.rate_limiter);
+        let mut held = Vec::new();
+        for index in 0..LoginRateLimiter::max_concurrent_logins() {
+            held.push(
+                free_limiter
+                    .try_admit_login(
+                        crate::routes::login::LOCAL_PEER_FALLBACK,
+                        &format!("filler-{index}@example.com"),
+                    )
+                    .expect("filler admission"),
+            );
+        }
+        crate::auth::password::reset_verify_count();
+        let err = disable_handler(
+            State(free_state),
+            PeerAddr(None),
+            headers,
+            Json(DisableMfaRequest {
+                password,
+                code: valid_code,
+            }),
+        )
+        .await
+        .expect_err("a saturated Argon2 cap must refuse disable");
+        assert!(matches!(err, AppError::RateLimited(_)));
+        assert_eq!(
+            crate::auth::password::verify_count(),
+            0,
+            "a load-refused disable must not run Argon2"
+        );
+        drop(held);
+        cleanup(&pool, user_id, &email).await;
     }
 }

@@ -37,6 +37,8 @@
 //! - `tokens.revoked_all`: `user_id`, `revoked` (tokens closed);
 //! - `mfa.enabled`: `user_id`;
 //! - `mfa.disabled`: `user_id`;
+//! - `mfa.failure`: `user_id`, `throttled`, `retry_after_secs` (no code,
+//!   token or secret);
 //!
 //! Limitations (documented on purpose, not a complete audit solution):
 //!
@@ -164,6 +166,13 @@ pub enum SecurityEvent {
     MfaEnabled { user_id: Uuid },
     /// MFA was disabled after password + factor verification.
     MfaDisabled { user_id: Uuid },
+    /// A second-factor check or MFA-management verification failed, or was
+    /// refused by the MFA failure budget. The code/token/secret are never
+    /// part of this event; `retry_after_secs` is present only for a throttle.
+    MfaFailure {
+        user_id: Uuid,
+        retry_after_secs: Option<u64>,
+    },
 }
 
 /// Event names persisted in `security_events.event`.
@@ -177,6 +186,97 @@ pub(crate) const EVENT_TOKEN_REVOKED: &str = "token.revoked";
 pub(crate) const EVENT_TOKENS_REVOKED: &str = "tokens.revoked_all";
 pub(crate) const EVENT_MFA_ENABLED: &str = "mfa.enabled";
 pub(crate) const EVENT_MFA_DISABLED: &str = "mfa.disabled";
+pub(crate) const EVENT_MFA_FAILURE: &str = "mfa.failure";
+
+/// Coalescing window for attacker-driven throttled events: at most one
+/// persisted row per key inside this window while tracing still receives every
+/// occurrence. Keeps repeated already-throttled requests from growing the
+/// audit table without bound.
+const THROTTLE_PERSIST_COOLDOWN: std::time::Duration =
+    std::time::Duration::from_secs(15 * 60);
+/// Hard cap for the throttle-persist dedupe table, so distinct spoofed keys
+/// cannot grow process memory without bound either.
+const MAX_THROTTLE_PERSIST_KEYS: usize = 4096;
+
+/// Bounded dedupe table for throttled audit rows (round 11, JD-A-004 /
+/// JD-B-002 / JD-B-003). A claimed key is inserted before the INSERT so
+/// concurrent refusals coalesce; on a failed/timed-out persist the caller
+/// releases it so the cooldown does not outlive a failed audit write. At the
+/// hard cap the oldest key is evicted instead of suppressing every new key.
+#[derive(Debug)]
+struct ThrottlePersistDedupe {
+    seen: std::collections::HashMap<String, std::time::Instant>,
+    cap: usize,
+    cooldown: std::time::Duration,
+}
+
+impl ThrottlePersistDedupe {
+    fn new(cap: usize, cooldown: std::time::Duration) -> Self {
+        Self {
+            seen: std::collections::HashMap::new(),
+            cap,
+            cooldown,
+        }
+    }
+
+    fn claim(&mut self, key: &str, now: std::time::Instant) -> bool {
+        self.seen
+            .retain(|_, seen| now.duration_since(*seen) < self.cooldown);
+        if self.seen.contains_key(key) {
+            return false;
+        }
+        if self.seen.len() >= self.cap {
+            let Some(victim) = self
+                .seen
+                .iter()
+                .min_by_key(|(_, seen)| **seen)
+                .map(|(key, _)| key.clone())
+            else {
+                return false;
+            };
+            self.seen.remove(&victim);
+        }
+        self.seen.insert(key.to_string(), now);
+        true
+    }
+
+    fn release(&mut self, key: &str) {
+        self.seen.remove(key);
+    }
+}
+
+fn throttle_persist_dedupe() -> &'static std::sync::Mutex<ThrottlePersistDedupe> {
+    use std::sync::{Mutex, OnceLock};
+
+    static SEEN: OnceLock<Mutex<ThrottlePersistDedupe>> = OnceLock::new();
+    SEEN.get_or_init(|| {
+        Mutex::new(ThrottlePersistDedupe::new(
+            MAX_THROTTLE_PERSIST_KEYS,
+            THROTTLE_PERSIST_COOLDOWN,
+        ))
+    })
+}
+
+/// Claim the right to persist a throttled event for `key` in the current
+/// cooldown window. Returns `false` when this key already persisted recently,
+/// in which case the caller still emitted the tracing event but skips the
+/// INSERT. When the bounded table is full the oldest key is evicted so new
+/// audit events are not permanently suppressed.
+fn claim_throttle_persist(key: &str) -> bool {
+    let mut dedupe = throttle_persist_dedupe()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    dedupe.claim(key, std::time::Instant::now())
+}
+
+/// Release a claimed key after its audit persist failed or timed out, so a
+/// later retry after recovery can still persist the event.
+fn release_throttle_persist(key: &str) {
+    let mut dedupe = throttle_persist_dedupe()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    dedupe.release(key);
+}
 
 const INSERT_SECURITY_EVENT_SQL: &str = "INSERT INTO security_events (event, user_id, account_ref, ip, user_agent, success, detail) VALUES ($1,$2,$3,$4,$5,$6,$7)";
 /// Upper bound on the best-effort audit insert, so a sick/unreachable database
@@ -308,7 +408,14 @@ pub fn login_throttled(account: &str, ip: IpAddr, scope: ThrottleScope, retry_af
     ));
 }
 
-/// Emit `login.throttled` to tracing/the test sink and persist it (S5).
+/// Emit `login.throttled` to tracing/the test sink and persist it (S5),
+/// coalescing repeat refusals for the same source/scope inside the cooldown
+/// window so an already-throttled flood cannot insert a row per request
+/// (round 11, F-85881e1309 / JD-A-004 / JD-B-002 / JD-B-003). The key is
+/// source-IP-oriented so one source rotating e-mail addresses cannot fill the
+/// bounded dedupe table; the persisted event keeps the same redacted
+/// `account_ref` fields. A failed persist releases the claim for retry. The
+/// tracing event still fires every time.
 pub(crate) async fn persist_login_throttled(
     pool: &sqlx::PgPool,
     account: &str,
@@ -318,7 +425,13 @@ pub(crate) async fn persist_login_throttled(
 ) {
     let event = login_throttled_event(account, ip, scope, retry_after_secs);
     emit(event.clone());
-    persist(pool, &event).await;
+    let dedupe_key = format!("login.throttled:{}:{}", ip, scope.as_str());
+    if !claim_throttle_persist(&dedupe_key) {
+        return;
+    }
+    if !persist_event(pool, &event).await {
+        release_throttle_persist(&dedupe_key);
+    }
 }
 
 #[allow(dead_code)] // synchronous emitter kept for tests/tracing callers
@@ -410,6 +523,33 @@ pub(crate) async fn persist_mfa_disabled(pool: &sqlx::PgPool, user_id: Uuid) {
     persist(pool, &event).await;
 }
 
+/// Emit `mfa.failure` to tracing/the test sink and persist it (round 11).
+/// Failed factor checks are bounded by the per-user failure budget; throttled
+/// refusals are coalesced per user/cooldown so repeated rejected requests
+/// cannot insert unbounded rows. No code, token or secret is ever included.
+pub(crate) async fn persist_mfa_failure(
+    pool: &sqlx::PgPool,
+    user_id: Uuid,
+    retry_after_secs: Option<u64>,
+) {
+    let event = SecurityEvent::MfaFailure {
+        user_id,
+        retry_after_secs,
+    };
+    emit(event.clone());
+    if retry_after_secs.is_some() {
+        let dedupe_key = format!("mfa.failure.throttled:{user_id}");
+        if !claim_throttle_persist(&dedupe_key) {
+            return;
+        }
+        if !persist_event(pool, &event).await {
+            release_throttle_persist(&dedupe_key);
+        }
+    } else {
+        persist(pool, &event).await;
+    }
+}
+
 /// Persist one already-redacted event to `security_events` (S5).
 ///
 /// The mapping is total and fixed, so only the documented fields ever reach a
@@ -418,6 +558,13 @@ pub(crate) async fn persist_mfa_disabled(pool: &sqlx::PgPool, user_id: Uuid) {
 /// is logged at WARN on the `security` target and swallowed: an audit sink
 /// outage must never break the auth flow.
 pub(crate) async fn persist(pool: &sqlx::PgPool, event: &SecurityEvent) {
+    let _ = persist_event(pool, event).await;
+}
+
+/// Persist one event and report whether the INSERT committed, so deduped
+/// callers can release a claim on failure/timeout instead of suppressing the
+/// cooldown after recovery.
+async fn persist_event(pool: &sqlx::PgPool, event: &SecurityEvent) -> bool {
     let (event_name, user_id, account_ref, ip, user_agent, success, detail) = match event {
         SecurityEvent::LoginSuccess {
             user_id,
@@ -540,6 +687,24 @@ pub(crate) async fn persist(pool: &sqlx::PgPool, event: &SecurityEvent) {
             true,
             json!({}),
         ),
+        SecurityEvent::MfaFailure {
+            user_id,
+            retry_after_secs,
+        } => (
+            EVENT_MFA_FAILURE,
+            Some(*user_id),
+            None,
+            None,
+            None,
+            false,
+            match retry_after_secs {
+                Some(secs) => json!({
+                    "throttled": true,
+                    "retry_after_secs": secs,
+                }),
+                None => json!({}),
+            },
+        ),
     };
 
     let insert = sqlx::query(INSERT_SECURITY_EVENT_SQL)
@@ -552,7 +717,7 @@ pub(crate) async fn persist(pool: &sqlx::PgPool, event: &SecurityEvent) {
         .bind(detail)
         .execute(pool);
     match tokio::time::timeout(PERSIST_TIMEOUT, insert).await {
-        Ok(Ok(_)) => {}
+        Ok(Ok(_)) => true,
         Ok(Err(error)) => {
             tracing::warn!(
                 target: "security",
@@ -561,6 +726,7 @@ pub(crate) async fn persist(pool: &sqlx::PgPool, event: &SecurityEvent) {
                 %error,
                 "failed to persist security event"
             );
+            false
         }
         Err(_) => {
             tracing::warn!(
@@ -569,6 +735,7 @@ pub(crate) async fn persist(pool: &sqlx::PgPool, event: &SecurityEvent) {
                 persisted_event = event_name,
                 "timed out persisting security event"
             );
+            false
         }
     }
 }
@@ -674,6 +841,17 @@ fn emit(event: SecurityEvent) {
             event = "mfa.disabled",
             %user_id,
             "mfa disabled"
+        ),
+        SecurityEvent::MfaFailure {
+            user_id,
+            retry_after_secs,
+        } => tracing::warn!(
+            target: "security",
+            event = "mfa.failure",
+            %user_id,
+            throttled = retry_after_secs.is_some(),
+            retry_after_secs = retry_after_secs.unwrap_or(0),
+            "mfa verification failed"
         ),
     }
 }
@@ -1240,6 +1418,218 @@ mod tests {
         }
 
         delete_rows().await;
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .expect("cleanup user");
+    }
+
+    #[test]
+    fn throttle_dedupe_cap_full_evicts_instead_of_suppressing_new_keys() {
+        use std::time::{Duration, Instant};
+
+        let now = Instant::now();
+        let mut dedupe = ThrottlePersistDedupe::new(2, Duration::from_secs(60));
+        assert!(dedupe.claim("key-a", now));
+        assert!(dedupe.claim("key-b", now + Duration::from_millis(1)));
+        assert!(
+            !dedupe.claim("key-b", now + Duration::from_millis(2)),
+            "a key inside the cooldown must still be coalesced"
+        );
+        assert!(
+            dedupe.claim("key-c", now + Duration::from_millis(3)),
+            "a new key must not be suppressed when the bounded table is full"
+        );
+        assert!(dedupe.seen.len() <= 2, "the dedupe table must stay bounded");
+        assert!(
+            !dedupe.claim("key-c", now + Duration::from_millis(4)),
+            "the newly admitted key must still be coalesced"
+        );
+    }
+
+    #[test]
+    fn throttle_dedupe_release_allows_retry_after_failed_persist() {
+        use std::time::{Duration, Instant};
+
+        let now = Instant::now();
+        let mut dedupe = ThrottlePersistDedupe::new(4, Duration::from_secs(60));
+        assert!(dedupe.claim("key-a", now));
+        assert!(!dedupe.claim("key-a", now));
+        dedupe.release("key-a");
+        assert!(
+            dedupe.claim("key-a", now + Duration::from_millis(1)),
+            "releasing a failed claim must allow a retry to persist"
+        );
+    }
+
+    #[tokio::test]
+    async fn throttled_login_persist_failure_does_not_suppress_retry_db() {
+        let Some(pool) = test_pool().await else {
+            eprintln!(
+                "SKIP throttled_login_persist_failure_does_not_suppress_retry_db: no DATABASE_URL"
+            );
+            return;
+        };
+        let unique = Uuid::new_v4();
+        let source = IpAddr::V6(std::net::Ipv6Addr::from(unique.as_u128()));
+        let first_account = format!("throttle-retry-a-{unique}@example.com");
+        let second_account = format!("throttle-retry-b-{unique}@example.com");
+        let ip_string = source.to_string();
+        let cleanup_rows = || async {
+            sqlx::query("DELETE FROM security_events WHERE event = 'login.throttled' AND ip = $1")
+                .bind(&ip_string)
+                .execute(&pool)
+                .await
+                .expect("cleanup throttle rows");
+        };
+        cleanup_rows().await;
+
+        let broken = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(50))
+            .connect_lazy("postgres://postgres:test@127.0.0.1:1/unused")
+            .expect("lazy broken pool");
+        persist_login_throttled(
+            &broken,
+            &first_account,
+            source,
+            ThrottleScope::Ip,
+            900,
+        )
+        .await;
+
+        // The failed insert must release the dedupe claim, so a retry after DB
+        // recovery persists. A different account from the same source/scope is
+        // coalesced because the dedupe key is source-oriented.
+        persist_login_throttled(
+            &pool,
+            &first_account,
+            source,
+            ThrottleScope::Ip,
+            900,
+        )
+        .await;
+        persist_login_throttled(
+            &pool,
+            &second_account,
+            source,
+            ThrottleScope::Ip,
+            900,
+        )
+        .await;
+        let rows: Vec<(Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT account_ref, ip FROM security_events \
+             WHERE event = 'login.throttled' AND ip = $1 ORDER BY id ASC",
+        )
+        .bind(&ip_string)
+        .fetch_all(&pool)
+        .await
+        .expect("read persisted throttle rows");
+        assert_eq!(
+            rows.len(),
+            1,
+            "failed persist must allow retry and one source/scope must coalesce accounts: {rows:?}"
+        );
+        assert_eq!(
+            rows[0].0.as_deref(),
+            Some(account_ref(&first_account).as_str()),
+            "the persisted audit row must keep the redacted account_ref"
+        );
+        cleanup_rows().await;
+    }
+
+    #[tokio::test]
+    async fn persist_maps_mfa_failure_with_user_id_and_no_secrets_db() {
+        let Some(pool) = test_pool().await else {
+            eprintln!(
+                "SKIP persist_maps_mfa_failure_with_user_id_and_no_secrets_db: no DATABASE_URL"
+            );
+            return;
+        };
+        type StoredEvent = (
+            String,
+            Option<Uuid>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            bool,
+            serde_json::Value,
+        );
+        let email = format!("mfa-event-{}@example.com", Uuid::new_v4());
+        let user_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO users (email, password_hash, display_name) VALUES ($1,$2,$3) RETURNING id",
+        )
+        .bind(&email)
+        .bind("not-a-real-hash")
+        .bind("mfa event test")
+        .fetch_one(&pool)
+        .await
+        .expect("seed user");
+        sqlx::query("DELETE FROM security_events WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .expect("cleanup prior rows");
+        clear_events();
+        persist_mfa_failure(&pool, user_id, None).await;
+        persist_mfa_failure(&pool, user_id, Some(900)).await;
+
+        let rows: Vec<StoredEvent> = sqlx::query_as(
+            "SELECT event, user_id, account_ref, ip, user_agent, success, detail \
+             FROM security_events WHERE user_id = $1 ORDER BY id ASC",
+        )
+        .bind(user_id)
+        .fetch_all(&pool)
+        .await
+        .expect("read mfa.failure rows");
+        assert_eq!(rows.len(), 2, "one row per mfa.failure emit: {rows:?}");
+        for (index, (event, user, account_ref, ip, user_agent, success, detail)) in
+            rows.iter().enumerate()
+        {
+            assert_eq!(event, "mfa.failure");
+            assert_eq!(*user, Some(user_id));
+            assert_eq!(*account_ref, None);
+            assert_eq!(*ip, None);
+            assert_eq!(*user_agent, None);
+            assert!(!*success);
+            if index == 0 {
+                assert_eq!(*detail, json!({}));
+            } else {
+                assert_eq!(
+                    *detail,
+                    json!({"throttled": true, "retry_after_secs": 900})
+                );
+            }
+        }
+        let events = take_events();
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            &events[0],
+            SecurityEvent::MfaFailure {
+                user_id: event_user,
+                retry_after_secs: None,
+            } if *event_user == user_id
+        ));
+        assert!(matches!(
+            &events[1],
+            SecurityEvent::MfaFailure {
+                user_id: event_user,
+                retry_after_secs: Some(900),
+            } if *event_user == user_id
+        ));
+        let rendered = format!("{rows:?}{events:?}");
+        for forbidden in [email.as_str(), "not-a-real-hash", "Bearer", "123456"] {
+            assert!(
+                !rendered.contains(forbidden),
+                "mfa.failure leaked {forbidden:?}: {rendered}"
+            );
+        }
+
+        sqlx::query("DELETE FROM security_events WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .expect("cleanup security events");
         sqlx::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
