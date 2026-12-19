@@ -47,7 +47,7 @@ pub const MAX_NAME_LEN: usize = 80;
 /// no "never expires": F-01/A6 keeps every credential bounded and revocable.
 pub const MAX_EXPIRES_IN_DAYS: i64 = 180;
 
-const CREATE_TOKEN_SQL: &str = "INSERT INTO api_tokens (user_id, name, token_hash, prefix, expires_at) VALUES ($1,$2,$3,$4,$5) RETURNING id, name, prefix, scopes, expires_at, created_at";
+const CREATE_TOKEN_SQL: &str = "INSERT INTO api_tokens (user_id, name, token_hash, prefix, expires_at, scopes) VALUES ($1,$2,$3,$4,$5,$6::jsonb) RETURNING id, name, prefix, scopes, expires_at, created_at";
 const LIST_TOKENS_SQL: &str = "SELECT id, name, prefix, scopes, expires_at, last_used_at, revoked_at, created_at FROM api_tokens WHERE user_id=$1 ORDER BY created_at DESC, id DESC";
 const REVOKE_TOKEN_SQL: &str = "UPDATE api_tokens SET revoked_at=COALESCE(revoked_at, now()) WHERE id=$1 AND user_id=$2 RETURNING id, name, prefix, scopes, expires_at, last_used_at, revoked_at, created_at";
 /// Revoke-all (F-13): one statement over every still-live token of the caller.
@@ -62,6 +62,10 @@ pub struct CreateTokenRequest {
     /// Optional lifetime in whole days (`1..=180`); omitted applies the
     /// 180-day ceiling instead of "never expires".
     pub expires_in_days: Option<i64>,
+    /// Optional scope subset (round 10, S7): omitted defaults to
+    /// `["read","write"]`; when present it must be a non-empty subset of
+    /// `read`/`write` with no duplicates.
+    pub scopes: Option<Vec<String>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -72,6 +76,7 @@ pub struct CreateTokenResponse {
     /// appears in any other response.
     pub token: String,
     pub prefix: String,
+    pub scopes: serde_json::Value,
     pub expires_at: Option<DateTime<Utc>>,
 }
 
@@ -167,6 +172,41 @@ pub fn validate_expires_in_days(raw: Option<i64>) -> Result<Option<i64>, AppErro
 /// door.
 const DEFAULT_EXPIRES_IN_DAYS: i64 = MAX_EXPIRES_IN_DAYS;
 
+/// Allowed API-token scopes (round 10, S7).
+pub const ALLOWED_SCOPES: [&str; 2] = ["read", "write"];
+
+/// Validate the optional `scopes` field for `POST /api/tokens` (S7):
+/// `None` defaults to `["read","write"]`; `Some(list)` must be non-empty,
+/// every entry exactly `"read"` or `"write"`, and duplicate-free. Order is
+/// preserved. Any violation is a `422 VALIDATION_ERROR` before any write.
+pub fn validate_scopes(raw: Option<Vec<String>>) -> Result<Vec<String>, AppError> {
+    let Some(scopes) = raw else {
+        return Ok(ALLOWED_SCOPES
+            .iter()
+            .map(|scope| (*scope).to_string())
+            .collect());
+    };
+    if scopes.is_empty() {
+        return Err(AppError::Validation(
+            "scopes must contain at least one of read, write".into(),
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for scope in &scopes {
+        if !ALLOWED_SCOPES.contains(&scope.as_str()) {
+            return Err(AppError::Validation(format!(
+                "unknown scope '{scope}': scopes must be a subset of read, write"
+            )));
+        }
+        if !seen.insert(scope.as_str()) {
+            return Err(AppError::Validation(format!(
+                "duplicate scope '{scope}': scopes must not repeat"
+            )));
+        }
+    }
+    Ok(scopes)
+}
+
 pub fn effective_lifetime_days(raw: Option<i64>) -> Result<i64, AppError> {
     Ok(validate_expires_in_days(raw)?.unwrap_or(DEFAULT_EXPIRES_IN_DAYS))
 }
@@ -200,6 +240,7 @@ pub async fn create_token_handler(
     let user_id = require_session_user_id(&headers, &state.pool).await?;
     let name = validate_token_name(&body.name)?;
     let lifetime_days = effective_lifetime_days(body.expires_in_days)?;
+    let scopes = validate_scopes(body.scopes)?;
     // T6/J-01: per-user mint budget (10 successful mints/hour, in-process
     // like the login limiter). The slot is reserved atomically with the
     // budget check, before the awaited insert, so concurrent creates from one
@@ -214,6 +255,7 @@ pub async fn create_token_handler(
     let hash = token_crypto::hash_token(&raw);
     let prefix = token_prefix(&raw);
     let expires_at = Some(Utc::now() + Duration::days(lifetime_days));
+    let scopes_json = serde_json::json!(scopes);
     let row = sqlx::query_as::<_, (Uuid, String, String, serde_json::Value, Option<DateTime<Utc>>, DateTime<Utc>)>(
         CREATE_TOKEN_SQL,
     )
@@ -222,6 +264,7 @@ pub async fn create_token_handler(
     .bind(&hash)
     .bind(&prefix)
     .bind(expires_at)
+    .bind(&scopes_json)
     .fetch_one(&state.pool)
     .await
     .map_err(map_token_db_err)?;
@@ -245,6 +288,7 @@ pub async fn create_token_handler(
             name: row.1,
             token: raw,
             prefix: row.2,
+            scopes: row.3,
             expires_at: row.4,
         }),
     ))
@@ -518,14 +562,64 @@ mod tokens_tests {
     }
 
     #[test]
+    fn scopes_default_to_read_and_write_when_omitted() {
+        assert_eq!(validate_scopes(None).unwrap(), vec!["read", "write"]);
+    }
+
+    #[test]
+    fn scopes_accept_valid_non_empty_subsets() {
+        assert_eq!(
+            validate_scopes(Some(vec!["read".into()])).unwrap(),
+            vec!["read"]
+        );
+        assert_eq!(
+            validate_scopes(Some(vec!["write".into()])).unwrap(),
+            vec!["write"]
+        );
+        assert_eq!(
+            validate_scopes(Some(vec!["read".into(), "write".into()])).unwrap(),
+            vec!["read", "write"]
+        );
+        assert_eq!(
+            validate_scopes(Some(vec!["write".into(), "read".into()])).unwrap(),
+            vec!["write", "read"]
+        );
+    }
+
+    #[test]
+    fn scopes_reject_empty_unknown_and_duplicate_values() {
+        for bad in [
+            Vec::<String>::new(),
+            vec!["admin".to_string()],
+            vec!["read".to_string(), "admin".to_string()],
+            vec!["read".to_string(), "read".to_string()],
+            vec!["write".to_string(), "write".to_string()],
+            vec!["READ".to_string()],
+            vec![" read".to_string()],
+        ] {
+            match validate_scopes(Some(bad.clone())).unwrap_err() {
+                AppError::Validation(message) => assert!(
+                    !message.is_empty(),
+                    "a scope rejection needs a clear validation message"
+                ),
+                other => panic!("scope rejection must be a validation error: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn create_request_rejects_unknown_fields() {
-        let payload = json!({"name": "cli", "expires_in_days": 30, "scopes": ["admin"]});
+        let payload = json!({"name": "cli", "expires_in_days": 30, "admin": true});
         assert!(
             serde_json::from_value::<CreateTokenRequest>(payload).is_err(),
             "unknown fields must fail deserialization (deny_unknown_fields)"
         );
         let ok: CreateTokenRequest = serde_json::from_value(json!({"name": "cli"})).unwrap();
         assert_eq!(ok.expires_in_days, None);
+        assert_eq!(ok.scopes, None);
+        let with_scopes: CreateTokenRequest =
+            serde_json::from_value(json!({"name": "cli", "scopes": ["read"]})).unwrap();
+        assert_eq!(with_scopes.scopes, Some(vec!["read".to_string()]));
     }
 
     #[test]
@@ -609,6 +703,7 @@ mod tokens_tests {
         let body = Json(CreateTokenRequest {
             name: "cli".into(),
             expires_in_days: None,
+            scopes: None,
         });
         let err = create_token_handler(State(lazy_state()), HeaderMap::new(), body)
             .await
@@ -656,6 +751,7 @@ mod tokens_tests {
             Json(CreateTokenRequest {
                 name: "no-store".into(),
                 expires_in_days: None,
+                scopes: None,
             }),
         )
         .await
@@ -686,6 +782,7 @@ mod tokens_tests {
             Json(CreateTokenRequest {
                 name: "cli".into(),
                 expires_in_days: Some(30),
+                scopes: None,
             }),
         )
         .await
@@ -693,6 +790,7 @@ mod tokens_tests {
         assert_eq!(status, StatusCode::CREATED);
         assert!(created.token.starts_with(TOKEN_PREFIX));
         assert_eq!(created.prefix, created.token[..PREFIX_LEN].to_string());
+        assert_eq!(created.scopes, json!(["read", "write"]));
         assert!(created.expires_at.is_some());
         // Duplicate names collide per user: 409.
         let err = create_token_handler(
@@ -701,6 +799,7 @@ mod tokens_tests {
             Json(CreateTokenRequest {
                 name: "cli".into(),
                 expires_in_days: None,
+                scopes: None,
             }),
         )
         .await
@@ -715,7 +814,7 @@ mod tokens_tests {
         assert_eq!(listed[0].id, created.id);
         assert_eq!(listed[0].name, "cli");
         assert_eq!(listed[0].prefix, created.prefix);
-        assert_eq!(listed[0].scopes, json!([]));
+        assert_eq!(listed[0].scopes, json!(["read", "write"]));
         assert_eq!(listed[0].revoked_at, None);
         let v = serde_json::to_value(&listed).unwrap();
         assert!(
@@ -737,6 +836,36 @@ mod tokens_tests {
     }
 
     #[tokio::test]
+    async fn token_scopes_roundtrip_through_create_and_list() {
+        let Some(pool) = test_pool() else {
+            eprintln!("SKIP token_scopes_roundtrip_through_create_and_list: no DATABASE_URL");
+            return;
+        };
+        let (state, headers, user_id) = db_user_with_session(&pool).await;
+        let (status, _headers, created) = create_token_handler(
+            State(state.clone()),
+            headers.clone(),
+            Json(CreateTokenRequest {
+                name: "readonly".into(),
+                expires_in_days: None,
+                scopes: Some(vec!["read".into()]),
+            }),
+        )
+        .await
+        .expect("read-only token is created");
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(created.scopes, json!(["read"]));
+        let listed = list_tokens_handler(State(state.clone()), headers)
+            .await
+            .expect("list is 200")
+            .0;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, created.id);
+        assert_eq!(listed[0].scopes, json!(["read"]));
+        cleanup_user(&pool, user_id).await;
+    }
+
+    #[tokio::test]
     async fn tokens_are_scoped_per_user() {
         let Some(pool) = test_pool() else {
             eprintln!("SKIP tokens_are_scoped_per_user: no DATABASE_URL");
@@ -750,6 +879,7 @@ mod tokens_tests {
             Json(CreateTokenRequest {
                 name: "mine".into(),
                 expires_in_days: None,
+                scopes: None,
             }),
         )
         .await
@@ -771,6 +901,7 @@ mod tokens_tests {
             Json(CreateTokenRequest {
                 name: "mine".into(),
                 expires_in_days: None,
+                scopes: None,
             }),
         )
         .await
@@ -797,6 +928,7 @@ mod tokens_tests {
                 Json(CreateTokenRequest {
                     name: name.into(),
                     expires_in_days: days,
+                    scopes: None,
                 }),
             )
             .await
@@ -808,6 +940,7 @@ mod tokens_tests {
             Json(CreateTokenRequest {
                 name: "foreign".into(),
                 expires_in_days: None,
+                scopes: None,
             }),
         )
         .await
@@ -869,6 +1002,7 @@ mod tokens_tests {
             Json(CreateTokenRequest {
                 name: "ceiling".into(),
                 expires_in_days: None,
+                scopes: None,
             }),
         )
         .await
@@ -895,6 +1029,7 @@ mod tokens_tests {
             Json(CreateTokenRequest {
                 name: "automation".into(),
                 expires_in_days: None,
+                scopes: None,
             }),
         )
         .await
@@ -937,7 +1072,7 @@ mod tokens_tests {
         let raw = mint_raw_token();
         let hash = token_crypto::hash_token(&raw);
         sqlx::query(
-            "INSERT INTO api_tokens (user_id, name, token_hash, prefix, expires_at) VALUES ($1,'throttle',$2,'pd_thr', now() + interval '30 days')",
+            "INSERT INTO api_tokens (user_id, name, token_hash, prefix, expires_at, scopes) VALUES ($1,'throttle',$2,'pd_thr', now() + interval '30 days', '[\"read\",\"write\"]'::jsonb)",
         )
         .bind(user_id)
         .bind(&hash)
@@ -1001,7 +1136,7 @@ mod tokens_tests {
         let raw = mint_raw_token();
         let hash = token_crypto::hash_token(&raw);
         sqlx::query(
-            "INSERT INTO api_tokens (user_id, name, token_hash, prefix, last_used_at, expires_at) VALUES ($1,'stale',$2,'pd_stl', now() - interval '6 minutes', now() + interval '30 days')",
+            "INSERT INTO api_tokens (user_id, name, token_hash, prefix, last_used_at, expires_at, scopes) VALUES ($1,'stale',$2,'pd_stl', now() - interval '6 minutes', now() + interval '30 days', '[\"read\",\"write\"]'::jsonb)",
         )
         .bind(user_id)
         .bind(&hash)
@@ -1033,7 +1168,7 @@ mod tokens_tests {
         let raw = mint_raw_token();
         let hash = token_crypto::hash_token(&raw);
         sqlx::query(
-            "INSERT INTO api_tokens (user_id, name, token_hash, prefix, expires_at) VALUES ($1,'old',$2,'pd_old', now() - interval '1 hour')",
+            "INSERT INTO api_tokens (user_id, name, token_hash, prefix, expires_at, scopes) VALUES ($1,'old',$2,'pd_old', now() - interval '1 hour', '[\"read\",\"write\"]'::jsonb)",
         )
         .bind(user_id)
         .bind(&hash)
@@ -1066,7 +1201,7 @@ mod tokens_tests {
         let raw = mint_raw_token();
         let hash = token_crypto::hash_token(&raw);
         sqlx::query(
-            "INSERT INTO api_tokens (user_id, name, token_hash, prefix, expires_at) VALUES ($1,'legacy',$2,'pd_lgcy', NULL)",
+            "INSERT INTO api_tokens (user_id, name, token_hash, prefix, expires_at, scopes) VALUES ($1,'legacy',$2,'pd_lgcy', NULL, '[\"read\",\"write\"]'::jsonb)",
         )
         .bind(user_id)
         .bind(&hash)
@@ -1097,6 +1232,7 @@ mod tokens_tests {
             Json(CreateTokenRequest {
                 name: "doomed".into(),
                 expires_in_days: None,
+                scopes: None,
             }),
         )
         .await
@@ -1132,7 +1268,7 @@ mod tokens_tests {
         .await
         .expect("seed session");
         sqlx::query(
-            "INSERT INTO api_tokens (user_id, name, token_hash, prefix) VALUES ($1,'clash',$2,'pd_clash')",
+            "INSERT INTO api_tokens (user_id, name, token_hash, prefix, scopes) VALUES ($1,'clash',$2,'pd_clash', '[\"read\",\"write\"]'::jsonb)",
         )
         .bind(user_b)
         .bind(&hash)
@@ -1171,6 +1307,7 @@ mod tokens_tests {
             Json(CreateTokenRequest {
                 name: "parent".into(),
                 expires_in_days: None,
+                scopes: None,
             }),
         )
         .await
@@ -1182,6 +1319,7 @@ mod tokens_tests {
             Json(CreateTokenRequest {
                 name: "child".into(),
                 expires_in_days: None,
+                scopes: None,
             }),
         )
         .await
@@ -1211,6 +1349,7 @@ mod tokens_tests {
             Json(CreateTokenRequest {
                 name: "doomed-now".into(),
                 expires_in_days: None,
+                scopes: None,
             }),
         )
         .await
@@ -1265,6 +1404,7 @@ mod tokens_tests {
                 Json(CreateTokenRequest {
                     name: name.into(),
                     expires_in_days: None,
+                    scopes: None,
                 }),
             )
             .await
@@ -1278,6 +1418,7 @@ mod tokens_tests {
             Json(CreateTokenRequest {
                 name: "over-budget".into(),
                 expires_in_days: None,
+                scopes: None,
             }),
         )
         .await
@@ -1345,6 +1486,7 @@ mod tokens_tests {
                     Json(CreateTokenRequest {
                         name: format!("burst-{i}"),
                         expires_in_days: None,
+                        scopes: None,
                     }),
                 )
                 .await
@@ -1393,6 +1535,7 @@ mod tokens_tests {
             Json(CreateTokenRequest {
                 name: "cli".into(),
                 expires_in_days: None,
+                scopes: None,
             }),
         )
         .await;
@@ -1422,6 +1565,7 @@ mod tokens_tests {
             Json(CreateTokenRequest {
                 name: "audit".into(),
                 expires_in_days: Some(1),
+                scopes: None,
             }),
         )
         .await
@@ -1501,6 +1645,7 @@ mod tokens_tests {
             Json(CreateTokenRequest {
                 name: "durable-audit".into(),
                 expires_in_days: Some(1),
+                scopes: None,
             }),
         )
         .await

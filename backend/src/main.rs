@@ -387,6 +387,14 @@ fn assemble(
         );
     }
     let content_security_policy = csp::content_security_policy(&script_hashes);
+    // Round 10 (S7): enforce read/write scopes for bearer API tokens on every
+    // `/api` route. Innermost API layer: it runs after the rate-limit/CSRF/
+    // body-limit layers and inside the request timeout budget, while cookie
+    // sessions and unknown/session bearer tokens pass through to handlers.
+    let api_routes = api_routes.layer(axum::middleware::from_fn_with_state(
+        state.clone(),
+        auth::middleware::api_token_scope_middleware,
+    ));
     // SEC-003: the budget covers the whole `/api` subtree (including its JSON
     // 404 fallback) and nothing else: `/health`, `/ready` and `ServeDir` are
     // deliberately outside it, and the layer is never applied outermost.
@@ -2986,6 +2994,148 @@ mod api_nest_tests {
             value[0]["current"], true,
             "the cookie session must be the current one: {value}"
         );
+    }
+
+    #[tokio::test]
+    async fn bearer_api_token_scopes_are_enforced_on_real_api_routes() {
+        // Round 10 (S7): real database + real router. A read-only token can
+        // GET /api/tokens but its POST /api/categories is refused with 403
+        // INSUFFICIENT_SCOPE before the handler; a read+write token passes the
+        // scope gate and the handler creates the category (201).
+        let Some(url) = std::env::var("DATABASE_URL").ok() else {
+            eprintln!(
+                "SKIP bearer_api_token_scopes_are_enforced_on_real_api_routes: no DATABASE_URL"
+            );
+            return;
+        };
+        let pool = sqlx::PgPool::connect_lazy(&url).expect("lazy pool from DATABASE_URL");
+        let user_id: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO users (email, password_hash, display_name) VALUES ($1,$2,$3) RETURNING id",
+        )
+        .bind(format!("router-scopes-{}@example.com", uuid::Uuid::new_v4()))
+        .bind("not-a-real-hash")
+        .bind("router scopes test")
+        .fetch_one(&pool)
+        .await
+        .expect("seed user");
+
+        let read_raw = crate::routes::tokens::mint_raw_token();
+        let write_raw = crate::routes::tokens::mint_raw_token();
+        for (name, raw, scopes) in [
+            ("readonly", &read_raw, serde_json::json!(["read"])),
+            (
+                "readwrite",
+                &write_raw,
+                serde_json::json!(["read", "write"]),
+            ),
+        ] {
+            sqlx::query(
+                "INSERT INTO api_tokens (user_id, name, token_hash, prefix, scopes, expires_at) VALUES ($1,$2,$3,$4,$5::jsonb, now() + interval '30 days')",
+            )
+            .bind(user_id)
+            .bind(name)
+            .bind(auth::tokens::hash_token(raw))
+            .bind(crate::routes::tokens::token_prefix(raw))
+            .bind(scopes)
+            .execute(&pool)
+            .await
+            .expect("seed scoped api token");
+        }
+
+        let app = assemble(
+            AppState {
+                pool: pool.clone(),
+                session_ttl_hours: 24,
+                rate_limiter: Arc::new(auth::rate_limit::LoginRateLimiter::new()),
+            },
+            None,
+            api_routes(),
+            Duration::from_secs(15),
+            api_limiter(600),
+        );
+
+        // Safe GET: the read-only token is allowed through to the handler.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/tokens")
+                    .header(
+                        axum::http::header::AUTHORIZATION,
+                        format!("Bearer {read_raw}"),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::OK,
+            "read-only GET /api/tokens must be allowed"
+        );
+        let value = body_json(res).await;
+        assert!(
+            value
+                .as_array()
+                .is_some_and(|tokens| tokens
+                    .iter()
+                    .any(|token| token["scopes"] == serde_json::json!(["read"]))),
+            "list must include the read-only token scopes: {value}"
+        );
+
+        // Unsafe POST with the read-only token: scope gate rejects before handler.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/categories")
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .header(
+                        axum::http::header::AUTHORIZATION,
+                        format!("Bearer {read_raw}"),
+                    )
+                    .body(Body::from(r#"{"name":"scope-readonly","kind":"finance"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        let value = body_json(res).await;
+        assert_eq!(value["error"]["code"], "INSUFFICIENT_SCOPE");
+        assert_eq!(value["error"]["message"], "Insufficient token scope");
+
+        // Same POST with read+write: not blocked by the scope middleware; the
+        // real handler creates the category (201).
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/categories")
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .header(
+                        axum::http::header::AUTHORIZATION,
+                        format!("Bearer {write_raw}"),
+                    )
+                    .body(Body::from(r#"{"name":"scope-readwrite","kind":"finance"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::CREATED,
+            "read+write token must pass the scope gate"
+        );
+        let value = body_json(res).await;
+        assert_eq!(value["name"], "scope-readwrite");
+
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .expect("cleanup user");
     }
 }
 

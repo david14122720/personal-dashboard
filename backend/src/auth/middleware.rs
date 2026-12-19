@@ -1,8 +1,17 @@
-use axum::http::{header, HeaderMap, HeaderValue};
+use std::time::Duration;
+
+use axum::{
+    extract::{Request, State},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
+    middleware::Next,
+    response::{IntoResponse, Response},
+    Json,
+};
+use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::{auth::tokens::hash_token, error::AppError};
+use crate::{auth::tokens::hash_token, error::AppError, state::AppState};
 
 /// Name of the browser session cookie in the Secure default (round 3, S3).
 ///
@@ -145,6 +154,16 @@ const SESSION_LOOKUP_SQL: &str = "WITH candidate AS (SELECT s.id, s.user_id FROM
 /// backfills them to `created_at + 90 days`, so a NULL row is now simply a
 /// non-authenticating row.
 const API_TOKEN_LOOKUP_SQL: &str = "SELECT t.user_id FROM api_tokens t JOIN users u ON u.id = t.user_id WHERE t.token_hash = $1 AND t.revoked_at IS NULL AND t.expires_at > now() AND u.is_active";
+/// Round 10 (S7): active API-token scopes lookup for the global scope guard.
+/// Same validity predicates as [`API_TOKEN_LOOKUP_SQL`]; returns the stored
+/// JSON scopes array (e.g. `["read","write"]`) for a live token row.
+const API_TOKEN_SCOPES_SQL: &str = "SELECT scopes FROM api_tokens t JOIN users u ON u.id = t.user_id WHERE t.token_hash = $1 AND t.revoked_at IS NULL AND t.expires_at > now() AND u.is_active";
+/// Error code of the S7 scope rejection (same envelope shape as `AppError`).
+pub const INSUFFICIENT_SCOPE_ERROR_CODE: &str = "INSUFFICIENT_SCOPE";
+/// Upper bound on the scope lookup so an unreachable/down database falls
+/// through to the handler (which answers the standard 500/401) instead of
+/// consuming the whole `/api` timeout budget in this middleware.
+const SCOPE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(1);
 /// Touch an API token on successful use (never leaks whether the token
 /// existed: a miss simply yields 401 without writing anything).
 ///
@@ -155,6 +174,79 @@ const API_TOKEN_LOOKUP_SQL: &str = "SELECT t.user_id FROM api_tokens t JOIN user
 /// refreshed, so the UI still reports a real "last used".
 const API_TOKEN_TOUCH_SQL: &str =
     "UPDATE api_tokens SET last_used_at = now() WHERE token_hash = $1 AND (last_used_at IS NULL OR last_used_at < now() - interval '5 minutes')";
+
+/// Required scope for a request method (round 10, S7): safe methods
+/// (`GET`, `HEAD`, `OPTIONS`) need `read`; every other method (`POST`, `PUT`,
+/// `PATCH`, `DELETE` and anything unknown) is treated as unsafe and needs
+/// `write`.
+pub fn required_scope(method: &Method) -> &'static str {
+    match *method {
+        Method::GET | Method::HEAD | Method::OPTIONS => "read",
+        _ => "write",
+    }
+}
+
+/// Whether a stored `scopes` JSON value is an array containing `required`.
+/// Anything that is not a JSON array (invalid shape, null, string, object) or
+/// an empty array fails closed.
+pub fn scopes_allow(scopes: &serde_json::Value, required: &str) -> bool {
+    scopes
+        .as_array()
+        .is_some_and(|items| items.iter().any(|scope| scope.as_str() == Some(required)))
+}
+
+fn insufficient_scope_response() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({
+            "error": {
+                "code": INSUFFICIENT_SCOPE_ERROR_CODE,
+                "message": "Insufficient token scope"
+            }
+        })),
+    )
+        .into_response()
+}
+
+/// Round 10 (S7): global scope enforcement for bearer API tokens on `/api`.
+///
+/// Only a request whose `Authorization` header parses as `Bearer <token>` is
+/// inspected; absent or malformed headers and cookie credentials pass through
+/// untouched. A live API-token row must carry the method's required scope
+/// (`read` for GET/HEAD/OPTIONS, `write` otherwise); a missing, empty or
+/// invalid scopes value fails closed with `403 INSUFFICIENT_SCOPE` before the
+/// handler runs. Query errors and unknown tokens pass through so the handler
+/// answers with its standard 500/401 (session tokens are not rows in
+/// `api_tokens`, so they also pass through unchanged).
+pub async fn api_token_scope_middleware(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let Some(token) = authorization_token(request.headers()) else {
+        return next.run(request).await;
+    };
+    let hash = bearer_hash(&token);
+    let lookup = sqlx::query_scalar::<_, serde_json::Value>(API_TOKEN_SCOPES_SQL)
+        .bind(&hash)
+        .fetch_optional(&state.pool);
+    let scopes: Option<serde_json::Value> =
+        match tokio::time::timeout(SCOPE_LOOKUP_TIMEOUT, lookup).await {
+            Ok(Ok(scopes)) => scopes,
+            // Query failure or timeout: let the handler surface the standard
+            // error instead of disguising a database problem as a scope denial.
+            Ok(Err(_)) | Err(_) => return next.run(request).await,
+        };
+    let Some(scopes) = scopes else {
+        // No live API-token row: session credentials or invalid tokens are
+        // decided by the handler (session auth or 401), never here.
+        return next.run(request).await;
+    };
+    if !scopes_allow(&scopes, required_scope(request.method())) {
+        return insufficient_scope_response();
+    }
+    next.run(request).await
+}
 
 /// Resolve the authenticated user id from a raw Bearer token.
 ///
@@ -497,5 +589,49 @@ mod tests {
             API_TOKEN_TOUCH_SQL.contains("last_used_at < now() - interval '5 minutes'"),
             "a stamp older than the window must be refreshed, got: {API_TOKEN_TOUCH_SQL}"
         );
+    }
+
+    // -- Round 10 (S7): bearer API-token scope enforcement --
+
+    #[test]
+    fn safe_methods_require_read_and_everything_else_requires_write() {
+        for method in [Method::GET, Method::HEAD, Method::OPTIONS] {
+            assert_eq!(required_scope(&method), "read", "{method} needs read");
+        }
+        for method in [
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::from_bytes(b"PROPFIND").expect("custom method"),
+        ] {
+            assert_eq!(required_scope(&method), "write", "{method} needs write");
+        }
+    }
+
+    #[test]
+    fn scopes_allow_fails_closed_for_missing_empty_and_invalid_shapes() {
+        assert!(scopes_allow(&json!(["read"]), "read"));
+        assert!(scopes_allow(&json!(["read", "write"]), "write"));
+        assert!(!scopes_allow(&json!(["read"]), "write"));
+        assert!(!scopes_allow(&json!([]), "read"));
+        assert!(!scopes_allow(&json!(null), "read"));
+        assert!(!scopes_allow(&json!("read"), "read"));
+        assert!(!scopes_allow(&json!({"read": true}), "read"));
+        assert!(!scopes_allow(&json!([1, true, null]), "read"));
+    }
+
+    #[test]
+    fn api_token_scopes_lookup_requires_active_live_token_owner() {
+        for predicate in [
+            "revoked_at IS NULL",
+            "expires_at > now()",
+            "u.is_active",
+        ] {
+            assert!(
+                API_TOKEN_SCOPES_SQL.contains(predicate),
+                "the scope lookup must enforce {predicate}, got: {API_TOKEN_SCOPES_SQL}"
+            );
+        }
     }
 }
