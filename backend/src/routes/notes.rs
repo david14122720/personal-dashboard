@@ -47,7 +47,7 @@ use crate::{
 const MAX_TITLE_LEN: usize = 200;
 /// DOS guard: note bodies larger than 1 MiB (bytes) are rejected with 422
 /// before they reach the generated `search_tsv` column.
-const MAX_BODY_BYTES: usize = 1_048_576;
+pub(crate) const MAX_BODY_BYTES: usize = 1_048_576;
 
 const CREATE_NOTE_SQL: &str = "INSERT INTO notes (user_id, title, body, is_markdown, is_pinned, category_id) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id, title, body, is_markdown, is_pinned, category_id, created_at, updated_at";
 const LIST_NOTES_SQL: &str = "SELECT id, title, body, is_markdown, is_pinned, category_id, created_at, updated_at FROM notes WHERE user_id=$1 ORDER BY is_pinned DESC, updated_at DESC";

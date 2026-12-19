@@ -45,12 +45,15 @@ async fn api_fallback_handler() -> (StatusCode, Json<serde_json::Value>) {
 /// Production budget for a single `/api` request. Generous enough that an
 /// Argon2id login is never cut off (DD4 / SEC-003).
 const API_TIMEOUT: Duration = Duration::from_secs(15);
-/// Endurecimiento S5: request body cap for the `/api` subtree (2 MiB).
-const API_BODY_LIMIT_BYTES: usize = 2 * 1024 * 1024;
+/// Hardening round 11 (security audit S5): request body cap for the `/api`
+/// subtree (64 KiB). Protected routes extract JSON before their handlers run
+/// `require_user_id`, so an unauthenticated client must not be able to force
+/// the server to buffer/parse multi-MiB payloads before auth.
+const API_BODY_LIMIT_BYTES: usize = 64 * 1024;
 /// Hardening round 9 (S2b): `/api/login` only accepts a small credential body.
 /// The largest valid login (email <=320, password <=1024 bytes) plus JSON
 /// framing fits well under this, so an unauthenticated client cannot make the
-/// server parse a 2 MiB payload just to reject it after validation.
+/// server parse a large payload just to reject it after validation.
 const LOGIN_BODY_LIMIT_BYTES: usize = 8 * 1024;
 
 /// Hardening round 10 (S2): HSTS is emitted only on responses to HTTPS
@@ -149,6 +152,10 @@ async fn test_authed_read_handler(headers: axum::http::HeaderMap) -> axum::respo
 /// deleted, migration 0011 drops the table); `accounts.balance` is now
 /// written by hand via `PATCH /api/accounts/{id}`.
 fn api_routes() -> Router<AppState> {
+    // Round 11 (F-13bb75f504): notes legitimately accept up to 1 MiB bodies
+    // (`routes::notes::MAX_BODY_BYTES`). This route-level cap is applied only
+    // to the note write methods; the `/api` subtree keeps its 64 KiB cap.
+    let note_body_limit = axum::extract::DefaultBodyLimit::max(routes::notes::MAX_BODY_BYTES);
     let router = Router::new()
         .route(
             "/login",
@@ -294,13 +301,15 @@ fn api_routes() -> Router<AppState> {
         )
         .route(
             "/notes",
-            post(routes::notes::create_note_handler).get(routes::notes::list_notes_handler),
+            post(routes::notes::create_note_handler)
+                .layer(note_body_limit)
+                .get(routes::notes::list_notes_handler),
         )
         .route("/notes/search", get(routes::notes::search_notes_handler))
         .route(
             "/notes/{id}",
             get(routes::notes::get_note_handler)
-                .patch(routes::notes::patch_note_handler)
+                .merge(patch(routes::notes::patch_note_handler).layer(note_body_limit))
                 .delete(routes::notes::delete_note_handler),
         )
         .route(
@@ -411,6 +420,19 @@ fn assemble(
         state.clone(),
         auth::middleware::api_token_scope_middleware,
     ));
+    // Round 11 (F-13bb75f504): validate the presented session/API-token
+    // credential before any handler extractor (`Json` included) can buffer
+    // and parse the request body. This is a `route_layer`, not a `layer`, so
+    // the unknown `/api/*` JSON 404 fallback stays reachable instead of
+    // turning into 401. It sits inside the rate-limit, CSRF and timeout
+    // layers (CSRF rejects a forged cookie request first, the rate limiter
+    // bounds probing, the timeout covers the credential lookup) and before
+    // the scope check and route-specific layers. `/api/login` and
+    // `/api/login/mfa` skip the gate inside the middleware.
+    let api_routes = api_routes.route_layer(axum::middleware::from_fn_with_state(
+        state.clone(),
+        auth::middleware::api_auth_gate_middleware,
+    ));
     // SEC-003: the budget covers the whole `/api` subtree (including its JSON
     // 404 fallback) and nothing else: `/health`, `/ready` and `ServeDir` are
     // deliberately outside it, and the layer is never applied outermost.
@@ -421,8 +443,11 @@ fn assemble(
         api_timeout,
     ));
     // Endurecimiento S5: make the request body cap explicit instead of relying
-    // on axum's implicit 2 MiB default. Same effective value, now visible and
-    // pinned by `api_request_body_over_2_mib_is_413`.
+    // on axum's implicit 2 MiB default; round 11 (audit S5) lowers and pins it
+    // to 64 KiB for the whole `/api` subtree. The auth gate above rejects
+    // unauthenticated callers before extraction; authenticated requests over
+    // this cap are answered 413 (`api_request_body_over_64_kib_is_413`). Note
+    // routes override it locally for their 1 MiB note limit.
     let api_routes = api_routes.layer(axum::extract::DefaultBodyLimit::max(API_BODY_LIMIT_BYTES));
     // Endurecimiento S5 (D1): CSRF for cookie-authenticated unsafe methods.
     // Placement decision (documented in `auth::csrf`): one layer over the whole
@@ -810,6 +835,36 @@ mod api_nest_tests {
         req.extensions_mut()
             .insert(axum::extract::ConnectInfo(peer));
         req
+    }
+
+    async fn seed_router_session(pool: &sqlx::PgPool, tag: &str) -> (uuid::Uuid, String) {
+        let user_id: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO users (email, password_hash, display_name) VALUES ($1,$2,$3) RETURNING id",
+        )
+        .bind(format!("router-{tag}-{}@example.com", uuid::Uuid::new_v4()))
+        .bind("not-a-real-hash")
+        .bind("router body-limit test")
+        .fetch_one(pool)
+        .await
+        .expect("seed user");
+        let raw = auth::tokens::generate_token();
+        sqlx::query(
+            "INSERT INTO sessions (user_id, token_hash, expires_at) VALUES ($1,$2, now() + interval '1 hour')",
+        )
+        .bind(user_id)
+        .bind(auth::tokens::hash_token(&raw))
+        .execute(pool)
+        .await
+        .expect("seed session");
+        (user_id, raw)
+    }
+
+    async fn cleanup_router_user(pool: &sqlx::PgPool, user_id: uuid::Uuid) {
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user_id)
+            .execute(pool)
+            .await
+            .expect("cleanup user");
     }
 
     // -- S3 (endurecimiento fase 2): global per-IP rate limit on /api --
@@ -1241,10 +1296,62 @@ mod api_nest_tests {
         font-src 'self' data:; connect-src 'self'; object-src 'none'; \
         base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
 
-    /// Endurecimiento S5: the `/api` subtree carries an explicit 2 MiB request
-    /// body cap. An oversized body is refused with 413 before the handler runs.
+    /// Hardening round 11 (security audit S5): the `/api` subtree keeps an
+    /// explicit 64 KiB request body cap. An AUTHENTICATED body over the cap is
+    /// refused with 413 before the handler runs. DB-backed so the real auth
+    /// gate plus real api-token scope/route stack is exercised; honest SKIP
+    /// without a database.
     #[tokio::test]
-    async fn api_request_body_over_2_mib_is_413() {
+    async fn api_request_body_over_64_kib_is_413() {
+        let Some(url) = std::env::var("DATABASE_URL").ok() else {
+            eprintln!("SKIP api_request_body_over_64_kib_is_413: no DATABASE_URL");
+            return;
+        };
+        let pool = sqlx::PgPool::connect_lazy(&url).expect("lazy pool from DATABASE_URL");
+        let (user_id, raw) = seed_router_session(&pool, "categories-body-limit").await;
+        let app = assemble(
+            AppState {
+                pool: pool.clone(),
+                session_ttl_hours: 24,
+                rate_limiter: Arc::new(auth::rate_limit::LoginRateLimiter::new()),
+            },
+            None,
+            api_routes(),
+            Duration::from_secs(15),
+            api_limiter(600),
+        );
+        let oversized = vec![b'a'; 64 * 1024 + 1];
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/categories")
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .header(
+                        axum::http::header::AUTHORIZATION,
+                        format!("Bearer {raw}"),
+                    )
+                    .body(Body::from(oversized))
+                    .expect("request"),
+            )
+            .await
+            .expect("infallible");
+        let status = res.status();
+        cleanup_router_user(&pool, user_id).await;
+        assert_eq!(
+            status,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "an authenticated body over the global 64 KiB /api cap must be 413"
+        );
+    }
+
+    /// Hardening round 11 (F-13bb75f504): an unauthenticated oversized body on
+    /// a protected `/api` route is answered 401 by the auth gate BEFORE the
+    /// JSON extractor/body limit can run (so it is not 413/422/400 and no
+    /// handler work happens). A malformed JSON body would be a 400/422/415 if
+    /// extraction ran, so 401 on both shapes proves the ordering.
+    #[tokio::test]
+    async fn unauthenticated_oversized_protected_body_is_401_before_json_extraction() {
         let app = assemble(
             lazy_state(),
             None,
@@ -1252,26 +1359,119 @@ mod api_nest_tests {
             Duration::from_secs(15),
             api_limiter(600),
         );
-        let oversized = vec![b'a'; 2 * 1024 * 1024 + 1];
+        let oversized = vec![b'{'; 2 * 1024 * 1024 + 1];
+        for uri in ["/api/categories", "/api/notes"] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(uri)
+                        .header(axum::http::header::CONTENT_TYPE, "text/plain")
+                        .body(Body::from(oversized.clone()))
+                        .expect("request"),
+                )
+                .await
+                .expect("infallible");
+            assert_eq!(
+                res.status(),
+                StatusCode::UNAUTHORIZED,
+                "unauthenticated oversized {uri} must be 401 before extraction, not 413/415"
+            );
+            let value = body_json(res).await;
+            assert_eq!(value["error"]["code"], "UNAUTHORIZED");
+            assert_eq!(value["error"]["message"], "Invalid credentials");
+        }
         let res = app
             .oneshot(
                 Request::builder()
                     .method(Method::POST)
-                    .uri("/api/login")
+                    .uri("/api/categories")
                     .header(axum::http::header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(oversized))
+                    .body(Body::from("{not valid json"))
                     .expect("request"),
             )
             .await
             .expect("infallible");
-        assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            res.status(),
+            StatusCode::UNAUTHORIZED,
+            "malformed JSON on a protected route must still be rejected by auth first"
+        );
+    }
+
+    /// Round 11: the auth gate returns the standard AppError envelopes:
+    /// missing/malformed credentials are 401 UNAUTHORIZED without touching the
+    /// database, and a credential that cannot be resolved because the database
+    /// is unreachable is 500 INTERNAL_ERROR (never disguised as 401).
+    #[tokio::test]
+    async fn api_auth_gate_returns_standard_401_and_500_envelopes() {
+        // A closed pool makes the credential lookup fail immediately with a
+        // database error, without waiting for the API timeout on a dead socket.
+        let pool = sqlx::PgPool::connect_lazy("postgres://localhost:1/unused")
+            .expect("lazy pool construction must succeed");
+        pool.close().await;
+        let app = assemble(
+            AppState {
+                pool,
+                session_ttl_hours: 24,
+                rate_limiter: Arc::new(auth::rate_limit::LoginRateLimiter::new()),
+            },
+            None,
+            api_routes(),
+            Duration::from_secs(15),
+            api_limiter(600),
+        );
+        for req in [
+            api_request("/api/me"),
+            Request::builder()
+                .uri("/api/me")
+                .header(axum::http::header::AUTHORIZATION, "Basic abc123")
+                .body(Body::empty())
+                .unwrap(),
+        ] {
+            let res = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+            let value = body_json(res).await;
+            assert_eq!(
+                value,
+                serde_json::json!({
+                    "error": {"code": "UNAUTHORIZED", "message": "Invalid credentials"}
+                })
+            );
+        }
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/me")
+                    .header(
+                        axum::http::header::COOKIE,
+                        format!("{}={}", auth::middleware::SESSION_COOKIE_NAME, "unreachable"),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "a database failure in credential resolution must surface as 500"
+        );
+        let value = body_json(res).await;
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "error": {"code": "INTERNAL_ERROR", "message": "Internal server error"}
+            })
+        );
     }
 
     /// Hardening round 9 (S2b): `/api/login` carries its own 8 KiB body cap,
     /// so an oversized credential payload is refused with 413 before the
     /// handler/JSON validation sees it. A body under the cap still reaches the
     /// handler (422 for an over-long password, never 413), and a sibling `/api`
-    /// route keeps accepting bodies above 8 KiB up to the global 2 MiB cap (401
+    /// route keeps accepting bodies above 8 KiB up to the global 64 KiB cap (401
     /// without credentials, never 413).
     #[tokio::test]
     async fn login_body_limit_is_8_kib() {
@@ -1329,7 +1529,7 @@ mod api_nest_tests {
         );
 
         let sibling = format!(r#"{{"name":"{}","kind":"finance"}}"#, "a".repeat(9 * 1024));
-        assert!(sibling.len() > 8 * 1024 && sibling.len() < 2 * 1024 * 1024);
+        assert!(sibling.len() > 8 * 1024 && sibling.len() < 64 * 1024);
         let res = app
             .oneshot(
                 Request::builder()
@@ -1344,8 +1544,143 @@ mod api_nest_tests {
         assert_eq!(
             res.status(),
             StatusCode::UNAUTHORIZED,
-            "a sibling route must keep the global 2 MiB cap (reaches auth, not 413)"
+            "a sibling route must keep the global 64 KiB cap (reaches auth, not 413)"
         );
+    }
+
+    /// Round 11: `/api/login/mfa` stays public like `/api/login` and keeps
+    /// its route-level 8 KiB cap: an oversized body is 413 (so the auth gate
+    /// was skipped and the limit applied), and an under-cap request reaches
+    /// the handler rather than returning the gate's UNAUTHORIZED envelope.
+    #[tokio::test]
+    async fn login_mfa_stays_public_and_keeps_8_kib_cap() {
+        let app = assemble(
+            lazy_state(),
+            None,
+            api_routes(),
+            Duration::from_secs(15),
+            api_limiter(600),
+        );
+        let oversized = format!(
+            r#"{{"challenge_token":"{}","code":"000000"}}"#,
+            "a".repeat(8 * 1024)
+        );
+        assert!(oversized.len() > 8 * 1024);
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/login/mfa")
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(oversized))
+                    .expect("request"),
+            )
+            .await
+            .expect("infallible");
+        assert_eq!(
+            res.status(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "/api/login/mfa must skip the auth gate and keep its 8 KiB body cap"
+        );
+
+        let under = r#"{"challenge_token":"not-a-real-challenge","code":"000000"}"#;
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/login/mfa")
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(under))
+                    .expect("request"),
+            )
+            .await
+            .expect("infallible");
+        let status = res.status();
+        let value = body_json(res).await;
+        assert_ne!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "/api/login/mfa must reach its handler without a session: {value}"
+        );
+    }
+
+    /// Round 11 (F-13bb75f504): notes legitimately accept up to 1 MiB bodies.
+    /// With real auth, a >64 KiB note body is accepted by the route-level cap
+    /// on both POST `/api/notes` and PATCH `/api/notes/{id}`, while the global
+    /// `/api` cap stays 64 KiB.
+    #[tokio::test]
+    async fn authenticated_note_bodies_over_64_kib_are_accepted() {
+        let Some(url) = std::env::var("DATABASE_URL").ok() else {
+            eprintln!("SKIP authenticated_note_bodies_over_64_kib_are_accepted: no DATABASE_URL");
+            return;
+        };
+        let pool = sqlx::PgPool::connect_lazy(&url).expect("lazy pool from DATABASE_URL");
+        let (user_id, raw) = seed_router_session(&pool, "notes-body-limit").await;
+        let app = assemble(
+            AppState {
+                pool: pool.clone(),
+                session_ttl_hours: 24,
+                rate_limiter: Arc::new(auth::rate_limit::LoginRateLimiter::new()),
+            },
+            None,
+            api_routes(),
+            Duration::from_secs(15),
+            api_limiter(600),
+        );
+
+        let create_body = serde_json::json!({
+            "title": "large note",
+            "body": "x".repeat(256 * 1024),
+        })
+        .to_string();
+        assert!(create_body.len() > 64 * 1024);
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/notes")
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .header(
+                        axum::http::header::AUTHORIZATION,
+                        format!("Bearer {raw}"),
+                    )
+                    .body(Body::from(create_body))
+                    .expect("request"),
+            )
+            .await
+            .expect("infallible");
+        let status = res.status();
+        let created = body_json(res).await;
+        assert_eq!(status, StatusCode::CREATED, "create body: {created}");
+        let note_id = created["id"].as_str().expect("note id").to_string();
+
+        let patch_body = serde_json::json!({
+            "body": "y".repeat(192 * 1024),
+        })
+        .to_string();
+        assert!(patch_body.len() > 64 * 1024);
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri(format!("/api/notes/{note_id}"))
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .header(
+                        axum::http::header::AUTHORIZATION,
+                        format!("Bearer {raw}"),
+                    )
+                    .body(Body::from(patch_body))
+                    .expect("request"),
+            )
+            .await
+            .expect("infallible");
+        let status = res.status();
+        let patched = body_json(res).await;
+        cleanup_router_user(&pool, user_id).await;
+        assert_eq!(status, StatusCode::OK, "patch body: {patched}");
+        assert_eq!(patched["body"].as_str().map(str::len), Some(192 * 1024));
     }
 
     /// SEC-006 plus the hardening pass: the app-owned headers must be present
@@ -2641,7 +2976,7 @@ mod api_nest_tests {
     }
 
     async fn body_json(res: axum::http::Response<Body>) -> serde_json::Value {
-        let bytes = axum::body::to_bytes(res.into_body(), 64 * 1024)
+        let bytes = axum::body::to_bytes(res.into_body(), 4 * 1024 * 1024)
             .await
             .expect("read body");
         serde_json::from_slice(&bytes).expect("JSON body")
