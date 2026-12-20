@@ -461,10 +461,7 @@ async fn upsert_enrichment(
                 .bind(&plan.exercise_id)
                 .bind(translations.name_es.as_deref())
                 .bind(
-                    translations
-                        .instructions_es
-                        .as_ref()
-                        .map(|values| values.as_slice()),
+                    translations.instructions_es.as_deref(),
                 )
                 .execute(&mut *tx)
                 .await?;
