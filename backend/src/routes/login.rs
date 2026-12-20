@@ -2230,11 +2230,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn idle_session_is_rejected_and_activity_refreshes_last_seen_at() {
+    async fn sessions_without_idle_override_live_to_absolute_expiry_and_explicit_idle_is_enforced() {
         let Some(pool) = test_pool() else {
-            eprintln!("SKIP idle_session_is_rejected_and_activity_refreshes_last_seen_at: no DATABASE_URL");
+            eprintln!("SKIP sessions_without_idle_override_live_to_absolute_expiry_and_explicit_idle_is_enforced: no DATABASE_URL");
             return;
         };
+        let _guard = crate::config::session_idle_env_test_lock();
+        struct IdleEnvGuard(Option<String>);
+        impl Drop for IdleEnvGuard {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(value) => std::env::set_var("SESSION_IDLE_MINUTES", value),
+                    None => std::env::remove_var("SESSION_IDLE_MINUTES"),
+                }
+            }
+        }
+        let _idle_env = IdleEnvGuard(std::env::var("SESSION_IDLE_MINUTES").ok());
+        std::env::remove_var("SESSION_IDLE_MINUTES");
+
         let ttl_hours = configured_ttl_hours();
         let (email, password, user_id) = seed_login_user(&pool, "idle-timeout").await;
         let (headers, _) = login_handler(
@@ -2242,8 +2255,8 @@ mod tests {
             PeerAddr(None),
             HeaderMap::new(),
             Json(LoginRequest {
-                email,
-                password,
+                email: email.clone(),
+                password: password.clone(),
                 remember_me: false,
             }),
         )
@@ -2252,34 +2265,83 @@ mod tests {
         let token = cookie_token(&set_cookie(&headers));
         let hash = crate::auth::tokens::hash_token(&token);
 
-        // A fresh session resolves.
-        assert_eq!(
-            crate::auth::middleware::resolve_session_token_user_id(&pool, &token)
-                .await
-                .expect("fresh session must resolve"),
-            user_id
-        );
-
-        // Idle beyond the configured window is rejected even though the
-        // absolute expiry is still in the future.
-        let idle_minutes = crate::config::session_idle_minutes_from_env()
-            .expect("SESSION_IDLE_MINUTES must be valid") as i32;
+        // Default behaviour: last_seen_at is informational, so an inactive
+        // session still resolves until its absolute expires_at (24h).
         sqlx::query(
-            "UPDATE sessions SET last_seen_at = now() - make_interval(mins => $2) WHERE token_hash = $1",
+            "UPDATE sessions SET last_seen_at = now() - interval '2 hours' WHERE token_hash = $1",
         )
         .bind(&hash)
-        .bind(idle_minutes + 1)
         .execute(&pool)
         .await
         .expect("age session");
+        assert_eq!(
+            crate::auth::middleware::resolve_session_token_user_id(&pool, &token)
+                .await
+                .expect("2-hour idle ordinary session must resolve without idle override"),
+            user_id
+        );
+
+        // Absolute expiry remains mandatory: an expired session is rejected.
+        sqlx::query(
+            "UPDATE sessions SET expires_at = now() - interval '1 minute' WHERE token_hash = $1",
+        )
+        .bind(&hash)
+        .execute(&pool)
+        .await
+        .expect("expire session");
+        assert!(
+            matches!(
+                crate::auth::middleware::resolve_session_token_user_id(&pool, &token).await,
+                Err(AppError::Auth)
+            ),
+            "an absolutely expired session must still be rejected with 401"
+        );
+
+        // Remember-me lasts 72h and also ignores idle when the env is unset.
+        let (headers, _) = login_handler(
+            State(login_state(&pool, ttl_hours)),
+            PeerAddr(None),
+            HeaderMap::new(),
+            Json(LoginRequest {
+                email,
+                password,
+                remember_me: true,
+            }),
+        )
+        .await
+        .expect("remember login succeeds");
+        let token = cookie_token(&set_cookie(&headers));
+        let hash = crate::auth::tokens::hash_token(&token);
+        sqlx::query(
+            "UPDATE sessions SET last_seen_at = now() - interval '48 hours' WHERE token_hash = $1",
+        )
+        .bind(&hash)
+        .execute(&pool)
+        .await
+        .expect("age remember session");
+        assert_eq!(
+            crate::auth::middleware::resolve_session_token_user_id(&pool, &token)
+                .await
+                .expect("remember-me session must last 72h without idle override"),
+            user_id
+        );
+
+        // Explicit opt-in idle timeout is still enforced and still touches on
+        // activity inside the window.
+        std::env::set_var("SESSION_IDLE_MINUTES", "5");
+        sqlx::query(
+            "UPDATE sessions SET last_seen_at = now() - interval '6 minutes' WHERE token_hash = $1",
+        )
+        .bind(&hash)
+        .execute(&pool)
+        .await
+        .expect("age idle session");
         let rejected =
             crate::auth::middleware::resolve_session_token_user_id(&pool, &token).await;
         assert!(
             matches!(rejected, Err(AppError::Auth)),
-            "an idle-expired session must be rejected with 401, got {rejected:?}"
+            "an explicitly configured idle timeout must reject idle sessions, got {rejected:?}"
         );
-
-        // Activity inside the window resolves and refreshes last_seen_at.
         sqlx::query(
             "UPDATE sessions SET last_seen_at = now() - interval '1 minute' WHERE token_hash = $1",
         )
@@ -2290,7 +2352,7 @@ mod tests {
         assert_eq!(
             crate::auth::middleware::resolve_session_token_user_id(&pool, &token)
                 .await
-                .expect("active session must resolve"),
+                .expect("active session must resolve inside configured idle window"),
             user_id
         );
         let refreshed: chrono::DateTime<Utc> =

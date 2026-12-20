@@ -290,32 +290,32 @@ impl Drop for CookieSecureEnv {
     }
 }
 
-/// Hardening round 10 (S3): idle timeout for browser sessions, in minutes.
-/// A session whose `last_seen_at` is older than this window is rejected even
-/// if its absolute `expires_at` (SESSION_TTL_HOURS / remember-me 72 h) has not
-/// passed. Default 30 minutes, accepted range 5..=720.
+/// Idle timeout for browser sessions, in minutes. Opt-in: absent or blank
+/// means no idle cutoff, so sessions live until their absolute `expires_at`
+/// (`SESSION_TTL_HOURS`, or remember-me 72 h). When explicitly configured
+/// (accepted range 5..=720), a session whose `last_seen_at` is older than this
+/// window is rejected even if its absolute expiry has not passed.
 pub const SESSION_IDLE_MINUTES_ENV: &str = "SESSION_IDLE_MINUTES";
-pub const DEFAULT_SESSION_IDLE_MINUTES: u64 = 30;
 pub const SESSION_IDLE_MINUTES_MIN: u64 = 5;
 pub const SESSION_IDLE_MINUTES_MAX: u64 = 720;
 
-/// Validate `SESSION_IDLE_MINUTES`: optional (absent or blank means
-/// [`DEFAULT_SESSION_IDLE_MINUTES`]), an integer in 5..=720. Zero would log
-/// every session out on its first request and a huge value would silently
-/// disable the idle timeout.
-pub fn parse_session_idle_minutes(raw: Option<&str>) -> Result<u64, String> {
+/// Validate `SESSION_IDLE_MINUTES`: optional (absent or blank means `None`, no
+/// idle cutoff), or an integer in 5..=720. Zero would log every session out
+/// on its first request and a huge value would silently disable the cutoff.
+pub fn parse_session_idle_minutes(raw: Option<&str>) -> Result<Option<u64>, String> {
     let Some(raw) = raw else {
-        return Ok(DEFAULT_SESSION_IDLE_MINUTES);
+        return Ok(None);
     };
     let raw = raw.trim();
     if raw.is_empty() {
-        return Ok(DEFAULT_SESSION_IDLE_MINUTES);
+        return Ok(None);
     }
     raw.parse::<u64>()
         .ok()
         .filter(|minutes| {
             (SESSION_IDLE_MINUTES_MIN..=SESSION_IDLE_MINUTES_MAX).contains(minutes)
         })
+        .map(Some)
         .ok_or_else(|| {
             format!(
                 "SESSION_IDLE_MINUTES must be an integer between \
@@ -325,7 +325,7 @@ pub fn parse_session_idle_minutes(raw: Option<&str>) -> Result<u64, String> {
 }
 
 /// Read and validate `SESSION_IDLE_MINUTES` from the process environment.
-pub fn session_idle_minutes_from_env() -> Result<u64, String> {
+pub fn session_idle_minutes_from_env() -> Result<Option<u64>, String> {
     parse_session_idle_minutes(env::var(SESSION_IDLE_MINUTES_ENV).ok().as_deref())
 }
 
@@ -730,16 +730,16 @@ mod tests {
         assert!(err.contains("SESSION_TTL_HOURS is required"), "got: {err}");
     }
 
-    // -- Round 10 (S3): SESSION_IDLE_MINUTES validation --
+    // -- Round 10 (S3) / session duration fix: SESSION_IDLE_MINUTES validation --
 
     #[test]
-    fn session_idle_minutes_defaults_to_30_and_accepts_the_bounds() {
-        assert_eq!(parse_session_idle_minutes(None), Ok(30));
-        assert_eq!(parse_session_idle_minutes(Some("")), Ok(30));
-        assert_eq!(parse_session_idle_minutes(Some("   ")), Ok(30));
-        assert_eq!(parse_session_idle_minutes(Some("5")), Ok(5));
-        assert_eq!(parse_session_idle_minutes(Some(" 45 ")), Ok(45));
-        assert_eq!(parse_session_idle_minutes(Some("720")), Ok(720));
+    fn session_idle_minutes_is_opt_in_and_accepts_the_bounds() {
+        assert_eq!(parse_session_idle_minutes(None), Ok(None));
+        assert_eq!(parse_session_idle_minutes(Some("")), Ok(None));
+        assert_eq!(parse_session_idle_minutes(Some("   ")), Ok(None));
+        assert_eq!(parse_session_idle_minutes(Some("5")), Ok(Some(5)));
+        assert_eq!(parse_session_idle_minutes(Some(" 45 ")), Ok(Some(45)));
+        assert_eq!(parse_session_idle_minutes(Some("720")), Ok(Some(720)));
     }
 
     #[test]
@@ -759,11 +759,11 @@ mod tests {
         let _guard = session_idle_env_test_lock();
         let previous = env::var(SESSION_IDLE_MINUTES_ENV).ok();
         env::set_var(SESSION_IDLE_MINUTES_ENV, "60");
-        assert_eq!(session_idle_minutes_from_env(), Ok(60));
+        assert_eq!(session_idle_minutes_from_env(), Ok(Some(60)));
         env::set_var(SESSION_IDLE_MINUTES_ENV, "0");
         assert!(session_idle_minutes_from_env().is_err());
         env::remove_var(SESSION_IDLE_MINUTES_ENV);
-        assert_eq!(session_idle_minutes_from_env(), Ok(30));
+        assert_eq!(session_idle_minutes_from_env(), Ok(None));
         match previous {
             Some(value) => env::set_var(SESSION_IDLE_MINUTES_ENV, value),
             None => env::remove_var(SESSION_IDLE_MINUTES_ENV),
