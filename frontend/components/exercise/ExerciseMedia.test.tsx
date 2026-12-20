@@ -160,6 +160,33 @@ function renderDetail(exercise: ExerciseCatalogWire) {
 }
 
 describe("ExerciseMedia cascade", () => {
+  it("bounds media to its container, contains images and wraps long captions", () => {
+    const { container } = render(
+      <ExerciseMedia
+        media={[
+          makeMedia({
+            id: "m-1",
+            url: "https://cdn.jsdelivr.net/gh/example/pose.webp",
+            source: "free-exercise-db",
+            license: "Unlicense (data); image license unclear",
+            attribution_text:
+              "Images from yuhonas/free-exercise-db @ d050df22ecb2f202e73363c6d0059d8a478de055; upstream image rights unclear",
+          }),
+        ]}
+        name="Estiramiento dinámico de espalda"
+        size="lg"
+      />,
+    );
+    const figure = container.querySelector("figure");
+    expect(figure).toHaveClass("min-w-0", "max-w-full");
+    const image = screen.getByRole("img", {
+      name: "Imagen de Estiramiento dinámico de espalda",
+    });
+    expect(image).toHaveClass("h-full", "w-full", "object-contain");
+    const caption = container.querySelector("figcaption");
+    expect(caption).toHaveClass("min-w-0", "break-words", "[overflow-wrap:anywhere]");
+  });
+
   it("renders video before images, toggles pause/play and falls back on errors", () => {
     const playSpy = vi
       .spyOn(HTMLMediaElement.prototype, "play")

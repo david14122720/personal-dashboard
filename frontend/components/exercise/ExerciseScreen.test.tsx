@@ -786,6 +786,67 @@ describe("ExerciseScreen advanced session mode", () => {
     expect(within(stage).queryByRole("img", { name: /legacy/ })).toBeNull();
   });
 
+  it("stacks and bounds session media above details so a long title wraps by words on mobile and desktop", async () => {
+    const base = makeContext();
+    base.planned_workouts[0].items = [
+      item({
+        id: "i1",
+        position: 1,
+        phase: "warmup",
+        exercise_id: "ex-stretch",
+        exercise_name: "Dynamic Back Stretch",
+        name_es: "Estiramiento dinámico de espalda",
+        equipment: ["body only"],
+        sets: 2,
+        reps: 8,
+        rest_seconds: 15,
+      }),
+    ];
+    contextFixture = base;
+    const media: ExerciseMediaWire[] = [
+      {
+        id: "free-1",
+        exercise_id: "ex-stretch",
+        type: "image",
+        url: "https://raw.githubusercontent.com/yuhonas/free-exercise-db/d050/exercises/Dynamic_Back_Stretch/0.jpg",
+        position: 0,
+        source: "free-exercise-db",
+        license: "Unlicense (data); image license unclear — personal use only, do not redistribute",
+        attribution_text:
+          "Images from yuhonas/free-exercise-db @ d050df22ecb2f202e73363c6d0059d8a478de055; upstream image rights unclear — personal use only, no redistribution",
+        match_confidence: "exact",
+      },
+    ];
+    catalogDetails["ex-stretch"] = catalogDetail("ex-stretch", {
+      name: "Dynamic Back Stretch",
+      name_es: "Estiramiento dinámico de espalda",
+      images: [media[0].url],
+      instructions: ["Stand tall and reach up"],
+      instructions_es: ["Ponete de pie y estirá los brazos hacia arriba"],
+      media,
+    });
+    renderScreen();
+    await findTodayTitle();
+    const stage = screen.getByRole("region", { name: "Sesión de hoy · vista previa" });
+    const image = await within(stage).findByRole("img", {
+      name: "Imagen de Estiramiento dinámico de espalda",
+    });
+    const figure = image.closest("figure");
+    expect(figure).toHaveClass("min-w-0", "max-w-full");
+    const mediaSlot = figure?.parentElement;
+    expect(mediaSlot).toHaveClass("mx-auto", "w-full", "max-w-sm");
+    const layout = mediaSlot?.parentElement;
+    expect(layout).toHaveClass("flex", "min-w-0", "flex-col");
+    expect(layout).not.toHaveClass("sm:flex-row");
+    const title = within(stage).getByRole("heading", {
+      level: 3,
+      name: "Estiramiento dinámico de espalda",
+    });
+    expect(title).toHaveClass("break-words");
+    expect(title.parentElement).toHaveClass("min-w-0", "flex-1");
+    expect(title.parentElement?.parentElement).toBe(layout);
+  });
+
   it("falls back to English instructions and works without an image", async () => {
     const base = makeContext();
     base.planned_workouts[0].items = [

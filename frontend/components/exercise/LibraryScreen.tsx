@@ -98,7 +98,7 @@ function CatalogCard({
       aria-labelledby={headingId}
       className={`${deck.panel} flex h-full flex-col gap-3 p-4`}
     >
-      <div className="flex items-start gap-3">
+      <div className="flex min-w-0 items-start gap-3">
         {media !== undefined ? (
           <ExerciseMedia media={media} name={display} size="sm" />
         ) : (

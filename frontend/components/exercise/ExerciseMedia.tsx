@@ -14,9 +14,9 @@ import { DumbbellIcon, PauseIcon, PlayIcon } from "./ExerciseIcons";
 export type ExerciseMediaSize = "sm" | "md" | "lg";
 
 const FIGURE_SIZE: Record<ExerciseMediaSize, string> = {
-  sm: "w-20 shrink-0",
-  md: "w-full",
-  lg: "w-full",
+  sm: "w-20 max-w-full shrink-0",
+  md: "w-full max-w-full",
+  lg: "w-full max-w-full",
 };
 
 const STAGE_SIZE: Record<ExerciseMediaSize, string> = {
@@ -247,7 +247,7 @@ export default function ExerciseMedia({
 
   return (
     <figure
-      className={`flex min-w-0 flex-col gap-1.5 ${FIGURE_SIZE[size]} ${
+      className={`flex min-w-0 max-w-full flex-col gap-1.5 ${FIGURE_SIZE[size]} ${
         className ?? ""
       }`}
       title={attributionSummary || undefined}
@@ -269,7 +269,7 @@ export default function ExerciseMedia({
               preload={isPlaying ? "auto" : "metadata"}
               aria-label={t("exercise.media.videoAria", { name })}
               onError={() => markFailed(activeMedia.id)}
-              className="h-full w-full object-cover"
+              className="h-full w-full object-contain"
             />
             <PlaybackButton playing={isPlaying} onClick={togglePlayback} />
           </>
@@ -284,7 +284,7 @@ export default function ExerciseMedia({
                 alt={t("exercise.media.imageAlt", { name })}
                 loading="lazy"
                 onError={() => markFailed(activeMedia.id)}
-                className="h-full w-full object-cover"
+                className="h-full w-full object-contain"
               />
             ) : (
               <div className="flex h-full w-full flex-col items-center justify-center gap-1 bg-card px-2 text-center text-[11px] leading-4 text-muted">
@@ -312,7 +312,7 @@ export default function ExerciseMedia({
                   aria-hidden={!isActive}
                   loading="lazy"
                   onError={() => markFailed(item.id)}
-                  className={`absolute inset-0 h-full w-full object-cover transition-opacity duration-300 motion-reduce:transition-none ${
+                  className={`absolute inset-0 h-full w-full object-contain transition-opacity duration-300 motion-reduce:transition-none ${
                     isActive ? "opacity-100" : "opacity-0"
                   }`}
                 />
@@ -331,7 +331,7 @@ export default function ExerciseMedia({
             alt={t("exercise.media.imageAlt", { name })}
             loading="lazy"
             onError={() => markFailed(activeMedia.id)}
-            className="h-full w-full object-cover"
+            className="h-full w-full object-contain"
           />
         ) : null}
 
@@ -396,7 +396,7 @@ export default function ExerciseMedia({
 
       {captionContent ? (
         showVisibleAttribution ? (
-          <figcaption className="break-words text-[11px] leading-4 text-muted">
+          <figcaption className="min-w-0 break-words text-[11px] leading-4 text-muted [overflow-wrap:anywhere]">
             {captionContent}
           </figcaption>
         ) : (
