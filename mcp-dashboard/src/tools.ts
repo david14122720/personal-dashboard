@@ -16,6 +16,7 @@ import {
   apiPost,
   type RequestToken,
 } from "./client.js";
+import { exerciseEntries } from "./exercise-tools.js";
 
 export interface McpToolDef {
   name: string;
@@ -25,10 +26,11 @@ export interface McpToolDef {
     properties: Record<string, object>;
     required?: string[];
     minProperties?: number;
+    [key: string]: unknown;
   };
 }
 
-interface ToolEntry {
+export interface ToolEntry {
   def: McpToolDef;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   schema: z.ZodTypeAny;
@@ -1250,6 +1252,7 @@ const entries: ToolEntry[] = [
       return fmt(readAuditLog(args.limit, principal));
     },
   },
+  ...exerciseEntries,
 ];
 
 // --- T7 audit log (in-memory ring buffer, mostrable sin migración) ---
@@ -1406,7 +1409,21 @@ export async function dispatchTool(
     // Never echo an unknown name back (audit F-03): it is model-supplied text.
     throw new Error("unknown tool");
   }
-  const parsed = entry.schema.parse(rawArgs ?? {});
+  let parsed: unknown;
+  try {
+    parsed = entry.schema.parse(rawArgs ?? {});
+  } catch (err) {
+    if (err instanceof z.ZodError) {
+      const details = err.issues
+        .map((issue) => {
+          const path = issue.path.length > 0 ? issue.path.join(".") : "arguments";
+          return `${path}: ${issue.message}`;
+        })
+        .join("; ");
+      throw new Error(`invalid arguments for ${entry.def.name}: ${details}`);
+    }
+    throw err;
+  }
   return entry.run(parsed, token, context);
 }
 

@@ -8,7 +8,8 @@
     "build": "tsc",
     "start": "node dist/index.js",
     "test": "tsc && node --test tests/*.test.mjs",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "smoke:exercise": "npm run build && node scripts/smoke-exercise-tools.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",

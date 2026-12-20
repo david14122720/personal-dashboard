@@ -64,11 +64,36 @@ export class ApiError extends Error {
   readonly status: number;
   readonly body: string;
   constructor(status: number, body: string) {
-    super(`personal-dashboard API ${status}: ${body}`);
+    super(formatApiError(status, body));
     this.name = "ApiError";
     this.status = status;
     this.body = body;
   }
+}
+
+/**
+ * Surface the backend's structured error message (and code, when present)
+ * instead of only the raw JSON body, so an MCP client receives the actionable
+ * instruction the API returned (for example a 422 validation message or a 409
+ * conflict's corrective hint). Falls back to the raw body for non-JSON or
+ * unexpected payloads, preserving the previous error format.
+ */
+function formatApiError(status: number, body: string): string {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    parsed = undefined;
+  }
+  const error = (parsed as { error?: { code?: unknown; message?: unknown } } | undefined)?.error;
+  const message = typeof error?.message === "string" && error.message.length > 0
+    ? error.message
+    : typeof (parsed as { message?: unknown } | undefined)?.message === "string"
+      ? (parsed as { message: string }).message
+      : undefined;
+  if (message === undefined) return `personal-dashboard API ${status}: ${body}`;
+  const code = typeof error?.code === "string" && error.code.length > 0 ? error.code : undefined;
+  return `personal-dashboard API ${status}: ${code ? `${code}: ` : ""}${message}`;
 }
 
 /**
@@ -168,6 +193,10 @@ export function apiPost<T>(path: string, body?: unknown, token?: RequestToken): 
 
 export function apiPatch<T>(path: string, body: unknown, token?: RequestToken): Promise<T> {
   return apiFetch<T>(path, { method: "PATCH", body, token });
+}
+
+export function apiPut<T>(path: string, body: unknown, token?: RequestToken): Promise<T> {
+  return apiFetch<T>(path, { method: "PUT", body, token });
 }
 
 export function apiDelete<T>(path: string, token?: RequestToken): Promise<T> {

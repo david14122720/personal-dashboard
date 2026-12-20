@@ -5,7 +5,9 @@ Streamable HTTP transport from `@modelcontextprotocol/sdk`. Exposes
 CRUD for accounts, tasks, habits, notes, events and goals, plus
 list/read access to categories, subscriptions, assets and
 net-worth, token management (`list/create/revoke`) with preferences
-read/update, and a client-side dashboard summary.
+read/update, a client-side dashboard summary, and the Exercise module
+(context, profile, catalog, routines, sessions, history, stats) plus the coach
+guide resource/prompt.
 
 > Removed by change 2026-09-23-simplify-finance-productivity (S2):
 > `list_budgets` is unregistered (`GET /api/budgets` no longer exists).
@@ -129,6 +131,9 @@ curl -s -X POST http://localhost:3101/mcp \
   -H "mcp-session-id: <session-id>" \
   -H "Authorization: Bearer <token>" \
   -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_accounts","arguments":{}}}'
+
+# exercise tools smoke test (offline, deterministic fetch stub, after build)
+npm run smoke:exercise
 ```
 
 ## Remote MCP client config
@@ -270,6 +275,118 @@ owner decision pending (see `odd/tasks/mcp-review-tokens.md` T7).
 > return the type-free backend response unchanged. Owner decision
 > 2026-10-04: production held 0 credit-card accounts, so the layer was
 > retired end to end (destructive migration 0016).
+
+## Exercise module (T3 / phase 2b)
+
+All 34 Exercise tools map 1:1 to the `/api/exercise/*` backend routes and
+forward the request's validated Bearer token like every other tool. Their Zod
+schemas are strict, with field descriptions, examples, ranges and defaults;
+backend validation/conflict messages are surfaced actionably (the parsed
+`error.message` + code, not only the raw HTTP body).
+
+Context & profile:
+
+- `get_context` — GET /api/exercise/context (`days_back` default 14,
+  `days_ahead` default 3): profile + `profile_complete`, recent sessions with
+  snapshot set logs, `last_done_by_exercise`, `muscle_status`, adherence,
+  `unconfirmed_past`, planned routines, `user_notes`, hints and today's Bogota
+  date. Call this first.
+- `get_profile` — GET /api/exercise/profile (null when unset).
+- `update_profile` — PUT /api/exercise/profile (full replace: send the merged
+  profile; `limitations` must be non-blank for `profile_complete`, use
+  `"Ninguna"` when none).
+
+Catalog:
+
+- `search_catalog` — GET /api/exercise/catalog (`search` or alias `text`,
+  `muscle`, `equipment`, `level`, `category`, `home_only`, `include_inactive`,
+  `limit` 1–200 default 50).
+- `get_exercise` — GET /api/exercise/catalog/{id}.
+- `upsert_exercise` — POST /api/exercise/catalog when `id` is omitted (custom
+  create; `name` required), PATCH /api/exercise/catalog/{id} when `id` is
+  present. Dataset (`free-exercise-db`) rows accept only `name_es`,
+  `instructions_es` and `active`; custom rows accept every editable field.
+- `delete_exercise` — DELETE /api/exercise/catalog/{id} (custom rows only;
+  dataset rows are deactivated with `active:false`).
+
+Routines:
+
+- `workout_create` — POST /api/exercise/workouts with complete `items[]`
+  (`phase` warmup/main/cooldown; `exercise_id` or `custom_name`; `reps` or
+  `duration_seconds`), `replace` for an occupied date, `source` defaulting to
+  `"agent"` from MCP; backend `warnings[]` (e.g. `estimated_minutes` more than
+  15% off `planned_minutes`) are returned in the response.
+- `workout_list` — GET /api/exercise/workouts (`from`, `to`, `status`).
+- `workout_get` — GET /api/exercise/workouts/{id}.
+- `workout_update` — PATCH /api/exercise/workouts/{id}.
+- `workout_replace_items` — PUT /api/exercise/workouts/{id}/items.
+- `workout_add_item` — POST /api/exercise/workouts/{id}/items.
+- `workout_update_item` — PATCH /api/exercise/workouts/{id}/items/{item_id}.
+- `workout_remove_item` — DELETE /api/exercise/workouts/{id}/items/{item_id}.
+- `workout_reorder_items` — POST /api/exercise/workouts/{id}/items/reorder
+  (`ordered_item_ids`, alias `item_ids`).
+- `workout_set_status` — PATCH /api/exercise/workouts/{id}/status (only
+  `planned`/`in_progress`; `done`/`skipped` are rejected with guidance to the
+  explicit tools below).
+- `workout_complete` — POST /api/exercise/workouts/{id}/complete, always
+  sending `completed_by: "agent_on_user_request"`. Call ONLY when the user
+  explicitly asks to mark a routine done. Optional `rpe` 1–10, `energy` 1–5,
+  `discomfort`, `notes`.
+- `workout_skip` — POST /api/exercise/workouts/{id}/skip.
+- `workout_delete` — DELETE /api/exercise/workouts/{id} (finished session
+  history is preserved).
+- `workout_duplicate` — POST /api/exercise/workouts/{id}/duplicate (`new_date`).
+- `save_as_template` — POST /api/exercise/workouts/{id}/save-as-template.
+- `list_templates` — GET /api/exercise/templates.
+- `create_from_template` — POST /api/exercise/templates/{id}/create (`date`).
+
+Sessions, history & stats:
+
+- `session_start` — POST /api/exercise/sessions with required `workout_id`
+  (S13: sessions only belong to a routine; no ad-hoc sessions).
+- `session_log_set` — PUT /api/exercise/sessions/{id}/sets (`workout_item_id`,
+  `set_number` 1–100, `reps` or `duration_seconds` at least one, optional
+  `weight`).
+- `session_finish` — POST /api/exercise/sessions/{id}/finish, always sending
+  `completed_by: "agent_on_user_request"` (only on explicit user request);
+  optional `rpe`, `energy`, `discomfort`, `notes`.
+- `session_list` — GET /api/exercise/sessions (`from`, `to`).
+- `session_get` — GET /api/exercise/sessions/{id}.
+- `session_update` — PATCH /api/exercise/sessions/{id} (feedback + `set_logs`
+  corrections; snapshot columns never change).
+- `session_delete` — DELETE /api/exercise/sessions/{id} (explicit delete parity
+  with the UI/backend; sessions are never auto-deleted).
+- `history_by_exercise` — GET /api/exercise/history/by-exercise/{exercise_id}.
+- `history_by_muscle` — GET /api/exercise/history/by-muscle/{muscle}.
+- `stats_get` — GET /api/exercise/stats?range=Nd (`range` default `30d`,
+  `1 <= N <= 365`): adherence, volume, variety, progression, effort, balance,
+  hints and `last_done_by_exercise` from the single shared metrics service.
+
+### Exercise coach guide (MCP resource + prompt)
+
+The 12 coach rules from S7 are published verbatim both as:
+
+- **Resource**: URI `exercise://coach-guide` (name `exercise-coach-guide`,
+  MIME type `text/markdown`), listed by `resources/list` and read with
+  `resources/read`.
+- **Prompt**: name `exercise_coach`, listed by `prompts/list` and returned by
+  `prompts/get` as a single user text message containing the same guide.
+
+Server capabilities advertise `tools`, `resources` and `prompts`; all `/mcp`
+requests (including resource/prompt requests) stay behind the same bearer auth
+gate and session binding as tool calls.
+
+### Exercise smoke script
+
+`npm run smoke:exercise` builds (`tsc`) and runs
+`scripts/smoke-exercise-tools.mjs`. It works offline with Node only: it imports
+the compiled registry, replaces `fetch` with a deterministic recorder and
+dispatches every one of the 34 Exercise tools, asserting tool-definition
+coverage, URLs, methods, query params, request bodies, forwarded auth,
+`completed_by="agent_on_user_request"` on `workout_complete`/`session_finish`,
+`source="agent"` default and backend warning surfacing. It exits non-zero on
+any failure. Run it via `npm run smoke:exercise` (builds first) or, after
+`npm run build`, with `node scripts/smoke-exercise-tools.mjs`.
 
 ## Typecheck
 

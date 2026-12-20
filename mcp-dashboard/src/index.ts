@@ -48,7 +48,13 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import {
   CallToolRequestSchema,
+  ErrorCode,
+  GetPromptRequestSchema,
+  ListPromptsRequestSchema,
+  ListResourcesRequestSchema,
   ListToolsRequestSchema,
+  McpError,
+  ReadResourceRequestSchema,
   isInitializeRequest,
 } from "@modelcontextprotocol/sdk/types.js";
 import { pathToFileURL } from "node:url";
@@ -74,6 +80,14 @@ import {
   tokenPrefixForLog,
   toolDefinitions,
 } from "./tools.js";
+import {
+  COACH_GUIDE_MIME_TYPE,
+  COACH_GUIDE_PROMPT,
+  COACH_GUIDE_PROMPT_NAME,
+  COACH_GUIDE_RESOURCE,
+  COACH_GUIDE_TEXT,
+  COACH_GUIDE_URI,
+} from "./exercise-guide.js";
 
 const DEFAULT_PORT = 3101;
 const UUID_RE =
@@ -196,11 +210,57 @@ function hostGuard(req: Request, res: Response, next: NextFunction): void {
 function buildServer(): Server {
   const server = new Server(
     { name: "personal-dashboard-mcp", version: "0.1.0" },
-    { capabilities: { tools: {} } },
+    { capabilities: { tools: {}, resources: {}, prompts: {} } },
   );
 
   server.setRequestHandler(ListToolsRequestSchema, async () => {
     return { tools: toolDefinitions };
+  });
+
+  // Exercise coach guide (S7): exposed both as an MCP resource and as a
+  // prompt. Every /mcp request is already authenticated by the HTTP gate
+  // before it reaches this session-bound server; the guide itself is static
+  // content and needs no backend call.
+  server.setRequestHandler(ListResourcesRequestSchema, async () => {
+    return { resources: [COACH_GUIDE_RESOURCE] };
+  });
+
+  server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
+    const uri = request.params.uri;
+    if (uri !== COACH_GUIDE_URI) {
+      throw new McpError(ErrorCode.InvalidParams, `Unknown resource: ${uri}`);
+    }
+    return {
+      contents: [
+        {
+          uri: COACH_GUIDE_URI,
+          mimeType: COACH_GUIDE_MIME_TYPE,
+          text: COACH_GUIDE_TEXT,
+        },
+      ],
+    };
+  });
+
+  server.setRequestHandler(ListPromptsRequestSchema, async () => {
+    return { prompts: [COACH_GUIDE_PROMPT] };
+  });
+
+  server.setRequestHandler(GetPromptRequestSchema, async (request) => {
+    if (request.params.name !== COACH_GUIDE_PROMPT_NAME) {
+      throw new McpError(
+        ErrorCode.InvalidParams,
+        `Unknown prompt: ${request.params.name}`,
+      );
+    }
+    return {
+      description: COACH_GUIDE_PROMPT.description,
+      messages: [
+        {
+          role: "user" as const,
+          content: { type: "text" as const, text: COACH_GUIDE_TEXT },
+        },
+      ],
+    };
   });
 
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
