@@ -867,4 +867,25 @@ describe("ExerciseScreen advanced session mode", () => {
     await waitFor(() => expect(completePosts).toEqual([{ id: TODAY_ID, body: {} }]));
     expect(finishPosts).toHaveLength(0);
   });
+
+  it("opens the shared Registrar peso modal from the Hoy header", async () => {
+    renderScreen();
+    await findTodayTitle();
+
+    const trigger = screen.getByRole("button", { name: "Registrar peso" });
+    expect(trigger).toHaveClass("min-h-11");
+    fireEvent.click(trigger);
+
+    const dialog = screen.getByRole("dialog", { name: "Registrar peso" });
+    expect(within(dialog).getByLabelText("Fecha")).toHaveValue("2026-12-19");
+    expect(within(dialog).getByLabelText("Peso (kg)")).toHaveClass("min-h-11");
+    expect(within(dialog).getByRole("button", { name: "Guardar peso" })).toHaveClass(
+      "min-h-11",
+    );
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Registrar peso" })).toBeNull(),
+    );
+  });
 });

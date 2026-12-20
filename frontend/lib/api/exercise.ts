@@ -51,7 +51,7 @@
  * `exercise/` namespace through `isExerciseKey`.
  */
 
-import useSWR, { type SWRConfiguration } from "swr";
+import useSWR, { useSWRConfig, type SWRConfiguration } from "swr";
 import { apiDelete, apiGet, apiPatch, apiPost, apiPut } from "@/lib/api/client";
 
 export type ExercisePhase = "warmup" | "main" | "cooldown";
@@ -172,6 +172,19 @@ export interface ExerciseProfileWire {
   days_per_week?: number | null;
   default_minutes?: number | null;
   notes?: string | null;
+  height_cm?: number | null;
+  birth_date?: string | null;
+  sex_for_formula?: "male" | "female" | string | null;
+  activity_level?:
+    | "sedentary"
+    | "light"
+    | "moderate"
+    | "high"
+    | "very_high"
+    | string
+    | null;
+  target_weight_kg?: number | null;
+  bmr_override_kcal?: number | null;
   created_at?: string | null;
   updated_at?: string | null;
 }
@@ -254,7 +267,17 @@ export interface PatchExerciseCatalogBody {
   active?: boolean;
 }
 
-/** Full-replace body of `PUT /api/exercise/profile` (S9/backend semantics). */
+/** Full-replace body of `PUT /api/exercise/profile` (S9/S1 body extension).
+ * Omitted fields become NULL server-side, so every body field is sent
+ * explicitly (`null` clears optional values). */
+export type ExerciseSexForFormula = "male" | "female";
+export type ExerciseActivityLevel =
+  | "sedentary"
+  | "light"
+  | "moderate"
+  | "high"
+  | "very_high";
+
 export interface UpdateProfileBody {
   equipment: string[];
   level: string | null;
@@ -263,6 +286,118 @@ export interface UpdateProfileBody {
   days_per_week: number | null;
   default_minutes: number | null;
   notes: string | null;
+  height_cm: number | null;
+  birth_date: string | null;
+  sex_for_formula: ExerciseSexForFormula | null;
+  activity_level: ExerciseActivityLevel | null;
+  target_weight_kg: number | null;
+  bmr_override_kcal: number | null;
+}
+
+/** Body range query accepted by `GET /api/exercise/body` (`Nd`, 1..365). */
+export type ExerciseBodyRange = string;
+
+export interface BodyRange {
+  days: number;
+  from: string;
+  to: string;
+}
+
+export interface MovingAveragePoint {
+  date: string;
+  weight: number;
+}
+
+export interface WeightTrend {
+  change_7d: number | null;
+  change_30d: number | null;
+  change_90d: number | null;
+  weekly_rate_kg: number | null;
+  moving_average_7d: MovingAveragePoint[];
+  target_weight: number | null;
+  distance_to_target: number | null;
+  latest_date: string | null;
+  days_since_last: number | null;
+}
+
+export interface BodyMeasurementPoint {
+  date: string;
+  weight: number;
+  body_fat: number | null;
+  waist: number | null;
+  notes: string | null;
+  source: string;
+}
+
+/** `GET /api/exercise/body?range=...` response: backend flattens the shared
+ * `BodySummary` plus the range metadata and history window. */
+export interface BodySummary {
+  today: string;
+  height_cm: number | null;
+  /** Alias of `height_cm` returned by the backend for the MCP contract. */
+  height: number | null;
+  age: number | null;
+  current_weight: number | null;
+  bmi: number | null;
+  bmi_category: string | null;
+  bmi_note: string | null;
+  bmr_kcal: number | null;
+  /** `"estimation"`, `"manual"` or `null`. */
+  bmr_source: string | null;
+  /** Human label: `"estimación"`, `"manual"` or `null`. */
+  bmr_label: string | null;
+  tdee_kcal: number | null;
+  tdee_label: string | null;
+  activity_factor: number | null;
+  target_weight: number | null;
+  distance_to_target: number | null;
+  trend: WeightTrend;
+  missing_fields: string[];
+  hints: string[];
+  profile_complete: boolean;
+  range: BodyRange;
+  measurements: BodyMeasurementPoint[];
+}
+
+export type BodyResponse = BodySummary;
+
+/** `GET /api/exercise/measurements` row (`MeasurementWire`). */
+export interface MeasurementWire {
+  date: string;
+  weight_kg: number;
+  body_fat_pct: number | null;
+  waist_cm: number | null;
+  notes: string | null;
+  source: string;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+/** `PUT /api/exercise/measurements` upsert by `(user, date)`. Omitted `date`
+ * defaults to today in America/Bogotá; omitted optional fields clear to NULL
+ * (PUT semantics). UI always sends `source: "manual"`. */
+export interface PutMeasurementBody {
+  date?: string;
+  weight_kg: number | string;
+  body_fat_pct?: number | string | null;
+  waist_cm?: number | string | null;
+  notes?: string | null;
+  source?: "manual" | "agent" | "import" | string;
+}
+
+/** `PATCH /api/exercise/measurements/{date}` partial update. Absent keeps the
+ * stored value; explicit `null` clears a nullable field. */
+export interface PatchMeasurementBody {
+  weight_kg?: number | string;
+  body_fat_pct?: number | string | null;
+  waist_cm?: number | string | null;
+  notes?: string | null;
+  source?: "manual" | "agent" | "import" | string;
+}
+
+export interface ExerciseMeasurementListParams {
+  from?: string;
+  to?: string;
 }
 
 /** Manual routine item (backend `WorkoutItemInput`). */
@@ -659,6 +794,32 @@ export function exerciseStatsKey(range: ExerciseStatsRange): string {
   return `exercise/stats?range=${range}`;
 }
 
+/** Deterministic query string for `GET /api/exercise/body` (default `90d`). */
+export function exerciseBodyQuery(range: ExerciseBodyRange = "90d"): string {
+  return `range=${encodeURIComponent(range)}`;
+}
+
+export function exerciseBodyKey(range: ExerciseBodyRange = "90d"): string {
+  return `exercise/body?${exerciseBodyQuery(range)}`;
+}
+
+/** Deterministic query string for `GET /api/exercise/measurements`. */
+export function exerciseMeasurementsQuery(
+  params: ExerciseMeasurementListParams = {},
+): string {
+  const search = new URLSearchParams();
+  appendQueryValue(search, "from", params.from);
+  appendQueryValue(search, "to", params.to);
+  return search.toString();
+}
+
+export function exerciseMeasurementsKey(
+  params: ExerciseMeasurementListParams = {},
+): string {
+  const query = exerciseMeasurementsQuery(params);
+  return query ? `exercise/measurements?${query}` : "exercise/measurements";
+}
+
 export function exerciseCatalogDetailKey(exerciseId: string): string {
   return `exercise/catalog/${encodeURIComponent(exerciseId)}`;
 }
@@ -748,6 +909,92 @@ export function updateExerciseProfile(
   body: UpdateProfileBody,
 ): Promise<ExerciseProfileWire> {
   return apiPut<ExerciseProfileWire>("/exercise/profile", body);
+}
+
+/** `GET /api/exercise/body?range=` — shared body summary + range history.
+ * Defaults to the backend default `90d`; all numbers come from the single
+ * backend calculation service (UI/MCP parity). */
+export function getExerciseBody(
+  range: ExerciseBodyRange = "90d",
+): Promise<BodySummary> {
+  return apiGet<BodySummary>(`/exercise/body?${exerciseBodyQuery(range)}`);
+}
+
+export function useExerciseBody(range: ExerciseBodyRange = "90d") {
+  return useSWR<BodySummary>(
+    exerciseBodyKey(range),
+    () => getExerciseBody(range),
+    config,
+  );
+}
+
+/** `GET /api/exercise/measurements?from=&to=` — ascending user-scoped rows. */
+export function listExerciseMeasurements(
+  params: ExerciseMeasurementListParams = {},
+): Promise<MeasurementWire[]> {
+  const query = exerciseMeasurementsQuery(params);
+  return apiGet<MeasurementWire[]>(
+    `/exercise/measurements${query ? `?${query}` : ""}`,
+  );
+}
+
+export function useExerciseMeasurements(
+  params: ExerciseMeasurementListParams = {},
+) {
+  return useSWR<MeasurementWire[]>(
+    exerciseMeasurementsKey(params),
+    () => listExerciseMeasurements(params),
+    config,
+  );
+}
+
+/** `PUT /api/exercise/measurements` — upsert one measurement per day. */
+export function putExerciseMeasurement(
+  body: PutMeasurementBody,
+): Promise<MeasurementWire> {
+  return apiPut<MeasurementWire>("/exercise/measurements", body);
+}
+
+/** `PATCH /api/exercise/measurements/{date}` — partial update by natural key;
+ * explicit `null` clears nullable fields. */
+export function patchExerciseMeasurement(
+  date: string,
+  body: PatchMeasurementBody,
+): Promise<MeasurementWire> {
+  return apiPatch<MeasurementWire>(
+    `/exercise/measurements/${encodeURIComponent(date)}`,
+    body,
+  );
+}
+
+/** `DELETE /api/exercise/measurements/{date}`. */
+export function deleteExerciseMeasurement(date: string): Promise<void> {
+  return apiDelete(`/exercise/measurements/${encodeURIComponent(date)}`);
+}
+
+/** Body/measurement mutations bound to the active SWR cache: every mutation
+ * revalidates the whole `exercise/` prefix after success. */
+export function useExerciseBodyActions() {
+  const { mutate } = useSWRConfig();
+  return {
+    async saveMeasurement(body: PutMeasurementBody): Promise<MeasurementWire> {
+      const result = await putExerciseMeasurement(body);
+      await mutate(isExerciseKey);
+      return result;
+    },
+    async updateMeasurement(
+      date: string,
+      body: PatchMeasurementBody,
+    ): Promise<MeasurementWire> {
+      const result = await patchExerciseMeasurement(date, body);
+      await mutate(isExerciseKey);
+      return result;
+    },
+    async removeMeasurement(date: string): Promise<void> {
+      await deleteExerciseMeasurement(date);
+      await mutate(isExerciseKey);
+    },
+  };
 }
 
 /** `GET /api/exercise/workouts?from=&to=` (pass `null` to hold the read). */

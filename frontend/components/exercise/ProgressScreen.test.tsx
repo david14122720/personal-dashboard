@@ -3,7 +3,13 @@ import { SWRConfig } from "swr";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
-import type { ExerciseSessionWire, ExerciseStatsWire } from "@/lib/api/exercise";
+import type {
+  BodyMeasurementPoint,
+  BodySummary,
+  ExerciseSessionWire,
+  ExerciseStatsWire,
+  MeasurementWire,
+} from "@/lib/api/exercise";
 
 vi.mock("next/link", () => ({
   default: ({ href, children, ...rest }: { href: string; children: React.ReactNode }) => (
@@ -246,14 +252,212 @@ const sessions: ExerciseSessionWire[] = [
   },
 ];
 
+
+function makeBody(overrides: Partial<BodySummary> = {}): BodySummary {
+  return {
+    today: "2026-12-19",
+    height_cm: 180,
+    height: 180,
+    age: 36,
+    current_weight: 70.5,
+    bmi: 22.6,
+    bmi_category: "normal",
+    bmi_note: null,
+    bmr_kcal: 1650,
+    bmr_source: "estimation",
+    bmr_label: "estimación",
+    tdee_kcal: 2558,
+    tdee_label: "estimación",
+    activity_factor: 1.55,
+    target_weight: 68,
+    distance_to_target: -2.5,
+    trend: {
+      change_7d: -0.5,
+      change_30d: -1.5,
+      change_90d: null,
+      weekly_rate_kg: -0.3,
+      moving_average_7d: [
+        { date: "2026-12-10", weight: 72 },
+        { date: "2026-12-15", weight: 71.5 },
+        { date: "2026-12-19", weight: 70.8 },
+      ],
+      target_weight: 68,
+      distance_to_target: -2.5,
+      latest_date: "2026-12-19",
+      days_since_last: 0,
+    },
+    missing_fields: [],
+    hints: ["Llevas 3 días con adherencia alta: mantené una progresión conservadora."],
+    profile_complete: true,
+    range: { days: 30, from: "2026-11-20", to: "2026-12-19" },
+    measurements: [
+      {
+        date: "2026-12-10",
+        weight: 72,
+        body_fat: 24,
+        waist: 84,
+        notes: "Inicio",
+        source: "manual",
+      },
+      {
+        date: "2026-12-15",
+        weight: 71,
+        body_fat: 23.5,
+        waist: 83,
+        notes: null,
+        source: "agent",
+      },
+      {
+        date: "2026-12-19",
+        weight: 70.5,
+        body_fat: 23,
+        waist: 82,
+        notes: "En ayunas",
+        source: "manual",
+      },
+    ],
+    ...overrides,
+  };
+}
+
+function makeMeasurementWire(
+  date: string,
+  body: Record<string, unknown>,
+  fallback?: BodyMeasurementPoint,
+): MeasurementWire {
+  const weight = Number(body.weight_kg ?? fallback?.weight ?? 70);
+  const bodyFat =
+    body.body_fat_pct === undefined
+      ? fallback?.body_fat ?? null
+      : body.body_fat_pct === null
+        ? null
+        : Number(body.body_fat_pct);
+  const waist =
+    body.waist_cm === undefined
+      ? fallback?.waist ?? null
+      : body.waist_cm === null
+        ? null
+        : Number(body.waist_cm);
+  const notes =
+    body.notes === undefined
+      ? fallback?.notes ?? null
+      : body.notes === null
+        ? null
+        : String(body.notes).trim() || null;
+  return {
+    date,
+    weight_kg: weight,
+    body_fat_pct: bodyFat,
+    waist_cm: waist,
+    notes,
+    source: String(body.source ?? fallback?.source ?? "manual"),
+  };
+}
+
 let currentRange = "30d";
 let failStats = false;
 let statsGate: Promise<void> | null = null;
+let bodyState: BodySummary = makeBody();
+let bodyGate: Promise<void> | null = null;
+let failBody = false;
+let deleteError: { code: string; message: string } | null = null;
 const statsRequests: string[] = [];
 const sessionRequests: string[] = [];
 const historyRequests: string[] = [];
+const bodyRequests: string[] = [];
+const bodyPutBodies: Record<string, unknown>[] = [];
+const bodyPatchCalls: Array<{ date: string; body: Record<string, unknown> }> = [];
+const bodyDeletes: string[] = [];
 
 const server = setupServer(
+  http.get("http://test.local/api/exercise/body", async ({ request }) => {
+    const url = new URL(request.url);
+    bodyRequests.push(url.searchParams.get("range") ?? "90d");
+    if (bodyGate) await bodyGate;
+    if (failBody) {
+      return HttpResponse.json({ code: "INTERNAL_ERROR", message: "boom" }, { status: 500 });
+    }
+    return HttpResponse.json(bodyState);
+  }),
+  http.put("http://test.local/api/exercise/measurements", async ({ request }) => {
+    const body = (await request.json()) as Record<string, unknown>;
+    bodyPutBodies.push(body);
+    const date = String(body.date ?? "2026-12-19");
+    const point: BodyMeasurementPoint = {
+      date,
+      weight: Number(body.weight_kg),
+      body_fat: body.body_fat_pct != null ? Number(body.body_fat_pct) : null,
+      waist: body.waist_cm != null ? Number(body.waist_cm) : null,
+      notes: (body.notes as string | null) ?? null,
+      source: String(body.source ?? "manual"),
+    };
+    bodyState = {
+      ...bodyState,
+      current_weight: point.weight,
+      measurements: [
+        ...bodyState.measurements.filter((entry) => entry.date !== date),
+        point,
+      ].sort((a, b) => a.date.localeCompare(b.date)),
+    };
+    return HttpResponse.json({
+      date,
+      weight_kg: point.weight,
+      body_fat_pct: point.body_fat,
+      waist_cm: point.waist,
+      notes: point.notes,
+      source: point.source,
+    });
+  }),
+  http.patch(
+    "http://test.local/api/exercise/measurements/:date",
+    async ({ params, request }) => {
+      const date = params.date as string;
+      const body = (await request.json()) as Record<string, unknown>;
+      bodyPatchCalls.push({ date, body });
+      const existing = bodyState.measurements.find((entry) => entry.date === date);
+      if (!existing) {
+        return HttpResponse.json(
+          { code: "NOT_FOUND", message: "Medición no encontrada" },
+          { status: 404 },
+        );
+      }
+      const updated = makeMeasurementWire(date, body, existing);
+      const point: BodyMeasurementPoint = {
+        date,
+        weight: updated.weight_kg,
+        body_fat: updated.body_fat_pct,
+        waist: updated.waist_cm,
+        notes: updated.notes,
+        source: updated.source,
+      };
+      bodyState = {
+        ...bodyState,
+        current_weight:
+          bodyState.measurements[bodyState.measurements.length - 1]?.date === date
+            ? point.weight
+            : bodyState.current_weight,
+        measurements: bodyState.measurements.map((entry) =>
+          entry.date === date ? point : entry,
+        ),
+      };
+      return HttpResponse.json(updated);
+    },
+  ),
+  http.delete(
+    "http://test.local/api/exercise/measurements/:date",
+    ({ params }) => {
+      const date = params.date as string;
+      if (deleteError) {
+        return HttpResponse.json(deleteError, { status: 422 });
+      }
+      bodyDeletes.push(date);
+      bodyState = {
+        ...bodyState,
+        measurements: bodyState.measurements.filter((entry) => entry.date !== date),
+      };
+      return new HttpResponse(null, { status: 204 });
+    },
+  ),
   http.get("http://test.local/api/exercise/stats", async ({ request }) => {
     const url = new URL(request.url);
     const range = url.searchParams.get("range") ?? "30d";
@@ -333,9 +537,17 @@ beforeEach(() => {
   currentRange = "30d";
   failStats = false;
   statsGate = null;
+  bodyState = makeBody();
+  bodyGate = null;
+  failBody = false;
+  deleteError = null;
   statsRequests.length = 0;
   sessionRequests.length = 0;
   historyRequests.length = 0;
+  bodyRequests.length = 0;
+  bodyPutBodies.length = 0;
+  bodyPatchCalls.length = 0;
+  bodyDeletes.length = 0;
 });
 afterEach(() => {
   server.resetHandlers();
@@ -537,5 +749,269 @@ describe("ProgressScreen metrics and charts", () => {
     failStats = false;
     fireEvent.click(screen.getByRole("button", { name: "Reintentar" }));
     expect(await screen.findByText("Pecho sin trabajar hace 5 días")).toBeInTheDocument();
+  });
+});
+
+describe("ProgressScreen body data section (T13/S1)", () => {
+  function bodyKpi(label: string): HTMLElement {
+    const region = screen.getByRole("region", { name: "Indicadores corporales" });
+    const node = within(region).getByText(label).closest("article");
+    if (!node) throw new Error(`Body KPI ${label} not found`);
+    return node;
+  }
+
+  it("renders body KPIs, estimates, 30-day change, chart series/target, history and hints", async () => {
+    renderScreen();
+    await screen.findByText("Pecho sin trabajar hace 5 días");
+    await waitFor(() => expect(bodyRequests).toContain("30d"));
+
+    expect(screen.getByRole("region", { name: "Datos corporales" })).toBeInTheDocument();
+    expect(screen.getByText("El IMC no distingue músculo de grasa y las calorías son estimaciones")).toBeInTheDocument();
+
+    expect(bodyKpi("Peso")).toHaveTextContent(/70,5\s*kg/);
+    expect(bodyKpi("Peso")).toHaveTextContent("Cambio 30 días: -1,5 kg");
+    expect(bodyKpi("IMC")).toHaveTextContent("22,6");
+    expect(bodyKpi("IMC")).toHaveTextContent("Normal");
+    expect(bodyKpi("TMB")).toHaveTextContent(/1\.650\s*kcal\/día/);
+    expect(bodyKpi("TMB")).toHaveTextContent("estimación");
+    expect(bodyKpi("Gasto total")).toHaveTextContent(/2\.558\s*kcal\/día/);
+    expect(bodyKpi("Gasto total")).toHaveTextContent("estimación");
+
+    const chart = screen.getByRole("img", {
+      name: /Gráfica de peso: .*19 de dic: 70,5 kg \(promedio 7 días: 70,8 kg\).*peso objetivo: 68 kg/,
+    });
+    expect(chart).toBeInTheDocument();
+    const legend = screen.getByRole("list", { name: "Series de la gráfica de peso" });
+    expect(within(legend).getByText("Peso")).toBeInTheDocument();
+    expect(within(legend).getByText("Promedio móvil 7 días")).toBeInTheDocument();
+    expect(within(legend).getByText("Peso objetivo")).toBeInTheDocument();
+
+    const table = screen.getByRole("table", {
+      name: "Mediciones corporales registradas en el rango elegido",
+    });
+    const row = within(table).getByRole("row", { name: /19 de diciembre/ });
+    expect(within(row).getByText("70,5 kg")).toBeInTheDocument();
+    expect(within(row).getByText("23 %")).toBeInTheDocument();
+    expect(within(row).getByText("82 cm")).toBeInTheDocument();
+    expect(within(row).getByText("En ayunas")).toBeInTheDocument();
+    expect(within(row).getByText("Manual")).toBeInTheDocument();
+    const agentRow = within(table).getByRole("row", { name: /15 de diciembre/ });
+    expect(within(agentRow).getByText("Agente")).toBeInTheDocument();
+
+    const hints = screen.getByRole("list", { name: "Señales corporales" });
+    expect(
+      within(hints).getByText(
+        "Llevas 3 días con adherencia alta: mantené una progresión conservadora.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("shows the manual BMR label and the exact missing-fields card for incomplete body data", async () => {
+    const base = makeBody();
+    bodyState = makeBody({
+      bmr_kcal: 1500,
+      bmr_source: "manual",
+      bmr_label: "manual",
+      tdee_kcal: 2325,
+      tdee_label: "estimación",
+      profile_complete: false,
+      missing_fields: [
+        "height_cm",
+        "birth_date",
+        "weight_kg",
+        "sex_for_formula",
+        "activity_level",
+      ],
+      trend: { ...base.trend, change_30d: null },
+    });
+    renderScreen();
+    await screen.findByText("Pecho sin trabajar hace 5 días");
+
+    expect(bodyKpi("TMB")).toHaveTextContent(/1\.500\s*kcal\/día/);
+    expect(bodyKpi("TMB")).toHaveTextContent("manual");
+    expect(bodyKpi("Gasto total")).toHaveTextContent(/2\.325\s*kcal\/día/);
+    expect(bodyKpi("Gasto total")).toHaveTextContent("estimación");
+    expect(bodyKpi("Peso")).toHaveTextContent("Cambio 30 días: —");
+
+    expect(screen.getByText("Faltan datos corporales")).toBeInTheDocument();
+    expect(
+      screen.getByText("Para calcular IMC, TMB y gasto total faltan estos datos:"),
+    ).toBeInTheDocument();
+    const missing = screen.getByRole("list", { name: "Datos faltantes" });
+    for (const label of [
+      "Altura (cm)",
+      "Fecha de nacimiento",
+      "Peso actual",
+      "Sexo para la fórmula",
+      "Nivel de actividad",
+    ]) {
+      expect(within(missing).getByText(label)).toBeInTheDocument();
+    }
+  });
+
+  it("renders the empty body state honestly with dashes and empty chart/history", async () => {
+    bodyState = makeBody({
+      height_cm: null,
+      height: null,
+      age: null,
+      current_weight: null,
+      bmi: null,
+      bmi_category: null,
+      bmi_note: null,
+      bmr_kcal: null,
+      bmr_source: null,
+      bmr_label: null,
+      tdee_kcal: null,
+      tdee_label: null,
+      activity_factor: null,
+      target_weight: null,
+      distance_to_target: null,
+      trend: {
+        change_7d: null,
+        change_30d: null,
+        change_90d: null,
+        weekly_rate_kg: null,
+        moving_average_7d: [],
+        target_weight: null,
+        distance_to_target: null,
+        latest_date: null,
+        days_since_last: null,
+      },
+      missing_fields: [
+        "height_cm",
+        "birth_date",
+        "weight_kg",
+        "sex_for_formula",
+        "activity_level",
+      ],
+      hints: [],
+      profile_complete: false,
+      measurements: [],
+    });
+    renderScreen();
+    await screen.findByText("Pecho sin trabajar hace 5 días");
+
+    for (const label of ["Peso", "IMC", "TMB", "Gasto total"]) {
+      expect(bodyKpi(label)).toHaveTextContent("—");
+    }
+    expect(bodyKpi("Peso")).toHaveTextContent("Cambio 30 días: —");
+    expect(screen.getByText("Sin mediciones de peso")).toBeInTheDocument();
+    expect(screen.getByText("Sin mediciones registradas")).toBeInTheDocument();
+    expect(screen.queryByRole("list", { name: "Señales corporales" })).toBeNull();
+    expect(
+      screen.getByText("El IMC no distingue músculo de grasa y las calorías son estimaciones"),
+    ).toBeInTheDocument();
+  });
+
+  it("edits a measurement via PATCH and revalidates the exercise body", async () => {
+    renderScreen();
+    await screen.findByText("Pecho sin trabajar hace 5 días");
+    const row = await screen.findByRole("row", { name: /19 de diciembre/ });
+    fireEvent.click(within(row).getByRole("button", { name: /Editar medición/ }));
+
+    const dialog = screen.getByRole("dialog", { name: "Editar medición" });
+    expect(within(dialog).getByLabelText("Fecha")).toHaveValue("2026-12-19");
+    fireEvent.change(within(dialog).getByLabelText("Peso (kg)"), {
+      target: { value: "69.5" },
+    });
+    fireEvent.change(within(dialog).getByLabelText("Grasa corporal (%)"), {
+      target: { value: "" },
+    });
+    fireEvent.change(within(dialog).getByLabelText("Notas"), {
+      target: { value: "" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Guardar cambios" }));
+
+    await waitFor(() => expect(bodyPatchCalls).toHaveLength(1));
+    expect(bodyPatchCalls[0]).toEqual({
+      date: "2026-12-19",
+      body: {
+        weight_kg: 69.5,
+        body_fat_pct: null,
+        waist_cm: 82,
+        notes: null,
+      },
+    });
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "Medición actualizada.",
+    );
+    await waitFor(() => expect(bodyRequests.length).toBeGreaterThanOrEqual(2));
+    const updatedRow = await screen.findByRole("row", { name: /19 de diciembre/ });
+    expect(within(updatedRow).getByText("69,5 kg")).toBeInTheDocument();
+    expect(within(updatedRow).getAllByText("—").length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("confirms deletion before DELETE and removes the measurement", async () => {
+    renderScreen();
+    await screen.findByText("Pecho sin trabajar hace 5 días");
+    const row = await screen.findByRole("row", { name: /19 de diciembre/ });
+    fireEvent.click(within(row).getByRole("button", { name: /Eliminar medición/ }));
+    expect(bodyDeletes).toHaveLength(0);
+
+    const confirm = screen.getByRole("group", {
+      name: /Confirmar eliminación de la medición/,
+    });
+    expect(confirm).toHaveTextContent("¿Eliminar la medición del");
+    fireEvent.click(within(confirm).getByRole("button", { name: "Sí, eliminar" }));
+
+    await waitFor(() => expect(bodyDeletes).toEqual(["2026-12-19"]));
+    expect(await screen.findByRole("status")).toHaveTextContent("Medición eliminada.");
+    await waitFor(() =>
+      expect(screen.queryByRole("row", { name: /19 de diciembre/ })).toBeNull(),
+    );
+  });
+
+  it("keeps the measurement and shows an error when DELETE fails", async () => {
+    deleteError = {
+      code: "VALIDATION_ERROR",
+      message: "No se puede eliminar esta medición.",
+    };
+    renderScreen();
+    await screen.findByText("Pecho sin trabajar hace 5 días");
+    const row = await screen.findByRole("row", { name: /19 de diciembre/ });
+    fireEvent.click(within(row).getByRole("button", { name: /Eliminar medición/ }));
+    const confirm = screen.getByRole("group", {
+      name: /Confirmar eliminación de la medición/,
+    });
+    fireEvent.click(within(confirm).getByRole("button", { name: "Sí, eliminar" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "No se puede eliminar esta medición.",
+    );
+    expect(bodyDeletes).toHaveLength(0);
+    expect(screen.getByRole("row", { name: /19 de diciembre/ })).toBeInTheDocument();
+  });
+
+  it("opens the shared weight modal from Progreso, PUTs a measurement and revalidates body", async () => {
+    renderScreen();
+    await screen.findByText("Pecho sin trabajar hace 5 días");
+    fireEvent.click(screen.getByRole("button", { name: "Registrar peso" }));
+    const dialog = screen.getByRole("dialog", { name: "Registrar peso" });
+    fireEvent.change(within(dialog).getByLabelText("Peso (kg)"), {
+      target: { value: "69.8" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Guardar peso" }));
+
+    await waitFor(() => expect(bodyPutBodies).toHaveLength(1));
+    expect(bodyPutBodies[0]).toMatchObject({ weight_kg: 69.8, source: "manual" });
+    expect(String(bodyPutBodies[0].date)).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    expect(await screen.findByRole("status")).toHaveTextContent("Peso registrado.");
+    await waitFor(() => expect(bodyRequests.length).toBeGreaterThanOrEqual(2));
+  });
+
+  it("renders a body load error with retry while keeping progress metrics visible", async () => {
+    failBody = true;
+    renderScreen();
+    expect(await screen.findByText("Pecho sin trabajar hace 5 días")).toBeInTheDocument();
+    expect(
+      await screen.findByText("No se pudieron cargar tus datos corporales"),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Registrar peso" })).toBeInTheDocument();
+
+    failBody = false;
+    fireEvent.click(screen.getByRole("button", { name: "Reintentar" }));
+    await waitFor(() => expect(bodyRequests.length).toBeGreaterThanOrEqual(2));
+    expect(await screen.findByText("Evolución del peso")).toBeInTheDocument();
+    expect(screen.getByText("Normal")).toBeInTheDocument();
   });
 });

@@ -7,24 +7,36 @@ import {
   createExerciseCatalog,
   createExerciseWorkoutFromTemplate,
   deleteExerciseCatalog,
+  deleteExerciseMeasurement,
   deleteExerciseWorkout,
   deleteExerciseWorkoutItem,
   duplicateExerciseWorkout,
+  exerciseBodyKey,
+  exerciseBodyQuery,
   exerciseCatalogKey,
   exerciseCatalogQuery,
+  exerciseMeasurementsKey,
+  exerciseMeasurementsQuery,
   exerciseWorkoutDetailKey,
   exerciseWorkoutListQuery,
   exerciseWorkoutsKey,
+  getExerciseBody,
   getExerciseWorkout,
+  listExerciseMeasurements,
   patchExerciseCatalog,
+  patchExerciseMeasurement,
   patchExerciseWorkout,
   patchExerciseWorkoutItem,
   patchExerciseWorkoutStatus,
+  putExerciseMeasurement,
   reorderExerciseWorkoutItems,
   replaceExerciseWorkoutItems,
   saveExerciseWorkoutAsTemplate,
+  updateExerciseProfile,
+  type BodySummary,
   type ExerciseCatalogWire,
   type ExerciseWorkoutWire,
+  type MeasurementWire,
 } from "./exercise";
 
 const server = setupServer();
@@ -331,3 +343,209 @@ describe("exercise workout API functions", () => {
     expect(createCalls[0].body).toEqual({ date: "2026-12-22" });
   });
 });
+
+const bodyPayload: BodySummary = {
+  today: "2026-12-19",
+  height_cm: 180,
+  height: 180,
+  age: 36,
+  current_weight: 70.5,
+  bmi: 21.8,
+  bmi_category: "normal",
+  bmi_note: null,
+  bmr_kcal: 1650,
+  bmr_source: "estimation",
+  bmr_label: "estimación",
+  tdee_kcal: 2558,
+  tdee_label: "estimación",
+  activity_factor: 1.55,
+  target_weight: 68,
+  distance_to_target: -2.5,
+  trend: {
+    change_7d: null,
+    change_30d: -1.5,
+    change_90d: null,
+    weekly_rate_kg: null,
+    moving_average_7d: [{ date: "2026-12-19", weight: 70.5 }],
+    target_weight: 68,
+    distance_to_target: -2.5,
+    latest_date: "2026-12-19",
+    days_since_last: 0,
+  },
+  missing_fields: [],
+  hints: [],
+  profile_complete: true,
+  range: { days: 30, from: "2026-11-20", to: "2026-12-19" },
+  measurements: [
+    {
+      date: "2026-12-19",
+      weight: 70.5,
+      body_fat: 23,
+      waist: 82,
+      notes: "En ayunas",
+      source: "manual",
+    },
+  ],
+};
+
+const measurementPayload: MeasurementWire = {
+  date: "2026-12-19",
+  weight_kg: 70.5,
+  body_fat_pct: 22.5,
+  waist_cm: 82,
+  notes: "En ayunas",
+  source: "manual",
+};
+
+describe("exercise body and measurements API (T13/S1)", () => {
+  it("builds body and measurement SWR keys under exercise/", () => {
+    expect(exerciseBodyQuery()).toBe("range=90d");
+    expect(exerciseBodyQuery("30d")).toBe("range=30d");
+    expect(exerciseBodyKey()).toBe("exercise/body?range=90d");
+    expect(exerciseBodyKey("14d")).toBe("exercise/body?range=14d");
+    expect(exerciseMeasurementsQuery()).toBe("");
+    expect(exerciseMeasurementsQuery({ from: "2026-12-01", to: "2026-12-19" })).toBe(
+      "from=2026-12-01&to=2026-12-19",
+    );
+    expect(exerciseMeasurementsKey()).toBe("exercise/measurements");
+    expect(exerciseMeasurementsKey({ to: "2026-12-19" })).toBe(
+      "exercise/measurements?to=2026-12-19",
+    );
+  });
+
+  it("fetches the shared body summary and measurement list via GET", async () => {
+    const bodyCalls = captureServer(
+      "GET",
+      "/api/exercise/body?range=30d",
+      bodyPayload,
+    );
+    await expect(getExerciseBody("30d")).resolves.toEqual(bodyPayload);
+    expect(bodyCalls).toEqual([
+      { method: "GET", path: "/api/exercise/body", body: null },
+    ]);
+
+    const listCalls = captureServer(
+      "GET",
+      "/api/exercise/measurements?from=2026-12-01&to=2026-12-19",
+      [measurementPayload],
+    );
+    await expect(
+      listExerciseMeasurements({ from: "2026-12-01", to: "2026-12-19" }),
+    ).resolves.toEqual([measurementPayload]);
+    expect(listCalls).toEqual([
+      {
+        method: "GET",
+        path: "/api/exercise/measurements",
+        body: null,
+      },
+    ]);
+  });
+
+  it("upserts, patches and deletes measurements against the user-scoped routes", async () => {
+    const putCalls = captureServer(
+      "PUT",
+      "/api/exercise/measurements",
+      measurementPayload,
+    );
+    const putBody = {
+      date: "2026-12-19",
+      weight_kg: 70.5,
+      body_fat_pct: 22.5,
+      waist_cm: 82,
+      notes: "En ayunas",
+      source: "manual" as const,
+    };
+    await expect(putExerciseMeasurement(putBody)).resolves.toEqual(
+      measurementPayload,
+    );
+    expect(putCalls).toEqual([
+      {
+        method: "PUT",
+        path: "/api/exercise/measurements",
+        body: putBody,
+      },
+    ]);
+
+    const patchCalls = captureServer(
+      "PATCH",
+      "/api/exercise/measurements/2026-12-19",
+      { ...measurementPayload, body_fat_pct: null, notes: null },
+    );
+    await patchExerciseMeasurement("2026-12-19", {
+      weight_kg: 69.5,
+      body_fat_pct: null,
+      waist_cm: 81,
+      notes: null,
+    });
+    expect(patchCalls).toEqual([
+      {
+        method: "PATCH",
+        path: "/api/exercise/measurements/2026-12-19",
+        body: {
+          weight_kg: 69.5,
+          body_fat_pct: null,
+          waist_cm: 81,
+          notes: null,
+        },
+      },
+    ]);
+
+    const deleteCalls = captureServer(
+      "DELETE",
+      "/api/exercise/measurements/2026-12-19",
+      null,
+      204,
+    );
+    await expect(deleteExerciseMeasurement("2026-12-19")).resolves.toBeUndefined();
+    expect(deleteCalls).toEqual([
+      {
+        method: "DELETE",
+        path: "/api/exercise/measurements/2026-12-19",
+        body: null,
+      },
+    ]);
+  });
+
+  it("sends the extended body fields in the full-replace profile PUT", async () => {
+    const calls = captureServer("PUT", "/api/exercise/profile", {
+      user_id: "u1",
+      equipment: [],
+      level: null,
+      goals: null,
+      limitations: null,
+      days_per_week: null,
+      default_minutes: null,
+      notes: null,
+      height_cm: 180,
+      birth_date: "1990-05-10",
+      sex_for_formula: "male",
+      activity_level: "moderate",
+      target_weight_kg: 68,
+      bmr_override_kcal: null,
+      created_at: "2026-12-19T12:00:00Z",
+      updated_at: "2026-12-19T12:00:00Z",
+    });
+    const body = {
+      equipment: [],
+      level: null,
+      goals: null,
+      limitations: null,
+      days_per_week: null,
+      default_minutes: null,
+      notes: null,
+      height_cm: 180,
+      birth_date: "1990-05-10",
+      sex_for_formula: "male" as const,
+      activity_level: "moderate" as const,
+      target_weight_kg: 68,
+      bmr_override_kcal: null,
+    };
+    await updateExerciseProfile(body);
+    expect(calls[0]).toEqual({
+      method: "PUT",
+      path: "/api/exercise/profile",
+      body,
+    });
+  });
+});
+

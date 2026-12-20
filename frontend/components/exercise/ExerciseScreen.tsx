@@ -49,6 +49,7 @@ import RoutinePlan from "./RoutinePlan";
 import SessionFeedbackModal from "./SessionFeedbackModal";
 import SessionFocusStage, { setLogKey } from "./SessionFocusStage";
 import UpcomingDays from "./UpcomingDays";
+import WeightLogModal from "./WeightLogModal";
 
 const MONO_LABEL = "font-mono text-[11px] font-bold uppercase tracking-[0.08em]";
 const CHIP =
@@ -180,6 +181,7 @@ export default function ExerciseScreen() {
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const [skipConfirmOpen, setSkipConfirmOpen] = useState(false);
   const [feedbackOpen, setFeedbackOpen] = useState(false);
+  const [weightOpen, setWeightOpen] = useState(false);
   const [finishedToday, setFinishedToday] = useState(false);
   const [skippedToday, setSkippedToday] = useState(false);
 
@@ -424,13 +426,25 @@ export default function ExerciseScreen() {
           </h1>
           <p className="mt-0.5 text-sm leading-5 text-muted">{subtitle}</p>
         </div>
-        <span className="inline-flex w-fit shrink-0 items-center gap-2 rounded-full border border-signal/30 bg-signal/10 px-3 py-1.5 font-mono text-xs leading-4 text-signal-soft">
-          <span
-            aria-hidden="true"
-            className="h-1.5 w-1.5 animate-glow-pulse rounded-full bg-signal shadow-[0_0_8px_#38bdf8] motion-reduce:animate-none"
-          />
-          {sessionPill}
-        </span>
+        <div className="flex flex-wrap items-center gap-2 sm:justify-end">
+          <button
+            type="button"
+            onClick={() => {
+              clearFeedback();
+              setWeightOpen(true);
+            }}
+            className={`${deck.signalAction} min-h-11`}
+          >
+            {t("exercise.body.registerWeight")}
+          </button>
+          <span className="inline-flex w-fit shrink-0 items-center gap-2 rounded-full border border-signal/30 bg-signal/10 px-3 py-1.5 font-mono text-xs leading-4 text-signal-soft">
+            <span
+              aria-hidden="true"
+              className="h-1.5 w-1.5 animate-glow-pulse rounded-full bg-signal shadow-[0_0_8px_#38bdf8] motion-reduce:animate-none"
+            />
+            {sessionPill}
+          </span>
+        </div>
       </header>
 
       {errorMessage ? (
@@ -640,6 +654,13 @@ export default function ExerciseScreen() {
         <SessionFeedbackModal
           onClose={() => setFeedbackOpen(false)}
           onSubmit={handleFeedbackSubmit}
+        />
+      ) : null}
+
+      {weightOpen ? (
+        <WeightLogModal
+          onClose={() => setWeightOpen(false)}
+          onSaved={(message) => setSuccessMessage(message)}
         />
       ) : null}
     </ExerciseFrame>

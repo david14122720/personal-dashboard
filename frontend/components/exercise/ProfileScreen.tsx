@@ -9,11 +9,20 @@ import { serverMessage } from "@/lib/api/client";
 import {
   isExerciseKey,
   updateExerciseProfile,
+  useExerciseBody,
   useExerciseProfile,
+  type BodySummary,
+  type ExerciseActivityLevel,
   type ExerciseProfileWire,
+  type ExerciseSexForFormula,
   type UpdateProfileBody,
 } from "@/lib/api/exercise";
-import { toStringList } from "@/lib/exercise/exercise";
+import {
+  isValidBirthDate,
+  parseOptionalDecimalInRange,
+  parseOptionalIntegerInRange,
+} from "@/lib/exercise/body";
+import { isYmd, todayInBogota, toStringList } from "@/lib/exercise/exercise";
 import {
   EQUIPMENT_TOKENS,
   LEVEL_TOKENS,
@@ -22,6 +31,7 @@ import {
 } from "@/lib/exercise/options";
 import { t } from "@/lib/i18n";
 import ExerciseSubNav from "./ExerciseSubNav";
+import WeightLogModal from "./WeightLogModal";
 
 const LABEL_CLASS = "text-xs font-semibold text-instrument-dim";
 const FIELD_CLASS = `${deck.fieldInput} text-sm`;
@@ -49,7 +59,13 @@ function parseOptionalInt(raw: string): { value: number | null; invalid: boolean
   return { value, invalid: false };
 }
 
-function ProfileForm({ initialProfile }: { initialProfile: ExerciseProfileWire | null }) {
+function ProfileForm({
+  initialProfile,
+  bodySummary,
+}: {
+  initialProfile: ExerciseProfileWire | null;
+  bodySummary: BodySummary | null;
+}) {
   const { mutate } = useSWRConfig();
   const initialEquipment = toStringList(initialProfile?.equipment);
   const knownSet = new Set<string>(EQUIPMENT_TOKENS);
@@ -61,6 +77,19 @@ function ProfileForm({ initialProfile }: { initialProfile: ExerciseProfileWire |
     typeof initialProfile?.goals === "string"
       ? initialProfile.goals
       : toStringList(initialProfile?.goals).join(", ");
+  const initialSexRaw = (initialProfile?.sex_for_formula ?? "").trim().toLowerCase();
+  const initialSex: ExerciseSexForFormula | "" =
+    initialSexRaw === "male" || initialSexRaw === "female" ? initialSexRaw : "";
+  const initialActivityRaw = (initialProfile?.activity_level ?? "").trim().toLowerCase();
+  const initialActivity: ExerciseActivityLevel | "" = [
+    "sedentary",
+    "light",
+    "moderate",
+    "high",
+    "very_high",
+  ].includes(initialActivityRaw)
+    ? (initialActivityRaw as ExerciseActivityLevel)
+    : "";
 
   const [selectedEquipment, setSelectedEquipment] = useState<string[]>(() => [
     ...EQUIPMENT_TOKENS.filter((token) => initialEquipment.includes(token)),
@@ -76,13 +105,39 @@ function ProfileForm({ initialProfile }: { initialProfile: ExerciseProfileWire |
     initialProfile?.default_minutes != null ? String(initialProfile.default_minutes) : "",
   );
   const [notes, setNotes] = useState(initialProfile?.notes?.trim() ?? "");
+  const [heightCm, setHeightCm] = useState(
+    initialProfile?.height_cm != null ? String(initialProfile.height_cm) : "",
+  );
+  const [birthDate, setBirthDate] = useState(
+    initialProfile?.birth_date ? initialProfile.birth_date.slice(0, 10) : "",
+  );
+  const [sexForFormula, setSexForFormula] = useState<ExerciseSexForFormula | "">(initialSex);
+  const [activityLevel, setActivityLevel] = useState<ExerciseActivityLevel | "">(
+    initialActivity,
+  );
+  const [targetWeightKg, setTargetWeightKg] = useState(
+    initialProfile?.target_weight_kg != null ? String(initialProfile.target_weight_kg) : "",
+  );
+  const [bmrOverrideKcal, setBmrOverrideKcal] = useState(
+    initialProfile?.bmr_override_kcal != null
+      ? String(initialProfile.bmr_override_kcal)
+      : "",
+  );
+  const [weightModalOpen, setWeightModalOpen] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
 
   const extraTokens = selectedEquipment.filter((token) => !knownSet.has(token));
   const equipmentOptions: string[] = [...EQUIPMENT_TOKENS, ...extraTokens];
-  const complete = level.trim() !== "" && limitations.trim() !== "";
+  const heightPreview = parseOptionalDecimalInRange(heightCm, 50, 250);
+  const bmrPreview = parseOptionalIntegerInRange(bmrOverrideKcal, 500, 10000);
+  const complete =
+    !heightPreview.invalid &&
+    heightPreview.value !== null &&
+    isValidBirthDate(birthDate, todayInBogota()) &&
+    bodySummary?.current_weight != null &&
+    (sexForFormula !== "" || (!bmrPreview.invalid && bmrPreview.value !== null));
 
   function toggleEquipment(token: string): void {
     setSelectedEquipment((current) =>
@@ -108,6 +163,32 @@ function ProfileForm({ initialProfile }: { initialProfile: ExerciseProfileWire |
       setError(t("exercise.profile.invalidMinutes"));
       return;
     }
+    const height = parseOptionalDecimalInRange(heightCm, 50, 250);
+    if (height.invalid) {
+      setError(t("exercise.profile.invalidHeight"));
+      return;
+    }
+    const birthTrimmed = birthDate.trim();
+    if (birthTrimmed) {
+      if (!isYmd(birthTrimmed) || birthTrimmed < "1900-01-01") {
+        setError(t("exercise.profile.invalidBirthDate"));
+        return;
+      }
+      if (birthTrimmed > todayInBogota()) {
+        setError(t("exercise.profile.invalidBirthDateFuture"));
+        return;
+      }
+    }
+    const targetWeight = parseOptionalDecimalInRange(targetWeightKg, 20, 500);
+    if (targetWeight.invalid) {
+      setError(t("exercise.profile.invalidTargetWeight"));
+      return;
+    }
+    const bmrOverride = parseOptionalIntegerInRange(bmrOverrideKcal, 500, 10000);
+    if (bmrOverride.invalid) {
+      setError(t("exercise.profile.invalidBmrOverride"));
+      return;
+    }
 
     const orderedEquipment = equipmentOptions.filter((token) =>
       selectedEquipment.includes(token),
@@ -120,6 +201,12 @@ function ProfileForm({ initialProfile }: { initialProfile: ExerciseProfileWire |
       days_per_week: days.value,
       default_minutes: minutes.value,
       notes: notes.trim() ? notes.trim() : null,
+      height_cm: height.value,
+      birth_date: birthTrimmed || null,
+      sex_for_formula: sexForFormula || null,
+      activity_level: activityLevel || null,
+      target_weight_kg: targetWeight.value,
+      bmr_override_kcal: bmrOverride.value,
     };
 
     setPending(true);
@@ -295,6 +382,154 @@ function ProfileForm({ initialProfile }: { initialProfile: ExerciseProfileWire |
           />
         </div>
 
+        <fieldset className="min-w-0 border-0 p-0">
+          <legend className={LABEL_CLASS}>{t("exercise.profile.bodyTitle")}</legend>
+          <p className="mt-1 text-xs leading-4 text-muted">
+            {t("exercise.profile.bodyHint")}
+          </p>
+          <div className="mt-3 grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div className="flex flex-col gap-1.5">
+              <label htmlFor="exercise-profile-height" className={LABEL_CLASS}>
+                {t("exercise.profile.heightLabel")}
+              </label>
+              <input
+                id="exercise-profile-height"
+                type="number"
+                inputMode="decimal"
+                min={50}
+                max={250}
+                step="0.01"
+                value={heightCm}
+                placeholder={t("exercise.profile.heightPlaceholder")}
+                onChange={(event) => setHeightCm(event.target.value)}
+                className={FIELD_CLASS}
+              />
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <label htmlFor="exercise-profile-birth-date" className={LABEL_CLASS}>
+                {t("exercise.profile.birthDateLabel")}
+              </label>
+              <input
+                id="exercise-profile-birth-date"
+                type="date"
+                min="1900-01-01"
+                value={birthDate}
+                onChange={(event) => setBirthDate(event.target.value)}
+                aria-describedby="exercise-profile-birth-date-hint"
+                className={FIELD_CLASS}
+              />
+              <p
+                id="exercise-profile-birth-date-hint"
+                className="text-[11px] leading-4 text-muted"
+              >
+                {t("exercise.profile.birthDateHint")}
+              </p>
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <label htmlFor="exercise-profile-sex" className={LABEL_CLASS}>
+                {t("exercise.profile.sexLabel")}
+              </label>
+              <select
+                id="exercise-profile-sex"
+                value={sexForFormula}
+                onChange={(event) =>
+                  setSexForFormula(event.target.value as ExerciseSexForFormula | "")
+                }
+                aria-describedby="exercise-profile-sex-hint"
+                className={FIELD_CLASS}
+              >
+                <option value="">{t("exercise.profile.sexUnset")}</option>
+                <option value="male">{t("exercise.profile.sexMale")}</option>
+                <option value="female">{t("exercise.profile.sexFemale")}</option>
+              </select>
+              <p id="exercise-profile-sex-hint" className="text-[11px] leading-4 text-muted">
+                {t("exercise.profile.sexHint")}
+              </p>
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <label htmlFor="exercise-profile-activity" className={LABEL_CLASS}>
+                {t("exercise.profile.activityLabel")}
+              </label>
+              <select
+                id="exercise-profile-activity"
+                value={activityLevel}
+                onChange={(event) =>
+                  setActivityLevel(event.target.value as ExerciseActivityLevel | "")
+                }
+                aria-describedby="exercise-profile-activity-hint"
+                className={FIELD_CLASS}
+              >
+                <option value="">{t("exercise.profile.activityUnset")}</option>
+                <option value="sedentary">{t("exercise.profile.activitySedentary")}</option>
+                <option value="light">{t("exercise.profile.activityLight")}</option>
+                <option value="moderate">{t("exercise.profile.activityModerate")}</option>
+                <option value="high">{t("exercise.profile.activityHigh")}</option>
+                <option value="very_high">{t("exercise.profile.activityVeryHigh")}</option>
+              </select>
+              <p id="exercise-profile-activity-hint" className="text-[11px] leading-4 text-muted">
+                {t("exercise.profile.activityHint")}
+              </p>
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <label htmlFor="exercise-profile-target-weight" className={LABEL_CLASS}>
+                {t("exercise.profile.targetWeightLabel")}
+              </label>
+              <input
+                id="exercise-profile-target-weight"
+                type="number"
+                inputMode="decimal"
+                min={20}
+                max={500}
+                step="0.01"
+                value={targetWeightKg}
+                placeholder={t("exercise.profile.targetWeightPlaceholder")}
+                onChange={(event) => setTargetWeightKg(event.target.value)}
+                aria-describedby="exercise-profile-target-weight-hint"
+                className={FIELD_CLASS}
+              />
+              <p
+                id="exercise-profile-target-weight-hint"
+                className="text-[11px] leading-4 text-muted"
+              >
+                {t("exercise.profile.targetWeightHint")}
+              </p>
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <label htmlFor="exercise-profile-bmr-override" className={LABEL_CLASS}>
+                {t("exercise.profile.bmrOverrideLabel")}
+              </label>
+              <input
+                id="exercise-profile-bmr-override"
+                type="number"
+                inputMode="numeric"
+                min={500}
+                max={10000}
+                step={1}
+                value={bmrOverrideKcal}
+                placeholder={t("exercise.profile.bmrOverridePlaceholder")}
+                onChange={(event) => setBmrOverrideKcal(event.target.value)}
+                aria-describedby="exercise-profile-bmr-override-hint"
+                className={FIELD_CLASS}
+              />
+              <p
+                id="exercise-profile-bmr-override-hint"
+                className="text-[11px] leading-4 text-muted"
+              >
+                {t("exercise.profile.bmrOverrideHint")}
+              </p>
+            </div>
+          </div>
+          <div className="mt-4 flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setWeightModalOpen(true)}
+              className={`${deck.signalAction} min-h-11`}
+            >
+              {t("exercise.body.registerWeight")}
+            </button>
+          </div>
+        </fieldset>
+
         <div className="flex justify-end border-t border-hair pt-4">
           <button
             type="submit"
@@ -306,12 +541,19 @@ function ProfileForm({ initialProfile }: { initialProfile: ExerciseProfileWire |
           </button>
         </div>
       </form>
+      {weightModalOpen ? (
+        <WeightLogModal
+          onClose={() => setWeightModalOpen(false)}
+          onSaved={(message) => setSuccess(message)}
+        />
+      ) : null}
     </DeckCard>
   );
 }
 
 export default function ProfileScreen() {
   const { data, error, isLoading, mutate: refetch } = useExerciseProfile();
+  const bodyRead = useExerciseBody("90d");
   const showLoading = isLoading && data === undefined;
   const showError = Boolean(error) && data === undefined && !showLoading;
 
@@ -343,7 +585,7 @@ export default function ProfileScreen() {
           <p className="text-xs text-muted">{t("exercise.profile.loadFailedHint")}</p>
         </div>
       ) : (
-        <ProfileForm initialProfile={data ?? null} />
+        <ProfileForm initialProfile={data ?? null} bodySummary={bodyRead.data ?? null} />
       )}
     </div>
   );

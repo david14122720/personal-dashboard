@@ -302,3 +302,51 @@ describe("exercise UI/MCP parity copy (T9)", () => {
     expect(t("exercise.history.detailTitle")).toBe("Detalle de la sesión");
   });
 });
+
+describe("exercise body and weight modal copy (T13/S1)", () => {
+  it("resolves the body profile, weight modal and body data families", () => {
+    expect(t("exercise.profile.bodyTitle")).toBe("Cuerpo");
+    expect(t("exercise.profile.heightLabel")).toBe("Altura (cm)");
+    expect(t("exercise.profile.birthDateLabel")).toBe("Fecha de nacimiento");
+    expect(t("exercise.profile.sexLabel")).toBe("Sexo (para la fórmula)");
+    expect(t("exercise.profile.activityLabel")).toBe("Nivel de actividad");
+    expect(t("exercise.profile.targetWeightLabel")).toBe("Peso objetivo (kg)");
+    expect(t("exercise.profile.bmrOverrideHint")).toMatch(/prioridad/i);
+    expect(t("exercise.profile.sexHint")).toMatch(/fórmula de TMB/);
+    expect(t("exercise.profile.bmrOverrideLabel")).toMatch(/TMB manual/);
+
+    expect(t("exercise.body.note")).toBe(
+      "El IMC no distingue músculo de grasa y las calorías son estimaciones",
+    );
+    expect(t("exercise.body.registerWeight")).toBe("Registrar peso");
+    expect(t("exercise.body.missingFields.heightCm")).toBe("Altura (cm)");
+    expect(t("exercise.body.missingFields.birthDate")).toBe(
+      "Fecha de nacimiento",
+    );
+    expect(t("exercise.body.missingFields.weightKg")).toBe("Peso actual");
+    expect(t("exercise.body.missingFields.sexForFormula")).toBe(
+      "Sexo para la fórmula",
+    );
+    expect(t("exercise.body.missingFields.activityLevel")).toBe(
+      "Nivel de actividad",
+    );
+    expect(t("exercise.body.kpiWeight")).toBe("Peso");
+    expect(t("exercise.body.kpiBmi")).toBe("IMC");
+    expect(t("exercise.body.kpiBmr")).toBe("TMB");
+    expect(t("exercise.body.kpiTdee")).toBe("Gasto total");
+    expect(t("exercise.body.labelEstimation")).toBe("estimación");
+    expect(t("exercise.body.labelManual")).toBe("manual");
+    expect(t("exercise.body.chartSeriesAverage")).toBe("Promedio móvil 7 días");
+
+    expect(t("exercise.weightModal.title")).toBe("Registrar peso");
+    expect(t("exercise.weightModal.editTitle")).toBe("Editar medición");
+    expect(t("exercise.weightModal.dateLabel")).toBe("Fecha");
+    expect(t("exercise.weightModal.weightLabel")).toBe("Peso (kg)");
+    expect(t("exercise.weightModal.bodyFatLabel")).toBe("Grasa corporal (%)");
+    expect(t("exercise.weightModal.waistLabel")).toBe("Cintura (cm)");
+    expect(t("exercise.weightModal.notesLabel")).toBe("Notas");
+    expect(t("exercise.weightModal.errors.weightRequired")).toBe(
+      "Ingresá tu peso.",
+    );
+  });
+});

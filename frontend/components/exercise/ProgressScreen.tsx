@@ -5,10 +5,14 @@ import DeckCard, { DeckEmptyState } from "@/components/dashboard/DeckCard";
 import { SectionError } from "@/components/dashboard/SectionStates";
 import KpiTile from "@/components/ui/KpiTile";
 import { deck } from "@/components/ui/deckStyles";
+import { serverMessage } from "@/lib/api/client";
 import {
+  useExerciseBody,
+  useExerciseBodyActions,
   useExerciseHistoryByExercise,
   useExerciseSessions,
   useExerciseStats,
+  type BodyMeasurementPoint,
   type ExerciseHistoryEntryWire,
   type ExerciseProgressionWire,
   type ExerciseSetLogWire,
@@ -16,6 +20,15 @@ import {
   type ExerciseStatsRange,
   type ExerciseStatsWire,
 } from "@/lib/api/exercise";
+import {
+  bmiCategoryDisplay,
+  bodyBmrLabel,
+  bodyMeasurementSourceLabel,
+  bodyMissingFieldLabel,
+  bodyTdeeLabel,
+  buildBodyWeightSeries,
+  formatSignedKg,
+} from "@/lib/exercise/body";
 import {
   formatBogotaDateTime,
   formatLongDate,
@@ -25,6 +38,7 @@ import {
 import { forceLabel, muscleLabel } from "@/lib/exercise/options";
 import { usePrefersReducedMotion } from "@/lib/dashboard/useReducedMotion";
 import { t, type EsKey } from "@/lib/i18n";
+import BodyWeightChart from "./BodyWeightChart";
 import {
   ExerciseBarChart,
   ExerciseLineChart,
@@ -32,6 +46,7 @@ import {
   type ExerciseLineDatum,
 } from "./ExerciseCharts";
 import {
+  BulbIcon,
   CalendarIcon,
   CheckIcon,
   ClockIcon,
@@ -40,6 +55,7 @@ import {
   FocusIcon,
 } from "./ExerciseIcons";
 import ExerciseSubNav from "./ExerciseSubNav";
+import WeightLogModal from "./WeightLogModal";
 
 const RANGE_OPTIONS: Array<{ value: ExerciseStatsRange; labelKey: EsKey }> = [
   { value: "7d", labelKey: "exercise.progress.range7" },
@@ -255,6 +271,15 @@ export default function ProgressScreen() {
     isLoading,
     mutate: refetch,
   } = useExerciseStats(range);
+  const bodyRead = useExerciseBody(range);
+  const { removeMeasurement } = useExerciseBodyActions();
+  const [weightModal, setWeightModal] = useState<
+    { mode: "create" } | { mode: "edit"; measurement: BodyMeasurementPoint } | null
+  >(null);
+  const [deleteDate, setDeleteDate] = useState<string | null>(null);
+  const [deletePending, setDeletePending] = useState(false);
+  const [bodySuccess, setBodySuccess] = useState<string | null>(null);
+  const [bodyActionError, setBodyActionError] = useState<string | null>(null);
 
   const rangeFrom = data?.range?.from?.slice(0, 10) ?? "";
   const rangeTo = data?.range?.to?.slice(0, 10) ?? "";
@@ -523,6 +548,75 @@ export default function ProgressScreen() {
     : [];
   const stale = Array.isArray(stats.variety?.stale) ? stats.variety?.stale ?? [] : [];
 
+  const bodyData = bodyRead.data;
+  const bodyLoading = bodyRead.isLoading && bodyData === undefined;
+  const bodyLoadError =
+    Boolean(bodyRead.error) && bodyData === undefined && !bodyLoading;
+  const bodyMeasurements: BodyMeasurementPoint[] =
+    bodyData && Array.isArray(bodyData.measurements) ? bodyData.measurements : [];
+  const bodySeries = buildBodyWeightSeries({
+    measurements: bodyMeasurements,
+    target_weight: bodyData?.target_weight ?? null,
+    trend: bodyData?.trend ?? null,
+  });
+  const bodyMissing = Array.isArray(bodyData?.missing_fields)
+    ? bodyData.missing_fields.filter((field) => field.trim() !== "")
+    : [];
+  const bodyMissingLabels = Array.from(new Set(bodyMissing.map(bodyMissingFieldLabel)));
+  const bodyHints = Array.isArray(bodyData?.hints)
+    ? bodyData.hints.filter((hint) => hint.trim() !== "")
+    : [];
+  const bodyWeight = toFiniteNumber(bodyData?.current_weight);
+  const change30 = toFiniteNumber(bodyData?.trend?.change_30d);
+  const bodyBmi = toFiniteNumber(bodyData?.bmi);
+  const bodyBmiCategory = bmiCategoryDisplay(bodyData?.bmi_category);
+  const bodyBmiNote = bodyData?.bmi_note?.trim() ?? "";
+  const bodyBmr = toFiniteNumber(bodyData?.bmr_kcal);
+  const bmrOriginLabel =
+    bodyBmr !== null ? bodyBmrLabel(bodyData?.bmr_source, bodyData?.bmr_label) : null;
+  const bodyTdee = toFiniteNumber(bodyData?.tdee_kcal);
+  const tdeeOriginLabel =
+    bodyTdee !== null ? bodyTdeeLabel(bodyData?.tdee_label) : null;
+  const bodyChartSummary = bodySeries.points
+    .map((point) =>
+      point.movingAverage !== null
+        ? t("exercise.body.chartPointAverage", {
+            date: point.label,
+            weight: formatNumber(point.weight, 2),
+            average: formatNumber(point.movingAverage, 2),
+          })
+        : t("exercise.body.chartPoint", {
+            date: point.label,
+            weight: formatNumber(point.weight, 2),
+          }),
+    )
+    .join("; ");
+  const bodyChartAria = t("exercise.body.chartAria", {
+    summary: bodyChartSummary,
+    target:
+      bodySeries.targetWeight !== null
+        ? t("exercise.body.chartTargetAria", {
+            target: formatNumber(bodySeries.targetWeight, 2),
+          })
+        : "",
+  });
+
+  async function handleDeleteMeasurement(date: string): Promise<void> {
+    if (deletePending) return;
+    setBodyActionError(null);
+    setBodySuccess(null);
+    setDeletePending(true);
+    try {
+      await removeMeasurement(date);
+      setDeleteDate(null);
+      setBodySuccess(t("exercise.body.measurementDeleted"));
+    } catch (err) {
+      setBodyActionError(serverMessage(err, t("exercise.body.deleteFailed")));
+    } finally {
+      setDeletePending(false);
+    }
+  }
+
   return (
     <div className="mx-auto w-full max-w-[1600px]">
       <ExerciseSubNav />
@@ -615,6 +709,368 @@ export default function ProgressScreen() {
           </p>
         </KpiTile>
       </section>
+
+      <section aria-label={t("exercise.body.sectionLabel")} className="mb-5">
+        <div className="mb-3 flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+          <div className="min-w-0">
+            <p className="font-mono text-[10px] font-bold uppercase leading-3 tracking-[0.08em] text-signal-soft">
+              {t("exercise.body.eyebrow")}
+            </p>
+            <h2 className="mt-1 font-display text-2xl font-semibold tracking-[-0.01em] text-instrument">
+              {t("exercise.body.title")}
+            </h2>
+            <p className="mt-0.5 text-sm leading-5 text-muted">
+              {t("exercise.body.subtitle")}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setBodyActionError(null);
+              setBodySuccess(null);
+              setWeightModal({ mode: "create" });
+            }}
+            className={`${deck.signalAction} min-h-11 shrink-0`}
+          >
+            {t("exercise.body.registerWeight")}
+          </button>
+        </div>
+        <p className="mb-3 text-xs leading-4 text-muted">
+          {t("exercise.body.note")}
+        </p>
+
+        {bodySuccess ? (
+          <p role="status" className={`${deck.successBanner} mb-3`}>
+            {bodySuccess}
+          </p>
+        ) : null}
+        {bodyActionError ? (
+          <p role="alert" className={`${deck.alertBanner} mb-3`}>
+            {bodyActionError}
+          </p>
+        ) : null}
+
+        {bodyLoading ? (
+          <div
+            role="status"
+            aria-label={t("exercise.body.loading")}
+            aria-busy="true"
+            className="grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4"
+          >
+            {[0, 1, 2, 3].map((key) => (
+              <div
+                key={key}
+                className="h-24 animate-pulse rounded-xl border border-hair bg-card motion-reduce:animate-none"
+              />
+            ))}
+          </div>
+        ) : bodyLoadError ? (
+          <div className="space-y-2">
+            <SectionError
+              message={t("exercise.body.loadFailed")}
+              onRetry={() => void bodyRead.mutate()}
+            />
+            <p className="text-xs text-muted">{t("exercise.body.loadFailedHint")}</p>
+          </div>
+        ) : bodyData ? (
+          <div className="flex flex-col gap-4">
+            {bodyMissingLabels.length > 0 ? (
+              <div
+                role="status"
+                className="rounded-xl border border-warn/40 bg-warn/[0.08] p-4"
+              >
+                <p className="font-display text-sm font-semibold text-instrument">
+                  {t("exercise.body.missingTitle")}
+                </p>
+                <p className="mt-1 text-xs leading-4 text-muted">
+                  {t("exercise.body.missingDescription")}
+                </p>
+                <ul
+                  aria-label={t("exercise.body.missingListLabel")}
+                  className="mt-2 flex flex-wrap gap-1.5"
+                >
+                  {bodyMissingLabels.map((label) => (
+                    <li
+                      key={label}
+                      className="rounded-md border border-warn/30 bg-panel px-2.5 py-1 text-xs leading-4 text-instrument-dim"
+                    >
+                      {label}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+
+            <section
+              aria-label={t("exercise.body.kpisLabel")}
+              className="grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4"
+            >
+              <KpiTile
+                label={t("exercise.body.kpiWeight")}
+                icon={<DumbbellIcon className="h-4 w-4" />}
+                signal
+                glow="corner"
+                value={bodyWeight !== null ? formatNumber(bodyWeight, 2) : "—"}
+                unit={bodyWeight !== null ? "kg" : undefined}
+                valueClass={bodyWeight !== null ? deck.kpiValueSignal : deck.kpiValue}
+              >
+                <p className={deck.kpiFooter}>
+                  {t("exercise.body.change30", { value: formatSignedKg(change30) })}
+                </p>
+              </KpiTile>
+              <KpiTile
+                label={t("exercise.body.kpiBmi")}
+                icon={<FocusIcon className="h-4 w-4" />}
+                value={bodyBmi !== null ? formatNumber(bodyBmi, 1) : "—"}
+                valueClass={deck.kpiValue}
+              >
+                {bodyBmiCategory ? (
+                  <div className="mt-2">
+                    <span className="inline-flex items-center rounded-full border border-hair bg-panel px-2.5 py-1 font-mono text-[11px] font-semibold text-instrument-dim">
+                      {bodyBmiCategory}
+                    </span>
+                  </div>
+                ) : null}
+                {bodyBmiNote ? (
+                  <p className="mt-2 break-words text-[11px] leading-4 text-muted">
+                    {bodyBmiNote}
+                  </p>
+                ) : null}
+              </KpiTile>
+              <KpiTile
+                label={t("exercise.body.kpiBmr")}
+                icon={<CoachStarIcon className="h-4 w-4" />}
+                value={bodyBmr !== null ? formatNumber(bodyBmr, 0) : "—"}
+                unit={bodyBmr !== null ? t("exercise.body.kpiKcalUnit") : undefined}
+                valueClass={deck.kpiValue}
+              >
+                {bmrOriginLabel ? (
+                  <p className={deck.kpiFooter}>{bmrOriginLabel}</p>
+                ) : null}
+              </KpiTile>
+              <KpiTile
+                label={t("exercise.body.kpiTdee")}
+                icon={<ClockIcon className="h-4 w-4" />}
+                value={bodyTdee !== null ? formatNumber(bodyTdee, 0) : "—"}
+                unit={bodyTdee !== null ? t("exercise.body.kpiKcalUnit") : undefined}
+                valueClass={deck.kpiValue}
+              >
+                {tdeeOriginLabel ? (
+                  <p className={deck.kpiFooter}>{tdeeOriginLabel}</p>
+                ) : null}
+              </KpiTile>
+            </section>
+
+            <DeckCard
+              title={t("exercise.body.chartTitle")}
+              hint={t("exercise.body.chartHint")}
+            >
+              <BodyWeightChart
+                points={bodySeries.points}
+                targetWeight={bodySeries.targetWeight}
+                ariaLabel={bodyChartAria}
+                animate={!reduced}
+              />
+            </DeckCard>
+
+            <DeckCard
+              title={t("exercise.body.historyTitle")}
+              hint={t("exercise.body.historyHint")}
+            >
+              {bodyMeasurements.length === 0 ? (
+                <DeckEmptyState
+                  icon={<DumbbellIcon className="h-5 w-5" />}
+                  title={t("exercise.body.historyEmptyTitle")}
+                  hint={t("exercise.body.historyEmptyHint")}
+                />
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full min-w-[720px] border-collapse text-left text-xs">
+                    <caption className="sr-only">
+                      {t("exercise.body.historyCaption")}
+                    </caption>
+                    <thead>
+                      <tr className="border-b border-hair text-[11px] font-bold uppercase tracking-wider text-faint">
+                        <th scope="col" className="px-2 py-2">
+                          {t("exercise.body.colDate")}
+                        </th>
+                        <th scope="col" className="px-2 py-2">
+                          {t("exercise.body.colWeight")}
+                        </th>
+                        <th scope="col" className="px-2 py-2">
+                          {t("exercise.body.colBodyFat")}
+                        </th>
+                        <th scope="col" className="px-2 py-2">
+                          {t("exercise.body.colWaist")}
+                        </th>
+                        <th scope="col" className="px-2 py-2">
+                          {t("exercise.body.colNotes")}
+                        </th>
+                        <th scope="col" className="px-2 py-2">
+                          {t("exercise.body.colSource")}
+                        </th>
+                        <th scope="col" className="px-2 py-2">
+                          {t("exercise.body.colActions")}
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {bodyMeasurements.map((measurement) => {
+                        const rowDate = formatLongDate(measurement.date);
+                        const rowWeight = toFiniteNumber(measurement.weight);
+                        const rowFat = toFiniteNumber(measurement.body_fat);
+                        const rowWaist = toFiniteNumber(measurement.waist);
+                        const rowNotes = measurement.notes?.trim() ?? "";
+                        return (
+                          <tr
+                            key={measurement.date}
+                            className="border-b border-hair/70 align-top"
+                          >
+                            <th
+                              scope="row"
+                              className="whitespace-nowrap px-2 py-3 font-mono text-[11px] font-semibold text-instrument-dim"
+                            >
+                              {rowDate}
+                            </th>
+                            <td className="px-2 py-3 font-mono text-instrument-dim">
+                              {rowWeight !== null
+                                ? `${formatNumber(rowWeight, 2)} kg`
+                                : "—"}
+                            </td>
+                            <td className="px-2 py-3 font-mono text-instrument-dim">
+                              {rowFat !== null
+                                ? `${formatNumber(rowFat, 2)} %`
+                                : "—"}
+                            </td>
+                            <td className="px-2 py-3 font-mono text-instrument-dim">
+                              {rowWaist !== null
+                                ? `${formatNumber(rowWaist, 2)} cm`
+                                : "—"}
+                            </td>
+                            <td className="max-w-[240px] break-words px-2 py-3 text-instrument-dim">
+                              {rowNotes || "—"}
+                            </td>
+                            <td className="px-2 py-3 text-instrument-dim">
+                              {bodyMeasurementSourceLabel(measurement.source)}
+                            </td>
+                            <td className="px-2 py-3">
+                              {deleteDate === measurement.date ? (
+                                <div
+                                  role="group"
+                                  aria-label={t("exercise.body.deleteConfirmLabel", {
+                                    date: rowDate,
+                                  })}
+                                  className="flex min-w-[200px] flex-col gap-2"
+                                >
+                                  <p className="text-[11px] leading-4 text-muted">
+                                    {t("exercise.body.deleteConfirmQuestion", {
+                                      date: rowDate,
+                                    })}
+                                  </p>
+                                  <div className="flex flex-wrap gap-2">
+                                    <button
+                                      type="button"
+                                      disabled={deletePending}
+                                      aria-busy={deletePending}
+                                      onClick={() =>
+                                        void handleDeleteMeasurement(measurement.date)
+                                      }
+                                      className={`${deck.dangerAction} min-h-11`}
+                                    >
+                                      {deletePending
+                                        ? t("exercise.body.deleting")
+                                        : t("exercise.body.deleteConfirmAction")}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={deletePending}
+                                      onClick={() => setDeleteDate(null)}
+                                      className={`${deck.ghostButton} min-h-11`}
+                                    >
+                                      {t("exercise.body.cancel")}
+                                    </button>
+                                  </div>
+                                </div>
+                              ) : (
+                                <div className="flex flex-wrap gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setBodyActionError(null);
+                                      setBodySuccess(null);
+                                      setWeightModal({
+                                        mode: "edit",
+                                        measurement,
+                                      });
+                                    }}
+                                    aria-label={t("exercise.body.editLabel", {
+                                      date: rowDate,
+                                    })}
+                                    className={`${deck.signalAction} min-h-11 px-3`}
+                                  >
+                                    {t("exercise.body.edit")}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setDeleteDate(measurement.date);
+                                      setBodyActionError(null);
+                                      setBodySuccess(null);
+                                    }}
+                                    aria-label={t("exercise.body.deleteLabel", {
+                                      date: rowDate,
+                                    })}
+                                    className={`${deck.dangerAction} min-h-11`}
+                                  >
+                                    {t("exercise.body.delete")}
+                                  </button>
+                                </div>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </DeckCard>
+
+            {bodyHints.length > 0 ? (
+              <DeckCard
+                title={t("exercise.body.hintsTitle")}
+                hint={t("exercise.body.hintsHint")}
+              >
+                <ul
+                  aria-label={t("exercise.body.hintsListLabel")}
+                  className="flex flex-col gap-2"
+                >
+                  {bodyHints.map((hint, index) => (
+                    <li
+                      key={`${index}-${hint.slice(0, 24)}`}
+                      className="flex items-start gap-2 rounded-lg border border-hair bg-panel/60 px-3 py-2.5 text-xs leading-4 text-instrument-dim"
+                    >
+                      <BulbIcon className="mt-px h-4 w-4 shrink-0 text-signal" />
+                      <span className="break-words">{hint}</span>
+                    </li>
+                  ))}
+                </ul>
+              </DeckCard>
+            ) : null}
+          </div>
+        ) : null}
+      </section>
+
+      {weightModal ? (
+        <WeightLogModal
+          mode={weightModal.mode}
+          measurement={
+            weightModal.mode === "edit" ? weightModal.measurement : null
+          }
+          onClose={() => setWeightModal(null)}
+          onSaved={(message) => setBodySuccess(message)}
+        />
+      ) : null}
 
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
         <DeckCard
