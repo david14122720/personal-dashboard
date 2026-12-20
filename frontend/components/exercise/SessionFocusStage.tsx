@@ -2,10 +2,11 @@
 
 import { useId } from "react";
 import { deck } from "@/components/ui/deckStyles";
-import type {
-  ExercisePhase,
-  ExerciseWorkoutItemWire,
-  ExerciseWorkoutWire,
+import {
+  useExerciseCatalogDetail,
+  type ExercisePhase,
+  type ExerciseWorkoutItemWire,
+  type ExerciseWorkoutWire,
 } from "@/lib/api/exercise";
 import {
   exerciseDisplayName,
@@ -23,6 +24,8 @@ import {
   CircleIcon,
   PlayIcon,
 } from "./ExerciseIcons";
+import ExerciseThumbnail from "./ExerciseThumbnail";
+import WorkRestTimer from "./WorkRestTimer";
 
 const MONO_LABEL = "font-mono text-[11px] font-bold uppercase tracking-[0.08em]";
 const CHIP =
@@ -61,6 +64,10 @@ export function setSchemeLabel(item: ExerciseWorkoutItemWire): string {
       : t("exercise.setsReps", { sets, reps: item.reps });
   }
   return t("exercise.boardSetsOnly", { sets });
+}
+
+function nonEmptyLines(lines: string[] | null | undefined): string[] {
+  return (lines ?? []).map((line) => String(line ?? "").trim()).filter(Boolean);
 }
 
 function TimerRing({
@@ -131,7 +138,8 @@ export interface SessionFocusStageProps {
   onSkip: () => void;
   onOpenSkipConfirm: () => void;
   onCancelSkipConfirm: () => void;
-  onLogSet: (item: ExerciseWorkoutItemWire, setNumber: number) => void;
+  onOpenFeedback: () => void;
+  onLogSet: (item: ExerciseWorkoutItemWire, setNumber: number, done: boolean) => void;
 }
 
 export default function SessionFocusStage({
@@ -151,12 +159,26 @@ export default function SessionFocusStage({
   onSkip,
   onOpenSkipConfirm,
   onCancelSkipConfirm,
+  onOpenFeedback,
   onLogSet,
 }: SessionFocusStageProps) {
   const safeIndex = Math.min(Math.max(currentIndex, 0), Math.max(items.length - 1, 0));
   const currentItem = items[safeIndex] ?? null;
   const nextItem = items[safeIndex + 1] ?? null;
   const planned = Number(workout.estimated_minutes ?? workout.planned_minutes ?? 0) || 0;
+  const catalogDetail = useExerciseCatalogDetail(currentItem?.exercise_id ?? null);
+  const currentDisplayName = currentItem
+    ? exerciseDisplayName(
+        currentItem,
+        t("exercise.exerciseFallback", { n: safeIndex + 1 }),
+      ).display
+    : "";
+  const image = (catalogDetail.data?.images?.[0] ?? "").trim();
+  const esInstructions = nonEmptyLines(catalogDetail.data?.instructions_es);
+  const instructions =
+    esInstructions.length > 0
+      ? esInstructions
+      : nonEmptyLines(catalogDetail.data?.instructions);
 
   const stageTitleKey = isFinished
     ? "exercise.stageDone"
@@ -220,6 +242,16 @@ export default function SessionFocusStage({
               })}
             </div>
           ) : null}
+          <div className="w-full max-w-[280px]">
+            <WorkRestTimer
+              key={`${currentItem?.id ?? "none"}-${currentItem?.duration_seconds ?? ""}-${
+                currentItem?.rest_seconds ?? ""
+              }`}
+              durationSeconds={currentItem?.duration_seconds}
+              restSeconds={currentItem?.rest_seconds}
+              disabled={isFinished || isSkipped}
+            />
+          </div>
         </div>
 
         <div className="min-w-0">
@@ -237,28 +269,63 @@ export default function SessionFocusStage({
                     {t(PHASE_LABEL_KEY[normalizePhase(currentItem.phase)])}
                   </span>
                 </div>
-                <h3 className="font-display text-xl font-semibold tracking-[-0.01em] text-instrument">
-                  {exerciseDisplayName(
-                    currentItem,
-                    t("exercise.exerciseFallback", { n: safeIndex + 1 }),
-                  ).display}
-                </h3>
-                {exerciseDisplayName(currentItem, "").english ? (
-                  <p className="mt-0.5 font-mono text-[11px] leading-[14px] text-muted">
-                    {exerciseDisplayName(currentItem, "").english}
-                  </p>
-                ) : null}
-                <div className="mt-2.5 flex flex-wrap gap-1.5">
-                  {exerciseEquipment(currentItem) ? (
-                    <span className={CHIP}>{exerciseEquipment(currentItem)}</span>
-                  ) : null}
-                  <span className={CHIP}>{setSchemeLabel(currentItem)}</span>
-                  {currentItem.rest_seconds != null && currentItem.rest_seconds > 0 ? (
-                    <span className={CHIP}>
-                      {t("exercise.restChip", { seconds: currentItem.rest_seconds })}
-                    </span>
-                  ) : null}
+                <div className="flex flex-wrap items-start gap-3 sm:flex-nowrap">
+                  <ExerciseThumbnail
+                    src={image}
+                    alt={t("exercise.session.imageAlt", { name: currentDisplayName })}
+                    className="flex h-20 w-20 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-hair bg-card"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <h3 className="break-words font-display text-xl font-semibold tracking-[-0.01em] text-instrument">
+                      {currentDisplayName}
+                    </h3>
+                    {exerciseDisplayName(currentItem, "").english ? (
+                      <p className="mt-0.5 break-words font-mono text-[11px] leading-[14px] text-muted">
+                        {exerciseDisplayName(currentItem, "").english}
+                      </p>
+                    ) : null}
+                    <div className="mt-2.5 flex flex-wrap gap-1.5">
+                      {exerciseEquipment(currentItem) ? (
+                        <span className={CHIP}>{exerciseEquipment(currentItem)}</span>
+                      ) : null}
+                      <span className={CHIP}>{setSchemeLabel(currentItem)}</span>
+                      {currentItem.rest_seconds != null && currentItem.rest_seconds > 0 ? (
+                        <span className={CHIP}>
+                          {t("exercise.restChip", { seconds: currentItem.rest_seconds })}
+                        </span>
+                      ) : null}
+                    </div>
+                  </div>
                 </div>
+
+                {currentItem.exercise_id ? (
+                  <div className="mt-3 rounded-lg border border-hair bg-card p-3">
+                    <p className={`${MONO_LABEL} text-[10px] leading-3 text-signal-soft`}>
+                      {t("exercise.session.instructionsTitle")}
+                    </p>
+                    {catalogDetail.isLoading && !catalogDetail.data ? (
+                      <p className="mt-1.5 text-xs leading-4 text-muted">
+                        {t("exercise.session.detailsLoading")}
+                      </p>
+                    ) : catalogDetail.error && !catalogDetail.data ? (
+                      <p className="mt-1.5 text-xs leading-4 text-muted">
+                        {t("exercise.session.detailsFailed")}
+                      </p>
+                    ) : instructions.length > 0 ? (
+                      <ol className="mt-1.5 flex list-decimal flex-col gap-1 pl-5 text-xs leading-5 text-instrument-dim">
+                        {instructions.map((line, index) => (
+                          <li key={`${index}-${line.slice(0, 24)}`} className="break-words">
+                            {line}
+                          </li>
+                        ))}
+                      </ol>
+                    ) : (
+                      <p className="mt-1.5 text-xs leading-4 text-muted">
+                        {t("exercise.session.instructionsEmpty")}
+                      </p>
+                    )}
+                  </div>
+                ) : null}
 
                 <div className="mt-4">
                   <p className={`${MONO_LABEL} text-[10px] leading-3 text-muted`}>
@@ -285,8 +352,8 @@ export default function SessionFocusStage({
                         >
                           <button
                             type="button"
-                            onClick={() => onLogSet(currentItem, setNumber)}
-                            disabled={done || actionsDisabled}
+                            onClick={() => onLogSet(currentItem, setNumber, done)}
+                            disabled={actionsDisabled}
                             aria-pressed={done}
                             aria-label={t("exercise.setToggleAria", {
                               exercise: displayName,
@@ -297,7 +364,7 @@ export default function SessionFocusStage({
                               done
                                 ? "border-flow/60 bg-flow/15 text-flow-soft"
                                 : "border-hair-strong text-muted hover:border-signal hover:text-signal"
-                            } ${actionsDisabled && !done ? "opacity-50" : ""}`}
+                            } ${actionsDisabled ? "opacity-50" : ""}`}
                           >
                             {done ? (
                               <CheckIcon className="h-4 w-4" />
@@ -407,6 +474,14 @@ export default function SessionFocusStage({
         >
           <CheckIcon className="h-4 w-4" />
           {pending === "finish" ? t("exercise.finishPending") : t("exercise.finish")}
+        </button>
+        <button
+          type="button"
+          onClick={onOpenFeedback}
+          disabled={actionsDisabled}
+          className={`${deck.ghostButton} min-h-11 w-full justify-center text-muted sm:w-auto`}
+        >
+          {t("exercise.session.feedbackOpen")}
         </button>
         {!skipConfirmOpen ? (
           <button

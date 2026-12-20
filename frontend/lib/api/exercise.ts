@@ -52,7 +52,7 @@
  */
 
 import useSWR, { type SWRConfiguration } from "swr";
-import { apiGet, apiPost, apiPut } from "@/lib/api/client";
+import { apiDelete, apiGet, apiPatch, apiPost, apiPut } from "@/lib/api/client";
 
 export type ExercisePhase = "warmup" | "main" | "cooldown";
 
@@ -76,25 +76,68 @@ export interface ExerciseWorkoutItemWire {
 export interface ExerciseSetLogWire {
   id?: string;
   session_id?: string;
-  workout_item_id: string;
+  workout_item_id?: string | null;
+  exercise_id?: string | null;
+  exercise_name?: string | null;
+  primary_muscles?: string[] | null;
+  secondary_muscles?: string[] | null;
+  phase?: ExercisePhase | string | null;
   set_number: number;
   reps?: number | null;
   duration_seconds?: number | null;
   weight?: number | string | null;
+  notes?: string | null;
   completed_at?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
 }
 
 export interface ExerciseSessionWire {
   id: string;
-  workout_id: string;
+  workout_id?: string | null;
+  user_id?: string;
   started_at?: string | null;
   ended_at?: string | null;
+  duration_seconds?: number | null;
   quick_complete?: boolean;
   rpe?: number | null;
   energy?: number | null;
   discomfort?: string | null;
   notes?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+  workout_title?: string | null;
+  workout_focus?: string | null;
+  workout_date?: string | null;
   set_logs?: ExerciseSetLogWire[] | null;
+  total_sets?: number | null;
+}
+
+/** `PATCH /api/exercise/sessions/{id}` body (`PatchSessionRequest`). Absent
+ * fields keep the stored value; explicit `null` clears a nullable field.
+ * `set_logs[]` corrects an existing row by `id` or upserts by
+ * `workout_item_id` + `set_number` (backend DTO). */
+export interface ExerciseSetLogPatch {
+  id?: string;
+  workout_item_id?: string;
+  set_number?: number;
+  reps?: number | null;
+  duration_seconds?: number | null;
+  weight?: number | string | null;
+  notes?: string | null;
+}
+
+export interface PatchExerciseSessionBody {
+  rpe?: number | null;
+  energy?: number | null;
+  discomfort?: string | null;
+  notes?: string | null;
+  set_logs?: ExerciseSetLogPatch[];
+}
+
+export interface ExerciseSessionListParams {
+  from?: string;
+  to?: string;
 }
 
 export interface ExerciseWorkoutWire {
@@ -218,6 +261,203 @@ export type ExerciseWorkoutCreateResponse = ExerciseWorkoutWire & {
   warnings?: string[] | null;
 };
 
+export interface ExerciseSetSnapshotWire {
+  reps?: number | null;
+  duration_seconds?: number | null;
+  weight?: number | string | null;
+}
+
+/** Entry returned by `GET /api/exercise/history/by-exercise|by-muscle`. */
+export interface ExerciseHistoryEntryWire {
+  session_id: string;
+  workout_id?: string | null;
+  date: string;
+  started_at?: string | null;
+  ended_at?: string | null;
+  quick_complete?: boolean;
+  rpe?: number | null;
+  energy?: number | null;
+  discomfort?: string | null;
+  notes?: string | null;
+  workout_title?: string | null;
+  workout_focus?: string | null;
+  sets: ExerciseSetLogWire[];
+  best_set?: ExerciseSetSnapshotWire | null;
+  total_sets?: number;
+}
+
+export interface ExerciseHistoryResponseWire {
+  exercise_id?: string;
+  exercise_name?: string | null;
+  muscle?: string;
+  last_done?: string | null;
+  count: number;
+  total_sets: number;
+  sessions: ExerciseHistoryEntryWire[];
+}
+
+export interface ExerciseWindowAdherenceWire {
+  from?: string | null;
+  to?: string | null;
+  planned?: number | string | null;
+  completed?: number | string | null;
+  skipped?: number | string | null;
+  percent?: number | string | null;
+}
+
+export interface ExerciseAdherenceSummaryWire extends ExerciseAdherenceWire {
+  days_7?: ExerciseWindowAdherenceWire | null;
+  days_30?: ExerciseWindowAdherenceWire | null;
+}
+
+export interface ExerciseMuscleVolumeWire {
+  sets?: number | string | null;
+  primary_sets?: number | string | null;
+  secondary_sets?: number | string | null;
+  reps?: number | string | null;
+  duration_seconds?: number | string | null;
+  weight_volume?: number | string | null;
+}
+
+export interface ExerciseWeeklyVolumeWire {
+  week_start?: string | null;
+  week_end?: string | null;
+  sessions?: number | string | null;
+  minutes?: number | string | null;
+}
+
+export interface ExerciseMuscleStatusWire {
+  days_since_last?: number | string | null;
+  last_worked_on?: string | null;
+  volume_7d?: number | string | null;
+  volume_30d?: number | string | null;
+}
+
+export interface ExerciseProgressionSessionWire {
+  session_id?: string | null;
+  date?: string | null;
+  best_set?: ExerciseSetSnapshotWire | null;
+  total_sets?: number | string | null;
+}
+
+export interface ExerciseProgressionWire {
+  exercise_id?: string | null;
+  exercise_name: string;
+  last_done?: string | null;
+  last_session_id?: string | null;
+  total_sessions?: number | string | null;
+  total_sets?: number | string | null;
+  best_set?: ExerciseSetSnapshotWire | null;
+  trend?: string | null;
+  trend_metric?: string | null;
+  latest_session?: ExerciseProgressionSessionWire | null;
+  previous_session?: ExerciseProgressionSessionWire | null;
+  reps_delta?: number | string | null;
+  duration_delta?: number | string | null;
+  weight_delta?: number | string | null;
+}
+
+export interface ExerciseEffortDurationWire {
+  sessions_compared?: number | string | null;
+  planned_minutes_total?: number | string | null;
+  actual_minutes_total?: number | string | null;
+  avg_planned_minutes?: number | string | null;
+  avg_actual_minutes?: number | string | null;
+  actual_vs_planned_percent?: number | string | null;
+  quick_complete_sessions_range?: number | string | null;
+}
+
+export interface ExerciseDiscomfortWire {
+  session_id?: string | null;
+  date?: string | null;
+  discomfort?: string | null;
+}
+
+export interface ExerciseStatsWire {
+  today?: string | null;
+  range?: {
+    days?: number | string | null;
+    from?: string | null;
+    to?: string | null;
+  } | null;
+  adherence: ExerciseAdherenceSummaryWire;
+  range_adherence?: ExerciseWindowAdherenceWire | null;
+  volume?: {
+    sessions_this_week?: number | string | null;
+    minutes_this_week?: number | string | null;
+    sessions_7d?: number | string | null;
+    sessions_30d?: number | string | null;
+    sessions_range?: number | string | null;
+    minutes_7d?: number | string | null;
+    minutes_30d?: number | string | null;
+    minutes_range?: number | string | null;
+    total_sets_7d?: number | string | null;
+    total_sets_30d?: number | string | null;
+    total_sets_range?: number | string | null;
+    weekly?: ExerciseWeeklyVolumeWire[] | null;
+    muscle_volume_7d?: Record<string, ExerciseMuscleVolumeWire> | null;
+    muscle_volume_30d?: Record<string, ExerciseMuscleVolumeWire> | null;
+    muscle_volume_range?: Record<string, ExerciseMuscleVolumeWire> | null;
+    muscle_status?: Record<string, ExerciseMuscleStatusWire> | null;
+  } | null;
+  variety?: {
+    distinct_exercises_14d?: number | string | null;
+    distinct_exercises_30d?: number | string | null;
+    top_repeated?: Array<{
+      exercise_id?: string | null;
+      exercise_name?: string | null;
+      sessions?: number | string | null;
+      sets?: number | string | null;
+    }> | null;
+    stale?: Array<{
+      exercise_id?: string | null;
+      exercise_name?: string | null;
+      last_done?: string | null;
+      days_since?: number | string | null;
+    }> | null;
+  } | null;
+  progression?: ExerciseProgressionWire[] | null;
+  effort?: {
+    avg_rpe_7d?: number | string | null;
+    avg_rpe_30d?: number | string | null;
+    avg_rpe_range?: number | string | null;
+    avg_rpe_last_3?: number | string | null;
+    rpe_trend?: string | null;
+    avg_energy_7d?: number | string | null;
+    avg_energy_30d?: number | string | null;
+    avg_energy_range?: number | string | null;
+    avg_energy_last_3?: number | string | null;
+    energy_trend?: string | null;
+    discomforts?: ExerciseDiscomfortWire[] | null;
+    discomfort_count?: number | string | null;
+    duration?: ExerciseEffortDurationWire | null;
+  } | null;
+  balance?: {
+    window_days?: number | string | null;
+    by_muscle_group?: Record<
+      string,
+      { sets?: number | string | null; percent?: number | string | null }
+    > | null;
+    by_force?: Record<
+      string,
+      { sets?: number | string | null; percent?: number | string | null }
+    > | null;
+  } | null;
+  hints?: string[] | null;
+  last_done_by_exercise?: Array<{
+    exercise_id?: string | null;
+    exercise_name?: string | null;
+    last_done?: string | null;
+    days_since?: number | string | null;
+    count_30d?: number | string | null;
+    sets_30d?: number | string | null;
+    total_sessions?: number | string | null;
+    total_sets?: number | string | null;
+  }> | null;
+}
+
+export type ExerciseStatsRange = "7d" | "14d" | "30d" | "90d";
+
 export interface ExerciseAdherenceWire {
   week_percent?: number | string | null;
   week_planned?: number | string | null;
@@ -317,6 +557,35 @@ export function exerciseCatalogQuery(filters: ExerciseCatalogQuery): string {
 
 export function exerciseCatalogKey(filters: ExerciseCatalogQuery): string {
   return `exercise/catalog?${exerciseCatalogQuery(filters)}`;
+}
+
+/** Deterministic query string for `GET /api/exercise/sessions?from=&to=`. */
+export function exerciseSessionsQuery(params: ExerciseSessionListParams = {}): string {
+  const search = new URLSearchParams();
+  appendQueryValue(search, "from", params.from);
+  appendQueryValue(search, "to", params.to);
+  return search.toString();
+}
+
+export function exerciseSessionsKey(params: ExerciseSessionListParams = {}): string {
+  const query = exerciseSessionsQuery(params);
+  return query ? `exercise/sessions?${query}` : "exercise/sessions";
+}
+
+export function exerciseStatsKey(range: ExerciseStatsRange): string {
+  return `exercise/stats?range=${range}`;
+}
+
+export function exerciseCatalogDetailKey(exerciseId: string): string {
+  return `exercise/catalog/${encodeURIComponent(exerciseId)}`;
+}
+
+export function exerciseHistoryByExerciseKey(exerciseId: string): string {
+  return `exercise/history/by-exercise/${encodeURIComponent(exerciseId)}`;
+}
+
+export function exerciseHistoryByMuscleKey(muscle: string): string {
+  return `exercise/history/by-muscle/${encodeURIComponent(muscle)}`;
 }
 
 /** True for every SWR cache key owned by the exercise module. */
@@ -419,4 +688,101 @@ export function createExerciseWorkout(
   body: CreateWorkoutBody,
 ): Promise<ExerciseWorkoutCreateResponse> {
   return apiPost<ExerciseWorkoutCreateResponse>("/exercise/workouts", body);
+}
+
+/** `GET /api/exercise/sessions?from=&to=` — finished sessions, newest first.
+ * Pass `null` to hold the read. */
+export function useExerciseSessions(params?: ExerciseSessionListParams | null) {
+  const query = params === null ? "" : exerciseSessionsQuery(params ?? {});
+  const key = params === null ? null : query ? `exercise/sessions?${query}` : "exercise/sessions";
+  return useSWR<ExerciseSessionWire[]>(
+    key,
+    () => apiGet<ExerciseSessionWire[]>(`/exercise/sessions${query ? `?${query}` : ""}`),
+    config,
+  );
+}
+
+export function getExerciseSession(sessionId: string): Promise<ExerciseSessionWire> {
+  return apiGet<ExerciseSessionWire>(
+    `/exercise/sessions/${encodeURIComponent(sessionId)}`,
+  );
+}
+
+export function useExerciseSession(sessionId: string | null | undefined) {
+  return useSWR<ExerciseSessionWire>(
+    sessionId ? `exercise/sessions/${encodeURIComponent(sessionId)}` : null,
+    () => apiGet<ExerciseSessionWire>(`/exercise/sessions/${encodeURIComponent(sessionId ?? "")}`),
+    config,
+  );
+}
+
+/** `PATCH /api/exercise/sessions/{id}` — correction (`session_update`). */
+export function patchExerciseSession(
+  sessionId: string,
+  body: PatchExerciseSessionBody,
+): Promise<ExerciseSessionWire> {
+  return apiPatch<ExerciseSessionWire>(
+    `/exercise/sessions/${encodeURIComponent(sessionId)}`,
+    body,
+  );
+}
+
+/** `DELETE /api/exercise/sessions/{id}` — explicit delete only. */
+export function deleteExerciseSession(sessionId: string): Promise<void> {
+  return apiDelete(`/exercise/sessions/${encodeURIComponent(sessionId)}`);
+}
+
+/** `GET /api/exercise/history/by-exercise/{exercise_id}`. */
+export function useExerciseHistoryByExercise(exerciseId: string | null | undefined) {
+  const key = exerciseId ? exerciseHistoryByExerciseKey(exerciseId) : null;
+  return useSWR<ExerciseHistoryResponseWire>(
+    key,
+    () =>
+      apiGet<ExerciseHistoryResponseWire>(
+        `/exercise/history/by-exercise/${encodeURIComponent(exerciseId ?? "")}`,
+      ),
+    config,
+  );
+}
+
+/** `GET /api/exercise/history/by-muscle/{muscle}`. */
+export function useExerciseHistoryByMuscle(muscle: string | null | undefined) {
+  const key = muscle ? exerciseHistoryByMuscleKey(muscle) : null;
+  return useSWR<ExerciseHistoryResponseWire>(
+    key,
+    () =>
+      apiGet<ExerciseHistoryResponseWire>(
+        `/exercise/history/by-muscle/${encodeURIComponent(muscle ?? "")}`,
+      ),
+    config,
+  );
+}
+
+/** `GET /api/exercise/stats?range=7d|14d|30d|90d` — single metrics service. */
+export function useExerciseStats(range: ExerciseStatsRange) {
+  return useSWR<ExerciseStatsWire>(
+    exerciseStatsKey(range),
+    () => apiGet<ExerciseStatsWire>(`/exercise/stats?${new URLSearchParams({ range }).toString()}`),
+    config,
+  );
+}
+
+/** `GET /api/exercise/catalog/{exercise_id}` — detail used by the session
+ * stage for the optional image and ES/EN instructions. */
+export function useExerciseCatalogDetail(exerciseId: string | null | undefined) {
+  const key = exerciseId ? exerciseCatalogDetailKey(exerciseId) : null;
+  return useSWR<ExerciseCatalogWire>(
+    key,
+    () =>
+      apiGet<ExerciseCatalogWire>(
+        `/exercise/catalog/${encodeURIComponent(exerciseId ?? "")}`,
+      ),
+    config,
+  );
+}
+
+export function getExerciseCatalogDetail(exerciseId: string): Promise<ExerciseCatalogWire> {
+  return apiGet<ExerciseCatalogWire>(
+    `/exercise/catalog/${encodeURIComponent(exerciseId)}`,
+  );
 }

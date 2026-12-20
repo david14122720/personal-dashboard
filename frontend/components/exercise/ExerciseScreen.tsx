@@ -17,6 +17,7 @@ import {
   type ExerciseWorkoutItemWire,
   type ExerciseWorkoutWire,
   type SessionSetLogBody,
+  type WorkoutFeedbackBody,
 } from "@/lib/api/exercise";
 import {
   formatBogotaDateTime,
@@ -45,6 +46,7 @@ import {
 } from "./ExerciseSideCards";
 import ExerciseSubNav from "./ExerciseSubNav";
 import RoutinePlan from "./RoutinePlan";
+import SessionFeedbackModal from "./SessionFeedbackModal";
 import SessionFocusStage, { setLogKey } from "./SessionFocusStage";
 import UpcomingDays from "./UpcomingDays";
 
@@ -171,12 +173,13 @@ export default function ExerciseScreen() {
     id: string;
     workout_id: string;
   } | null>(null);
-  const [loggedSetKeys, setLoggedSetKeys] = useState<Set<string>>(new Set());
+  const [setOverrides, setSetOverrides] = useState<Record<string, boolean>>({});
   const [resolvedUnconfirmed, setResolvedUnconfirmed] = useState<Set<string>>(new Set());
   const [pending, setPending] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const [skipConfirmOpen, setSkipConfirmOpen] = useState(false);
+  const [feedbackOpen, setFeedbackOpen] = useState(false);
   const [finishedToday, setFinishedToday] = useState(false);
   const [skippedToday, setSkippedToday] = useState(false);
 
@@ -222,11 +225,15 @@ export default function ExerciseScreen() {
   const isSkipped = todayWorkout?.status === "skipped" || skippedToday;
   const sessionActive = Boolean(activeSession?.id) && !isFinished && !isSkipped;
 
-  const loggedSets = new Set<string>(loggedSetKeys);
+  const loggedSets = new Set<string>();
   for (const log of (todayWorkout?.active_session?.set_logs ?? []) as ExerciseSetLogWire[]) {
     if (log.workout_item_id && typeof log.set_number === "number") {
       loggedSets.add(setLogKey(log.workout_item_id, log.set_number));
     }
+  }
+  for (const [key, logged] of Object.entries(setOverrides)) {
+    if (logged) loggedSets.add(key);
+    else loggedSets.delete(key);
   }
 
   const currentIndexRaw = currentItemId
@@ -307,20 +314,31 @@ export default function ExerciseScreen() {
     }
   }
 
-  async function handleLogSet(item: ExerciseWorkoutItemWire, setNumber: number): Promise<void> {
+  async function handleLogSet(
+    item: ExerciseWorkoutItemWire,
+    setNumber: number,
+    done: boolean,
+  ): Promise<void> {
     if (!todayWorkout || pending) return;
     clearFeedback();
+    const key = setLogKey(item.id, setNumber);
+    if (done) {
+      // The set-log endpoint has no delete verb; unmarking is a local view
+      // toggle (the backend keeps the immutable log until a session PATCH).
+      setSetOverrides((current) => ({ ...current, [key]: false }));
+      return;
+    }
     setPending(`set:${item.id}:${setNumber}`);
     try {
-      let session = activeSession;
-      if (!session?.id) {
+      let sessionId = activeSession?.id ?? null;
+      if (!sessionId) {
         const started = await startSession(todayWorkout.id);
         if (!started?.id) throw new Error("Exercise session response missing id");
-        session = {
+        sessionId = started.id;
+        setStartedSession({
           id: started.id,
           workout_id: started.workout_id ?? todayWorkout.id,
-        };
-        setStartedSession(session);
+        });
       }
       const body: SessionSetLogBody = {
         workout_item_id: item.id,
@@ -329,12 +347,8 @@ export default function ExerciseScreen() {
       if (item.reps != null) body.reps = item.reps;
       if (item.duration_seconds != null) body.duration_seconds = item.duration_seconds;
       if (item.target_weight != null) body.weight = item.target_weight;
-      await logSessionSet(session.id, body);
-      setLoggedSetKeys((current) => {
-        const next = new Set(current);
-        next.add(setLogKey(item.id, setNumber));
-        return next;
-      });
+      await logSessionSet(sessionId, body);
+      setSetOverrides((current) => ({ ...current, [key]: true }));
       await mutate(isExerciseKey);
     } catch (err) {
       setErrorMessage(serverMessage(err, t("exercise.setFailed")));
@@ -343,22 +357,39 @@ export default function ExerciseScreen() {
     }
   }
 
+  async function performFinish(body: WorkoutFeedbackBody): Promise<void> {
+    if (!todayWorkout) throw new Error("Exercise routine not loaded");
+    if (activeSession?.id) {
+      await finishSession(activeSession.id, body);
+    } else {
+      await completeWorkout(todayWorkout.id, body);
+    }
+    setFinishedToday(true);
+    setSkipConfirmOpen(false);
+    setFeedbackOpen(false);
+    setSuccessMessage(t("exercise.finishSuccess"));
+    await mutate(isExerciseKey);
+  }
+
   async function handleFinish(): Promise<void> {
     if (!todayWorkout || pending) return;
     clearFeedback();
     setPending("finish");
     try {
-      if (activeSession?.id) {
-        await finishSession(activeSession.id);
-      } else {
-        await completeWorkout(todayWorkout.id);
-      }
-      setFinishedToday(true);
-      setSkipConfirmOpen(false);
-      setSuccessMessage(t("exercise.finishSuccess"));
-      await mutate(isExerciseKey);
+      await performFinish({});
     } catch (err) {
       setErrorMessage(serverMessage(err, t("exercise.actionFailed")));
+    } finally {
+      setPending(null);
+    }
+  }
+
+  async function handleFeedbackSubmit(body: WorkoutFeedbackBody): Promise<void> {
+    if (!todayWorkout) return;
+    clearFeedback();
+    setPending("finish");
+    try {
+      await performFinish(body);
     } finally {
       setPending(null);
     }
@@ -574,7 +605,13 @@ export default function ExerciseScreen() {
                   setSkipConfirmOpen(true);
                 }}
                 onCancelSkipConfirm={() => setSkipConfirmOpen(false)}
-                onLogSet={(item, setNumber) => void handleLogSet(item, setNumber)}
+                onOpenFeedback={() => {
+                  clearFeedback();
+                  setFeedbackOpen(true);
+                }}
+                onLogSet={(item, setNumber, done) =>
+                  void handleLogSet(item, setNumber, done)
+                }
               />
               <RoutinePlan items={items} workout={todayWorkout} />
             </>
@@ -598,6 +635,13 @@ export default function ExerciseScreen() {
       </div>
 
       <UpcomingDays plannedWorkouts={plannedWorkouts} today={today} />
+
+      {todayWorkout && feedbackOpen ? (
+        <SessionFeedbackModal
+          onClose={() => setFeedbackOpen(false)}
+          onSubmit={handleFeedbackSubmit}
+        />
+      ) : null}
     </ExerciseFrame>
   );
 }

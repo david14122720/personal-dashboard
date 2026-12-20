@@ -559,6 +559,27 @@ export default function LibraryScreen() {
           onCreated={handleRoutineCreated}
         />
       ) : null}
+
+      <footer
+        aria-label={t("exercise.credit.ariaLabel")}
+        className="mt-6 rounded-xl border border-hair bg-panel/50 p-4 text-xs leading-5 text-muted"
+      >
+        <p className="font-mono text-[10px] font-bold uppercase tracking-[0.08em] text-signal-soft">
+          {t("exercise.credit.title")}
+        </p>
+        <p className="mt-1.5">{t("exercise.credit.source")}</p>
+        <p className="mt-1">{t("exercise.credit.images")}</p>
+        <a
+          href="https://github.com/yuhonas/free-exercise-db"
+          target="_blank"
+          rel="noreferrer noopener"
+          aria-label={t("exercise.credit.repoAria")}
+          className="mt-2 inline-flex min-h-11 items-center gap-1.5 font-semibold text-signal transition-colors hover:text-signal-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-signal"
+        >
+          {t("exercise.credit.repoLink")}
+          <span aria-hidden="true">↗</span>
+        </a>
+      </footer>
     </div>
   );
 }

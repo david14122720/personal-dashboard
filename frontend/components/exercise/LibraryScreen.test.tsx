@@ -542,3 +542,27 @@ describe("LibraryScreen manual routine creation", () => {
     expect(screen.getByRole("dialog", { name: "Crear rutina a mano" })).toBeInTheDocument();
   });
 });
+
+describe("LibraryScreen dataset credit", () => {
+  it("renders the Spanish dataset credit with a noreferrer upstream link and image note", async () => {
+    renderScreen();
+    await screen.findByText("Press de banca con barra");
+
+    const credit = screen.getByRole("contentinfo", {
+      name: "Crédito del catálogo de ejercicios",
+    });
+    expect(within(credit).getByText("Crédito del catálogo")).toBeInTheDocument();
+    expect(
+      within(credit).getByText(/yuhonas\/free-exercise-db \(Unlicense\), adaptados de wrkout\/exercises\.json/),
+    ).toBeInTheDocument();
+    expect(
+      within(credit).getByText(/Las imágenes pertenecen al proyecto upstream y solo se enlazan de forma remota/),
+    ).toBeInTheDocument();
+    const link = within(credit).getByRole("link", {
+      name: "Abrir yuhonas/free-exercise-db en GitHub (se abre en una pestaña nueva)",
+    });
+    expect(link).toHaveAttribute("href", "https://github.com/yuhonas/free-exercise-db");
+    expect(link).toHaveAttribute("target", "_blank");
+    expect(link.getAttribute("rel")).toContain("noreferrer");
+  });
+});

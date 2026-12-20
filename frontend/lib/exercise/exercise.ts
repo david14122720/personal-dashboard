@@ -167,6 +167,36 @@ export function formatClockMinutes(minutes: number | null | undefined): string {
   return `${String(mins).padStart(2, "0")}:00`;
 }
 
+/** Seconds → `MM:SS` (or `H:MM:SS` past the hour) for countdowns/clocks. */
+export function formatClockSeconds(seconds: number | null | undefined): string {
+  if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) return "00:00";
+  const total = Math.max(0, Math.floor(seconds));
+  const hours = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (hours > 0) {
+    return `${hours}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+  }
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+/** Seconds → compact Spanish duration (`45 s`, `4 min`, `4 min 30 s`). */
+export function formatDurationLabel(
+  seconds: number | string | null | undefined,
+): string | null {
+  const total = toFiniteNumber(seconds);
+  if (total === null) return null;
+  const rounded = Math.max(0, Math.round(total));
+  const hours = Math.floor(rounded / 3600);
+  const mins = Math.floor((rounded % 3600) / 60);
+  const secs = rounded % 60;
+  const parts: string[] = [];
+  if (hours > 0) parts.push(`${hours} h`);
+  if (mins > 0) parts.push(`${mins} min`);
+  if (secs > 0 || parts.length === 0) parts.push(`${secs} s`);
+  return parts.join(" ");
+}
+
 export function toFiniteNumber(value: unknown): number | null {
   if (typeof value === "number") return Number.isFinite(value) ? value : null;
   if (typeof value === "string" && value.trim() !== "") {

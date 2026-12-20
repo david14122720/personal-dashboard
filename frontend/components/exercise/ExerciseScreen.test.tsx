@@ -1,9 +1,10 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { SWRConfig } from "swr";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
 import type {
+  ExerciseCatalogWire,
   ExerciseContextWire,
   ExerciseWorkoutItemWire,
   ExerciseWorkoutWire,
@@ -209,8 +210,44 @@ const setPuts: Array<{ id: string; body: Record<string, unknown> }> = [];
 const completePosts: Array<{ id: string; body: Record<string, unknown> }> = [];
 const skipPosts: Array<{ id: string }> = [];
 const finishPosts: Array<{ id: string; body: Record<string, unknown> }> = [];
+const catalogDetails: Record<string, ExerciseCatalogWire> = {};
+
+function catalogDetail(
+  id: string,
+  overrides: Partial<ExerciseCatalogWire> = {},
+): ExerciseCatalogWire {
+  return {
+    id,
+    name: "Band Pull Apart",
+    force: "pull",
+    level: "beginner",
+    mechanic: "isolation",
+    equipment: ["bands"],
+    primary_muscles: ["shoulders"],
+    secondary_muscles: ["traps"],
+    instructions: ["Pull the band apart"],
+    category: "strength",
+    images: [],
+    source: "free-exercise-db",
+    name_es: null,
+    instructions_es: null,
+    active: true,
+    user_id: null,
+    home_only: true,
+    created_at: "2026-01-01T00:00:00Z",
+    updated_at: "2026-01-01T00:00:00Z",
+    ...overrides,
+  };
+}
 
 const server = setupServer(
+  http.get("http://test.local/api/exercise/catalog/:id", ({ params }) => {
+    const detail = catalogDetails[params.id as string];
+    if (!detail) {
+      return HttpResponse.json({ code: "NOT_FOUND", message: "missing" }, { status: 404 });
+    }
+    return HttpResponse.json(detail);
+  }),
   http.get("http://test.local/api/exercise/context", async ({ request }) => {
     const url = new URL(request.url);
     contextRequests.push(url.search);
@@ -274,9 +311,12 @@ beforeEach(() => {
   completePosts.length = 0;
   skipPosts.length = 0;
   finishPosts.length = 0;
+  for (const key of Object.keys(catalogDetails)) delete catalogDetails[key];
 });
 afterEach(() => {
   server.resetHandlers();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
 });
 afterAll(() => server.close());
 
@@ -347,9 +387,10 @@ describe("ExerciseScreen rendered context", () => {
     const stage = screen.getByRole("region", { name: "Sesión de hoy · vista previa" });
     expect(within(stage).getByText("Total estimado")).toBeInTheDocument();
     expect(within(stage).getByText("20:00")).toBeInTheDocument();
-    expect(within(stage).getByText(/calent\./)).toBeInTheDocument();
-    expect(within(stage).getByText(/trabajo/)).toBeInTheDocument();
-    expect(within(stage).getByText(/cierre/)).toBeInTheDocument();
+    const phases = within(stage).getByRole("group", { name: "Fases de la sesión" });
+    expect(within(phases).getByText(/calent\./)).toBeInTheDocument();
+    expect(within(phases).getByText(/trabajo/)).toBeInTheDocument();
+    expect(within(phases).getByText(/cierre/)).toBeInTheDocument();
     expect(within(stage).getByText("Ejercicio actual · 01 de 06")).toBeInTheDocument();
     expect(within(stage).getByRole("heading", { name: "Apertura con banda" })).toBeInTheDocument();
     expect(within(stage).getByText("Band Pull Apart")).toBeInTheDocument();
@@ -602,5 +643,228 @@ describe("ExerciseScreen states", () => {
     fireEvent.click(screen.getByRole("button", { name: "Reintentar" }));
     expect(await screen.findByText("Fuerza de cuerpo completo en casa")).toBeInTheDocument();
     expect(contextRequests.length).toBeGreaterThanOrEqual(2);
+  });
+});
+
+
+describe("ExerciseScreen advanced session mode", () => {
+  it("runs the work/rest timer with start/pause/reset, cleans up on unmount and never auto-completes", async () => {
+    const view = renderScreen();
+    await findTodayTitle();
+    const stage = screen.getByRole("region", { name: "Sesión de hoy · vista previa" });
+    const timerGroup = within(stage).getByRole("group", {
+      name: "Temporizador de trabajo y descanso",
+    });
+    expect(within(timerGroup).getByRole("timer")).toHaveTextContent("00:00");
+    expect(within(timerGroup).getByText("Trabajo abierto")).toBeInTheDocument();
+
+    vi.useFakeTimers();
+    fireEvent.click(within(timerGroup).getByRole("button", { name: "Iniciar temporizador" }));
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(
+      within(timerGroup).getByRole("timer", { name: "Temporizador de Trabajo: 00:01" }),
+    ).toHaveTextContent("00:01");
+
+    fireEvent.click(within(timerGroup).getByRole("button", { name: "Pausar temporizador" }));
+    act(() => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(within(timerGroup).getByRole("timer")).toHaveTextContent("00:01");
+
+    fireEvent.click(within(timerGroup).getByRole("button", { name: "Iniciar temporizador" }));
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(within(timerGroup).getByRole("timer")).toHaveTextContent("00:02");
+
+    fireEvent.click(within(timerGroup).getByRole("button", { name: "Reiniciar temporizador" }));
+    expect(within(timerGroup).getByRole("timer")).toHaveTextContent("00:00");
+
+    fireEvent.click(within(timerGroup).getByRole("button", { name: "Descanso" }));
+    expect(within(timerGroup).getByRole("timer")).toHaveTextContent("00:15");
+    expect(within(timerGroup).getByText("Descanso: 00:15")).toBeInTheDocument();
+
+    fireEvent.click(within(timerGroup).getByRole("button", { name: "Iniciar temporizador" }));
+    act(() => {
+      vi.advanceTimersByTime(15000);
+    });
+    expect(within(timerGroup).getByRole("timer")).toHaveTextContent("00:00");
+    expect(within(timerGroup).getByText("Tiempo cumplido")).toBeInTheDocument();
+    expect(within(timerGroup).getByRole("button", { name: "Iniciar temporizador" })).toBeInTheDocument();
+    expect(completePosts).toHaveLength(0);
+    expect(finishPosts).toHaveLength(0);
+    expect(setPuts).toHaveLength(0);
+    expect(sessionPosts).toHaveLength(0);
+
+    const clearSpy = vi.spyOn(window, "clearInterval");
+    fireEvent.click(within(timerGroup).getByRole("button", { name: "Iniciar temporizador" }));
+    expect(within(timerGroup).getByRole("button", { name: "Pausar temporizador" })).toBeInTheDocument();
+    view.unmount();
+    expect(clearSpy).toHaveBeenCalled();
+  });
+
+  it("shows the current exercise image and Spanish instructions from the catalog detail", async () => {
+    const base = makeContext();
+    base.planned_workouts[0].items = [
+      item({
+        id: "i1",
+        position: 1,
+        phase: "warmup",
+        exercise_id: "ex-band",
+        exercise_name: "Band Pull Apart",
+        name_es: null,
+        equipment: ["bands"],
+        sets: 2,
+        reps: 12,
+        rest_seconds: 15,
+      }),
+    ];
+    contextFixture = base;
+    catalogDetails["ex-band"] = catalogDetail("ex-band", {
+      images: ["https://cdn.example.test/band.jpg"],
+      instructions: ["Pull the band apart"],
+      instructions_es: ["Separá la banda"],
+    });
+    renderScreen();
+    await findTodayTitle();
+    const stage = screen.getByRole("region", { name: "Sesión de hoy · vista previa" });
+    expect(
+      await within(stage).findByRole("img", { name: "Imagen de Band Pull Apart" }),
+    ).toHaveAttribute("src", "https://cdn.example.test/band.jpg");
+    expect(within(stage).getByText("Instrucciones")).toBeInTheDocument();
+    expect(await within(stage).findByText("Separá la banda")).toBeInTheDocument();
+    expect(within(stage).queryByText("Pull the band apart")).toBeNull();
+  });
+
+  it("falls back to English instructions and works without an image", async () => {
+    const base = makeContext();
+    base.planned_workouts[0].items = [
+      item({
+        id: "i1",
+        position: 1,
+        phase: "warmup",
+        exercise_id: "ex-band",
+        exercise_name: "Band Pull Apart",
+        name_es: null,
+        equipment: ["bands"],
+        sets: 2,
+        reps: 12,
+        rest_seconds: 15,
+      }),
+    ];
+    contextFixture = base;
+    catalogDetails["ex-band"] = catalogDetail("ex-band", {
+      images: [],
+      instructions: ["Pull the band apart"],
+      instructions_es: null,
+    });
+    renderScreen();
+    await findTodayTitle();
+    const stage = screen.getByRole("region", { name: "Sesión de hoy · vista previa" });
+    expect(await within(stage).findByText("Pull the band apart")).toBeInTheDocument();
+    expect(
+      within(stage).queryByRole("img", { name: "Imagen de Band Pull Apart" }),
+    ).toBeNull();
+    expect(within(stage).getByRole("heading", { name: "Band Pull Apart" })).toBeInTheDocument();
+  });
+
+  it("toggles a logged set off locally and marks it again without restarting the active session", async () => {
+    const base = makeContext();
+    base.planned_workouts[0].status = "in_progress";
+    base.planned_workouts[0].active_session = {
+      id: "s-active",
+      workout_id: TODAY_ID,
+      started_at: "2026-12-19T15:00:00Z",
+      set_logs: [{ id: "log1", workout_item_id: "i1", set_number: 1, reps: 12 }],
+    };
+    contextFixture = base;
+    renderScreen();
+    await findTodayTitle();
+    const marked = screen.getByRole("button", {
+      name: /Apertura con banda, serie 1: Hecho/,
+    });
+    expect(marked).toHaveAttribute("aria-pressed", "true");
+
+    fireEvent.click(marked);
+    expect(
+      screen.getByRole("button", { name: /Apertura con banda, serie 1: Pendiente/ }),
+    ).toHaveAttribute("aria-pressed", "false");
+    expect(setPuts).toHaveLength(0);
+    expect(sessionPosts).toHaveLength(0);
+
+    fireEvent.click(
+      screen.getByRole("button", { name: /Apertura con banda, serie 1: Pendiente/ }),
+    );
+    await waitFor(() => expect(setPuts).toHaveLength(1));
+    expect(setPuts[0]).toEqual({
+      id: "s-active",
+      body: { workout_item_id: "i1", set_number: 1, reps: 12 },
+    });
+    expect(sessionPosts).toHaveLength(0);
+  });
+
+  it("offers optional feedback that can be submitted or skipped and calls session_finish when active", async () => {
+    renderScreen();
+    await findTodayTitle();
+
+    fireEvent.click(screen.getByRole("button", { name: "Empezar" }));
+    await waitFor(() => expect(sessionPosts).toHaveLength(1));
+    fireEvent.click(screen.getByRole("button", { name: "Terminar con feedback" }));
+    const dialog = screen.getByRole("dialog", { name: "Terminar sesión" });
+    expect(within(dialog).getByLabelText("RPE (1-10, opcional)")).toHaveValue(null);
+    expect(within(dialog).getByLabelText("Energía (1-5, opcional)")).toHaveValue(null);
+    expect(within(dialog).getByText(/Podés terminar sin completar ningún campo/)).toBeInTheDocument();
+
+    fireEvent.change(within(dialog).getByLabelText("RPE (1-10, opcional)"), {
+      target: { value: "11" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Guardar feedback y terminar" }));
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+      "El RPE debe ser un número entero entre 1 y 10.",
+    );
+    expect(finishPosts).toHaveLength(0);
+
+    fireEvent.change(within(dialog).getByLabelText("RPE (1-10, opcional)"), {
+      target: { value: "7" },
+    });
+    fireEvent.change(within(dialog).getByLabelText("Energía (1-5, opcional)"), {
+      target: { value: "4" },
+    });
+    fireEvent.change(within(dialog).getByLabelText("Molestias o dolor (opcional)"), {
+      target: { value: "Molestia leve" },
+    });
+    fireEvent.change(within(dialog).getByLabelText("Notas (opcional)"), {
+      target: { value: "Buen ritmo" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Guardar feedback y terminar" }));
+
+    await waitFor(() =>
+      expect(finishPosts).toEqual([
+        {
+          id: "s1",
+          body: {
+            rpe: 7,
+            energy: 4,
+            discomfort: "Molestia leve",
+            notes: "Buen ritmo",
+          },
+        },
+      ]),
+    );
+    expect(completePosts).toHaveLength(0);
+    expect(await screen.findByRole("status")).toHaveTextContent("Sesión terminada y guardada.");
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  });
+
+  it("supports finishing without feedback from the optional panel when no session is active", async () => {
+    renderScreen();
+    await findTodayTitle();
+    fireEvent.click(screen.getByRole("button", { name: "Terminar con feedback" }));
+    const dialog = screen.getByRole("dialog", { name: "Terminar sesión" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Terminar sin feedback" }));
+    await waitFor(() => expect(completePosts).toEqual([{ id: TODAY_ID, body: {} }]));
+    expect(finishPosts).toHaveLength(0);
   });
 });
