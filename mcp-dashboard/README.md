@@ -278,7 +278,7 @@ owner decision pending (see `odd/tasks/mcp-review-tokens.md` T7).
 
 ## Exercise module (T3 / phase 2b)
 
-All 34 Exercise tools map 1:1 to the `/api/exercise/*` backend routes and
+All 41 Exercise tools map 1:1 to the `/api/exercise/*` backend routes and
 forward the request's validated Bearer token like every other tool. Their Zod
 schemas are strict, with field descriptions, examples, ranges and defaults;
 backend validation/conflict messages are surfaced actionably (the parsed
@@ -287,21 +287,48 @@ backend validation/conflict messages are surfaced actionably (the parsed
 Context & profile:
 
 - `get_context` — GET /api/exercise/context (`days_back` default 14,
-  `days_ahead` default 3): profile + `profile_complete`, recent sessions with
-  snapshot set logs, `last_done_by_exercise`, `muscle_status`, adherence,
-  `unconfirmed_past`, planned routines, `user_notes`, hints and today's Bogota
-  date. Call this first.
-- `get_profile` — GET /api/exercise/profile (null when unset).
-- `update_profile` — PUT /api/exercise/profile (full replace: send the merged
-  profile; `limitations` must be non-blank for `profile_complete`, use
-  `"Ninguna"` when none).
+  `days_ahead` default 3): profile + `profile_complete`, additive `body` block
+  (same body summary as `get_body`), recent sessions with snapshot set logs,
+  `last_done_by_exercise`, `muscle_status`, adherence, `unconfirmed_past`,
+  planned routines and `unconfirmed_past` with per-item `has_media`,
+  `user_notes`, hints and today's Bogota date. Call this first. `profile_complete`
+  now requires `height_cm`, a current weight measurement, `birth_date` and
+  (`sex_for_formula` OR `bmr_override_kcal`).
+- `get_profile` — GET /api/exercise/profile (null when unset); includes the
+  body-profile fields `height_cm`, `birth_date`, `sex_for_formula`,
+  `activity_level`, `target_weight_kg` and `bmr_override_kcal`.
+- `update_profile` — PUT /api/exercise/profile (full replace: call
+  `get_profile` first and send the merged profile, including the new body
+  fields; `limitations` stays stored/validated, use `"Ninguna"` when none).
+
+Body data:
+
+- `get_body` — GET /api/exercise/body?range=Nd (`range` default `90d`, `1 <= N
+  <= 365`, e.g. `7d`, `30d`, `90d`, `180d`, `365d`): height, age, current
+  weight, BMI + category/null, BMR/TDEE with labels, trend, measurement
+  history within the range, `missing_fields` and `hints`.
+- `log_weight` — PUT /api/exercise/measurements with `source: "agent"`
+  (`date` defaults to today in Bogota; `weight_kg` 20–500 kg; optional
+  `body_fat_pct`, `waist_cm`, `notes`).
+- `list_measurements` — GET /api/exercise/measurements (`from`, `to`
+  inclusive, optional, `YYYY-MM-DD`, `from <= to`).
+- `update_measurement` — PATCH /api/exercise/measurements/{date} (partial;
+  explicit `null` clears `body_fat_pct`/`waist_cm`/`notes`; `weight_kg` cannot
+  be null; optional `source`).
+- `delete_measurement` — DELETE /api/exercise/measurements/{date}.
 
 Catalog:
 
 - `search_catalog` — GET /api/exercise/catalog (`search` or alias `text`,
   `muscle`, `equipment`, `level`, `category`, `home_only`, `include_inactive`,
-  `limit` 1–200 default 50).
-- `get_exercise` — GET /api/exercise/catalog/{id}.
+  `limit` 1–200 default 50). Rows include `media[]`.
+- `get_exercise` — GET /api/exercise/catalog/{id}; includes `media[]`.
+- `set_exercise_media` — PUT /api/exercise/catalog/{exercise_id}/media
+  (replaces caller-owned manual media, preserves curated global rows; `media[]`
+  items `type?`, `url`, `source?`, `license?`, `attribution_text?`; only https
+  allowed hosts, server never downloads URLs, empty array clears caller manual
+  media).
+- `remove_exercise_media` — DELETE /api/exercise/catalog/{exercise_id}/media/{media_id}.
 - `upsert_exercise` — POST /api/exercise/catalog when `id` is omitted (custom
   create; `name` required), PATCH /api/exercise/catalog/{id} when `id` is
   present. Dataset (`free-exercise-db`) rows accept only `name_es`,
@@ -364,7 +391,8 @@ Sessions, history & stats:
 
 ### Exercise coach guide (MCP resource + prompt)
 
-The 12 coach rules from S7 are published verbatim both as:
+The 19 coach rules (the original 12 from S7 first, followed verbatim by the
+6 body rules and 1 media rule from S1/S2) are published both as:
 
 - **Resource**: URI `exercise://coach-guide` (name `exercise-coach-guide`,
   MIME type `text/markdown`), listed by `resources/list` and read with
@@ -381,12 +409,14 @@ gate and session binding as tool calls.
 `npm run smoke:exercise` builds (`tsc`) and runs
 `scripts/smoke-exercise-tools.mjs`. It works offline with Node only: it imports
 the compiled registry, replaces `fetch` with a deterministic recorder and
-dispatches every one of the 34 Exercise tools, asserting tool-definition
+dispatches every one of the 41 Exercise tools, asserting tool-definition
 coverage, URLs, methods, query params, request bodies, forwarded auth,
 `completed_by="agent_on_user_request"` on `workout_complete`/`session_finish`,
-`source="agent"` default and backend warning surfacing. It exits non-zero on
-any failure. Run it via `npm run smoke:exercise` (builds first) or, after
-`npm run build`, with `node scripts/smoke-exercise-tools.mjs`.
+`source="agent"` default and backend warning surfacing, plus `source="agent"`
+on `log_weight`, explicit-null `update_measurement`, profile body fields and
+media endpoints. It exits non-zero on any failure. Run it via
+`npm run smoke:exercise` (builds first) or, after `npm run build`, with
+`node scripts/smoke-exercise-tools.mjs`.
 
 ## Typecheck
 

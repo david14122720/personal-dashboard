@@ -86,6 +86,24 @@ const WeightInput = z
   }, "weight must be between 0 and 10000 with at most 2 decimal places")
   .describe("Weight as a number or decimal string (e.g. 12.5 or \"12.50\"); 0-10000, max 2 decimals");
 
+function boundedDecimal(min: number, max: number, label: string) {
+  return z
+    .union([
+      z.number().finite().min(min).max(max),
+      z
+        .string()
+        .regex(
+          /^\d+(\.\d{1,2})?$/,
+          `${label} must be a non-negative decimal string with up to 2 decimal places (e.g. "${min}")`,
+        ),
+    ])
+    .refine((value) => {
+      const numeric = typeof value === "number" ? value : Number(value);
+      if (!Number.isFinite(numeric) || numeric < min || numeric > max) return false;
+      return typeof value === "string" ? true : Number(value.toFixed(2)) === value;
+    }, `${label} must be between ${min} and ${max} with at most 2 decimal places`);
+}
+
 const FeedbackFields = {
   rpe: z
     .number()
@@ -157,6 +175,40 @@ const UpdateProfileSchema = z.strictObject({
     .describe("Default session minutes, 1-600")
     .optional(),
   notes: z.string().max(4000).describe("Coach notes for the profile").optional(),
+  height_cm: boundedDecimal(50, 250, "height_cm")
+    .nullable()
+    .describe("Height in cm (50-250, max 2 decimals); null clears on full replace")
+    .optional(),
+  birth_date: CalendarDate.describe(
+    "Birth date YYYY-MM-DD (after 1900-01-01, not in the future); age is computed in America/Bogota",
+  )
+    .nullable()
+    .describe("Birth date YYYY-MM-DD; null clears on full replace")
+    .optional(),
+  sex_for_formula: z
+    .enum(["male", "female"])
+    .nullable()
+    .describe("Sex used ONLY in the Mifflin-St Jeor BMR formula: male|female (null clears)")
+    .optional(),
+  activity_level: z
+    .enum(["sedentary", "light", "moderate", "high", "very_high"])
+    .nullable()
+    .describe(
+      "Activity level for TDEE: sedentary 1.2, light 1.375, moderate 1.55, high 1.725, very_high 1.9 (null clears)",
+    )
+    .optional(),
+  target_weight_kg: boundedDecimal(20, 500, "target_weight_kg")
+    .nullable()
+    .describe("Target weight in kg (20-500, max 2 decimals); null clears on full replace")
+    .optional(),
+  bmr_override_kcal: z
+    .number()
+    .int()
+    .min(500)
+    .max(10_000)
+    .nullable()
+    .describe("Manual BMR measurement in kcal (500-10000); overrides the formula and is labeled manual (null clears)")
+    .optional(),
 });
 
 // --- Catalog ---------------------------------------------------------------
@@ -885,6 +937,137 @@ const StatsGetSchema = z.strictObject({
     .describe("Window in days, format Nd (1-365); default 30d"),
 });
 
+// --- Body data -------------------------------------------------------------
+
+const GetBodySchema = z.strictObject({
+  range: z
+    .string()
+    .regex(/^\d+d$/i, "range must look like 7d, 30d, 90d, 180d, 365d (N followed by d)")
+    .refine((value) => {
+      const days = Number(value.slice(0, -1));
+      return Number.isInteger(days) && days >= 1 && days <= 365;
+    }, "range must be Nd with 1 <= N <= 365 (e.g. 7d, 30d, 90d)")
+    .default("90d")
+    .describe("History window in days, format Nd (1-365; e.g. 7d, 30d, 90d, 180d, 365d); default 90d"),
+});
+
+const LogWeightSchema = z.strictObject({
+  date: CalendarDate.describe(
+    "Measurement date YYYY-MM-DD in America/Bogota; omit for today (Bogotá, backend default)",
+  ).optional(),
+  weight_kg: boundedDecimal(20, 500, "weight_kg").describe(
+    "Weight in kg as a number or decimal string (e.g. 78.5 or \"78.50\"); 20-500 kg, max 2 decimals",
+  ),
+  body_fat_pct: boundedDecimal(1, 80, "body_fat_pct")
+    .describe("Body fat percentage (1-80, max 2 decimals; optional)")
+    .optional(),
+  waist_cm: boundedDecimal(30, 300, "waist_cm")
+    .describe("Waist circumference in cm (30-300, max 2 decimals; optional)")
+    .optional(),
+  notes: z.string().max(4000).describe("Free-form notes (optional, max 4000 chars)").optional(),
+});
+
+const ListMeasurementsSchema = z
+  .strictObject({
+    from: CalendarDate.describe("Inclusive start date YYYY-MM-DD (optional)").optional(),
+    to: CalendarDate.describe("Inclusive end date YYYY-MM-DD (optional)").optional(),
+  })
+  .refine((args) => args.from === undefined || args.to === undefined || args.from <= args.to, {
+    message: "to must be after or equal to from",
+  });
+
+const UpdateMeasurementSchema = z
+  .strictObject({
+    date: CalendarDate.describe("Measurement date YYYY-MM-DD (natural key) to patch"),
+    weight_kg: boundedDecimal(20, 500, "weight_kg")
+      .describe("Corrected weight in kg (20-500, max 2 decimals); cannot be null, omit to keep stored value")
+      .optional(),
+    body_fat_pct: boundedDecimal(1, 80, "body_fat_pct")
+      .nullable()
+      .describe("Corrected body fat percentage (1-80); pass null to clear, omit to keep (optional)")
+      .optional(),
+    waist_cm: boundedDecimal(30, 300, "waist_cm")
+      .nullable()
+      .describe("Corrected waist in cm (30-300); pass null to clear, omit to keep (optional)")
+      .optional(),
+    notes: z
+      .string()
+      .max(4000)
+      .nullable()
+      .describe("Corrected notes (max 4000 chars); pass null to clear, omit to keep (optional)")
+      .optional(),
+    source: z
+      .enum(["manual", "agent", "import"])
+      .describe("Optional source update: manual|agent|import; omit to keep the stored source")
+      .optional(),
+  })
+  .superRefine((args, ctx) => {
+    const editable = ["weight_kg", "body_fat_pct", "waist_cm", "notes", "source"] as const;
+    if (!editable.some((field) => args[field] !== undefined)) {
+      ctx.addIssue({
+        code: "custom",
+        message:
+          "provide at least one field to update (weight_kg, body_fat_pct, waist_cm, notes or source)",
+      });
+    }
+  });
+
+const DeleteMeasurementSchema = z.strictObject({
+  date: CalendarDate.describe("Measurement date YYYY-MM-DD to delete"),
+});
+
+// --- Exercise media --------------------------------------------------------
+
+const MediaUrl = z
+  .string()
+  .min(1)
+  .max(1000)
+  .refine((url) => /^https:\/\//i.test(url), "url must be an https:// URL")
+  .describe(
+    "HTTPS URL on an allowed host (youtube.com, youtu.be, youtube-nocookie.com, cdn.jsdelivr.net, raw.githubusercontent.com, upload.wikimedia.org or own storage); backend normalizes YouTube URLs to embed form",
+  );
+
+const ExerciseMediaItemSchema = z.strictObject({
+  type: z
+    .enum(["image", "gif", "video", "youtube"])
+    .describe("Media type: image|gif|video|youtube (optional; inferred from URL extension, YouTube URLs normalize to youtube)")
+    .optional(),
+  url: MediaUrl,
+  source: z
+    .string()
+    .max(100)
+    .nullable()
+    .describe("Origin label, default \"manual\" (optional, max 100 chars; null -> manual)")
+    .optional(),
+  license: z
+    .string()
+    .max(200)
+    .nullable()
+    .describe("License text, e.g. \"CC BY-SA 4.0\" (optional, max 200 chars)")
+    .optional(),
+  attribution_text: z
+    .string()
+    .max(1000)
+    .nullable()
+    .describe("Attribution/author text shown with the media (optional, max 1000 chars)")
+    .optional(),
+});
+
+const SetExerciseMediaSchema = z.strictObject({
+  exercise_id: ExerciseId.describe("Catalog exercise id to attach media to (e.g. \"Push-Ups\" or a custom id)"),
+  media: z
+    .array(ExerciseMediaItemSchema)
+    .max(20)
+    .describe(
+      "Complete list of caller-owned manual media for the exercise (max 20); replaces the caller's manual list, preserves curated global rows; empty array clears caller manual media",
+    ),
+});
+
+const RemoveExerciseMediaSchema = z.strictObject({
+  exercise_id: ExerciseId.describe("Catalog exercise id that owns the media"),
+  media_id: uuid.describe("Caller-owned manual media UUID to remove (from get_exercise/search_catalog media[])"),
+});
+
 // --- JSON Schema helpers (advertised via tools/list) ------------------------
 
 type JsonProp = Record<string, unknown>;
@@ -933,6 +1116,73 @@ const jsonWeight: JsonProp = {
   ],
   description:
     "Weight as a number or decimal string (e.g. 12.5 or \"12.50\"); 0-10000, max 2 decimals",
+};
+
+function jsonBoundedDecimal(
+  min: number,
+  max: number,
+  description: string,
+  examples: string[] = [],
+): JsonProp {
+  return {
+    anyOf: [
+      { type: "number", minimum: min, maximum: max },
+      { type: "string", pattern: "^\\d+(\\.\\d{1,2})?$", examples },
+    ],
+    description,
+  };
+}
+
+function jsonNullableBoundedDecimal(
+  min: number,
+  max: number,
+  description: string,
+  examples: string[] = [],
+): JsonProp {
+  return {
+    anyOf: [
+      { type: "number", minimum: min, maximum: max },
+      { type: "string", pattern: "^\\d+(\\.\\d{1,2})?$", examples },
+      { type: "null" },
+    ],
+    description,
+  };
+}
+
+const jsonNullableDate = (description: string): JsonProp =>
+  s(description, {
+    type: ["string", "null"],
+    pattern: "^\\d{4}-\\d{2}-\\d{2}$",
+    examples: ["1996-05-10"],
+  });
+
+const jsonMediaItem: JsonProp = {
+  type: "object",
+  description:
+    "One media item for the exercise. Example: {\"type\":\"youtube\",\"url\":\"https://www.youtube.com/watch?v=dQw4w9WgXcQ\",\"source\":\"manual\",\"license\":\"CC BY-SA 4.0\",\"attribution_text\":\"Demo\"}",
+  properties: {
+    type: enumProp(
+      "Media type: image|gif|video|youtube (optional; inferred from URL when omitted; YouTube URLs become youtube)",
+      ["image", "gif", "video", "youtube"],
+    ),
+    url: s(
+      "HTTPS URL on an allowed host (youtube.com, youtu.be, youtube-nocookie.com, cdn.jsdelivr.net, raw.githubusercontent.com, upload.wikimedia.org or own storage)",
+      {
+        minLength: 1,
+        maxLength: 1000,
+        examples: [
+          "https://raw.githubusercontent.com/yuhonas/free-exercise-db/d050/exercises/3_4_Sit-Up/0.jpg",
+          "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        ],
+      },
+    ),
+    source: nullableStr("Origin label, default \"manual\" (max 100 chars)", { maxLength: 100 }),
+    license: nullableStr("License text, e.g. \"CC BY-SA 4.0\" (max 200 chars)", { maxLength: 200 }),
+    attribution_text: nullableStr("Attribution/author text (max 1000 chars)", {
+      maxLength: 1000,
+    }),
+  },
+  required: ["url"],
 };
 
 const jsonEquipment: JsonProp = arrayProp(
@@ -1088,7 +1338,7 @@ export const exerciseEntries: ToolEntry[] = [
   // ----- Context -----
   entry(
     "get_context",
-    "GET /api/exercise/context. FIRST tool to call before planning or changing anything in the exercise module. Returns profile + profile_complete, recent finished sessions with snapshot set logs (exercise, muscles, sets/reps/weight, RPE, energy, discomfort, quick_complete), last_done_by_exercise, muscle_status (days since last work + 7-day volume), adherence, unconfirmed_past (past planned routines to confirm with the user), planned_workouts, user_notes, hints and today's Bogota date. Defaults: days_back=14, days_ahead=3.",
+    "GET /api/exercise/context. FIRST tool to call before planning or changing anything in the exercise module. Returns profile + profile_complete, additive body block (same body summary as get_body: height, age, current weight, BMI + category/null, BMR/TDEE with labels, trend, missing_fields, hints), recent finished sessions with snapshot set logs (exercise, muscles, sets/reps/weight, RPE, energy, discomfort, quick_complete), last_done_by_exercise, muscle_status (days since last work + 7-day volume), adherence, unconfirmed_past (past planned routines that must be confirmed with the user before planning, never auto-completed), planned_workouts and unconfirmed_past with per-item has_media boolean (use body to calibrate intensity/impact/rest; prefer exercises with visual aid when equivalent), user_notes and today's Bogota date. profile_complete requires height_cm, a current weight measurement, birth_date and (sex_for_formula OR bmr_override_kcal): if false, ask the user for the missing fields and save them. Defaults: days_back=14, days_ahead=3.",
     {
       type: "object",
       properties: {
@@ -1131,14 +1381,14 @@ export const exerciseEntries: ToolEntry[] = [
   ),
   entry(
     "get_profile",
-    "GET /api/exercise/profile. Returns the caller's exercise profile (equipment, level, goals, limitations, days_per_week, default_minutes, notes) or null when no profile exists yet. Completeness requires both level and non-blank limitations (use \"Ninguna\" when there are no limitations).",
+    "GET /api/exercise/profile. Returns the caller's exercise profile or null when no profile exists yet. Includes existing fields (equipment, level, goals, limitations, days_per_week, default_minutes, notes) and body-profile fields (height_cm, birth_date, sex_for_formula, activity_level, target_weight_kg, bmr_override_kcal). profile_complete requires height_cm, a current weight measurement, birth_date and (sex_for_formula OR bmr_override_kcal). Call this before update_profile to merge the full profile.",
     { type: "object", properties: {} },
     z.strictObject({}),
     async (_args, token) => fmt(await apiGet("/exercise/profile", undefined, token)),
   ),
   entry(
     "update_profile",
-    "PUT /api/exercise/profile. Full-replace upsert of the exercise profile: omitted fields are cleared/null (call get_profile first and send the complete merged profile). level must be beginner|intermediate|expert; days_per_week 1-7; default_minutes 1-600; limitations must be non-blank for profile_complete (save \"Ninguna\" if none). Example: {\"equipment\":[\"mat\",\"bands\",\"dumbbell\"],\"level\":\"beginner\",\"goals\":\"fuerza en casa\",\"limitations\":\"Ninguna\",\"days_per_week\":4,\"default_minutes\":20}.",
+    "PUT /api/exercise/profile. FULL-REPLACE upsert of the exercise profile: omitted fields are cleared/null (ALWAYS call get_profile first and send the complete merged profile, preserving existing fields). Extends the profile with body fields: height_cm (50-250 cm), birth_date (YYYY-MM-DD, after 1900-01-01 and not future), sex_for_formula (male|female; used ONLY in the Mifflin-St Jeor BMR formula; or provide bmr_override_kcal), activity_level (sedentary|light|moderate|high|very_high), target_weight_kg (20-500 kg), bmr_override_kcal (500-10000, manual BMR that overrides the formula and is labeled manual). Existing fields: equipment, level beginner|intermediate|expert, goals, limitations, days_per_week 1-7, default_minutes 1-600, notes. Nullable body fields accept null to clear. profile_complete now requires height_cm, a current weight measurement (log_weight), birth_date and (sex_for_formula OR bmr_override_kcal). Example: {\"equipment\":[\"mat\",\"bands\",\"dumbbell\"],\"level\":\"beginner\",\"goals\":\"fuerza en casa\",\"limitations\":\"Ninguna\",\"days_per_week\":4,\"default_minutes\":20,\"height_cm\":175,\"birth_date\":\"1996-05-10\",\"sex_for_formula\":\"male\",\"activity_level\":\"moderate\",\"target_weight_kg\":75,\"bmr_override_kcal\":null}.",
     {
       type: "object",
       properties: {
@@ -1150,12 +1400,39 @@ export const exerciseEntries: ToolEntry[] = [
         ]),
         goals: s("Training goals (free text)", { maxLength: 4000 }),
         limitations: s(
-          "Injuries/limitations; use \"Ninguna\" when there are none so profile_complete becomes true",
+          "Injuries/limitations; use \"Ninguna\" when there are none",
           { maxLength: 4000, examples: ["Ninguna"] },
         ),
         days_per_week: i("Training days per week, 1-7", { minimum: 1, maximum: 7 }),
         default_minutes: i("Default session minutes, 1-600", { minimum: 1, maximum: 600 }),
         notes: s("Coach notes for the profile", { maxLength: 4000 }),
+        height_cm: jsonNullableBoundedDecimal(
+          50,
+          250,
+          "Height in cm (50-250, max 2 decimals); null clears on full replace",
+          ["175.50"],
+        ),
+        birth_date: jsonNullableDate(
+          "Birth date YYYY-MM-DD (after 1900-01-01, not in the future); null clears on full replace",
+        ),
+        sex_for_formula: enumProp(
+          "Sex used ONLY in the Mifflin-St Jeor BMR formula: male|female (null clears)",
+          ["male", "female", null],
+        ),
+        activity_level: enumProp(
+          "Activity level for TDEE: sedentary 1.2, light 1.375, moderate 1.55, high 1.725, very_high 1.9 (null clears)",
+          ["sedentary", "light", "moderate", "high", "very_high", null],
+        ),
+        target_weight_kg: jsonNullableBoundedDecimal(
+          20,
+          500,
+          "Target weight in kg (20-500, max 2 decimals); null clears on full replace",
+          ["75.00"],
+        ),
+        bmr_override_kcal: nullableInt(
+          "Manual BMR measurement in kcal (500-10000); overrides the formula and is labeled manual (null clears)",
+          { minimum: 500, maximum: 10_000, examples: [1800] },
+        ),
       },
     },
     UpdateProfileSchema,
@@ -1165,7 +1442,7 @@ export const exerciseEntries: ToolEntry[] = [
   // ----- Catalog -----
   entry(
     "search_catalog",
-    "GET /api/exercise/catalog. Searches the exercise catalog. Filters: free-text search (or alias text; mutually exclusive), muscle (primary or secondary), equipment token, level, category, home_only (computed against the profile's equipment; no-equipment exercises always qualify) and limit (1-200, default 50). Returns rows with id, name/name_es, equipment, muscles, instructions, source (free-exercise-db|custom) and home_only. Example: {\"search\":\"push\",\"muscle\":\"chest\",\"home_only\":true,\"limit\":20}.",
+    "GET /api/exercise/catalog. Searches the exercise catalog. Filters: free-text search (or alias text; mutually exclusive), muscle (primary or secondary), equipment token, level, category, home_only (computed against the profile's equipment; no-equipment exercises always qualify) and limit (1-200, default 50). Returns rows with id, name/name_es, equipment, muscles, instructions, images, media[] (each with id, type image|gif|video|youtube, url, position, source, license, attribution_text, match_confidence), source (free-exercise-db|custom) and home_only. Example: {\"search\":\"push\",\"muscle\":\"chest\",\"home_only\":true,\"limit\":20}.",
     {
       type: "object",
       properties: {
@@ -1220,7 +1497,7 @@ export const exerciseEntries: ToolEntry[] = [
   ),
   entry(
     "get_exercise",
-    "GET /api/exercise/catalog/{id}. Fetches one catalog exercise by its opaque id (dataset ids look like \"3_4_Sit-Up\"; custom ids can be UUIDs). Includes home_only computed from the profile and remote image URLs.",
+    "GET /api/exercise/catalog/{id}. Fetches one catalog exercise by its opaque id (dataset ids look like \"3_4_Sit-Up\"; custom ids can be UUIDs). Includes home_only computed from the profile, remote image URLs and media[] (curated + caller-owned manual visual media: id, type image|gif|video|youtube, url, position, source, license, attribution_text, match_confidence).",
     {
       type: "object",
       properties: {
@@ -1903,6 +2180,213 @@ export const exerciseEntries: ToolEntry[] = [
     StatsGetSchema,
     async (args, token) =>
       fmt(await apiGet("/exercise/stats", { range: args.range }, token)),
+  ),
+
+  // ----- Body data -----
+  entry(
+    "get_body",
+    "GET /api/exercise/body?range=Nd. Returns the caller's body summary from the shared calculation service (same numbers as the UI): height_cm/height, age (America/Bogota), current_weight (latest measurement), bmi + bmi_category (null when age < 18 or birth_date is missing) + bmi_note, bmr_kcal/bmr_source/bmr_label (\"estimación\" or \"manual\"), tdee_kcal/tdee_label/activity_factor, target_weight, distance_to_target, trend (change_7d/30d/90d, weekly_rate_kg, moving_average_7d, latest_date, days_since_last), measurements history within range, missing_fields and signal-only hints. BMI is a reference, not a diagnosis; it does not distinguish muscle from fat. range defaults to 90d and accepts Nd with 1 <= N <= 365 (7d, 30d, 90d, 180d, 365d). Example: {\"range\":\"90d\"}.",
+    {
+      type: "object",
+      properties: {
+        range: s("History window in days, format Nd (1-365; e.g. 7d, 30d, 90d, 180d, 365d); default 90d", {
+          pattern: "^\\d+[dD]$",
+          default: "90d",
+          examples: ["7d", "30d", "90d", "180d", "365d"],
+        }),
+      },
+    },
+    GetBodySchema,
+    async (args, token) =>
+      fmt(await apiGet("/exercise/body", { range: args.range }, token)),
+  ),
+  entry(
+    "log_weight",
+    "PUT /api/exercise/measurements. Upserts the caller's body measurement for a date (one measurement per day, keyed by date; source is always \"agent\" from MCP). date defaults to today in America/Bogota when omitted. weight_kg is required (20-500 kg, max 2 decimals, number or decimal string); body_fat_pct (1-80), waist_cm (30-300 cm) and notes (max 4000 chars) are optional. PUT semantics: omitting optional fields on an existing date stores them as null. Example: {\"weight_kg\":78.5,\"body_fat_pct\":18.2,\"waist_cm\":88,\"notes\":\"Pesaje matutino\"}.",
+    {
+      type: "object",
+      properties: {
+        date: jsonDate("Measurement date YYYY-MM-DD in America/Bogota; omit for today (backend default)"),
+        weight_kg: jsonBoundedDecimal(
+          20,
+          500,
+          "Weight in kg as a number or decimal string (e.g. 78.5 or \"78.50\"); 20-500 kg, max 2 decimals",
+          ["78.50"],
+        ),
+        body_fat_pct: jsonBoundedDecimal(
+          1,
+          80,
+          "Body fat percentage (1-80, max 2 decimals; optional)",
+          ["18.20"],
+        ),
+        waist_cm: jsonBoundedDecimal(
+          30,
+          300,
+          "Waist circumference in cm (30-300, max 2 decimals; optional)",
+          ["88.00"],
+        ),
+        notes: s("Free-form notes (optional, max 4000 chars)", {
+          maxLength: 4000,
+          examples: ["Pesaje matutino"],
+        }),
+      },
+      required: ["weight_kg"],
+    },
+    LogWeightSchema,
+    async (args, token) => {
+      const body = omitKeys(args, []);
+      return fmt(
+        await apiPut("/exercise/measurements", { ...body, source: "agent" }, token),
+      );
+    },
+  ),
+  entry(
+    "list_measurements",
+    "GET /api/exercise/measurements?from=&to=. Lists the caller's body measurements ordered by date ascending, optionally bounded by inclusive from/to dates (YYYY-MM-DD, from <= to). Each row has date, weight_kg, body_fat_pct, waist_cm, notes, source (manual|agent|import), created_at and updated_at. Both bounds are optional. Example: {\"from\":\"2026-09-01\",\"to\":\"2026-10-03\"}.",
+    {
+      type: "object",
+      properties: {
+        from: jsonDate("Inclusive start date YYYY-MM-DD"),
+        to: jsonDate("Inclusive end date YYYY-MM-DD"),
+      },
+    },
+    ListMeasurementsSchema,
+    async (args, token) =>
+      fmt(
+        await apiGet(
+          "/exercise/measurements",
+          { from: args.from, to: args.to },
+          token,
+        ),
+      ),
+  ),
+  entry(
+    "update_measurement",
+    "PATCH /api/exercise/measurements/{date}. Partial update of one measurement by date (YYYY-MM-DD natural key). Absent fields keep the stored value; explicit null clears nullable fields (body_fat_pct, waist_cm, notes). weight_kg cannot be null (omit it to keep it). source is optional (manual|agent|import) and keeps the stored source when omitted. Provide at least one field. Returns the updated measurement.",
+    {
+      type: "object",
+      properties: {
+        date: jsonDate("Measurement date YYYY-MM-DD to patch (required)"),
+        weight_kg: jsonBoundedDecimal(
+          20,
+          500,
+          "Corrected weight in kg (20-500, max 2 decimals); cannot be null, omit to keep stored value",
+          ["78.50"],
+        ),
+        body_fat_pct: jsonNullableBoundedDecimal(
+          1,
+          80,
+          "Corrected body fat percentage (1-80); pass null to clear, omit to keep",
+          ["18.20"],
+        ),
+        waist_cm: jsonNullableBoundedDecimal(
+          30,
+          300,
+          "Corrected waist in cm (30-300); pass null to clear, omit to keep",
+          ["88.00"],
+        ),
+        notes: nullableStr("Corrected notes (max 4000 chars; null clears)", { maxLength: 4000 }),
+        source: enumProp("Optional source update: manual|agent|import (omit to keep stored source)", [
+          "manual",
+          "agent",
+          "import",
+        ]),
+      },
+      required: ["date"],
+    },
+    UpdateMeasurementSchema,
+    async (args, token) =>
+      fmt(
+        await apiPatch(
+          `/exercise/measurements/${encodeURIComponent(args.date)}`,
+          omitKeys(args, ["date"]),
+          token,
+        ),
+      ),
+  ),
+  entry(
+    "delete_measurement",
+    "DELETE /api/exercise/measurements/{date}. Deletes the caller's measurement for the given date (YYYY-MM-DD). Returns {ok:true} on success; a missing measurement answers 404. This cannot be undone.",
+    {
+      type: "object",
+      properties: {
+        date: jsonDate("Measurement date YYYY-MM-DD to delete (required)"),
+      },
+      required: ["date"],
+    },
+    DeleteMeasurementSchema,
+    async (args, token) =>
+      fmt(
+        await apiDelete(`/exercise/measurements/${encodeURIComponent(args.date)}`, token),
+      ),
+  ),
+
+  // ----- Exercise media -----
+  entry(
+    "set_exercise_media",
+    "PUT /api/exercise/catalog/{exercise_id}/media. Replaces the caller-owned manual media list for one exercise (curated global rows are preserved). media[] items: type? (image|gif|video|youtube; inferred from URL when omitted), url (required), source?, license?, attribution_text? (max 20 items). Only https:// URLs on allowed hosts are accepted: youtube.com, youtu.be, youtube-nocookie.com, cdn.jsdelivr.net, raw.githubusercontent.com, upload.wikimedia.org and own storage; YouTube URLs are normalized to https://www.youtube-nocookie.com/embed/<id> with type youtube. The server NEVER downloads or fetches the URLs: it only stores the URL string and the browser loads it. Passing an empty media array ([]) clears the caller's manual media. Returns the full visible media list (curated + caller-owned). Example: {\"exercise_id\":\"Push-Ups\",\"media\":[{\"type\":\"youtube\",\"url\":\"https://www.youtube.com/watch?v=dQw4w9WgXcQ\",\"source\":\"manual\",\"license\":\"CC BY-SA 4.0\",\"attribution_text\":\"Demo\"}]}.",
+    {
+      type: "object",
+      properties: {
+        exercise_id: s("Catalog exercise id to attach media to (e.g. \"Push-Ups\" or a custom id)", {
+          minLength: 1,
+          maxLength: 128,
+          examples: ["Push-Ups"],
+        }),
+        media: arrayProp(
+          jsonMediaItem,
+          "Complete list of caller-owned manual media (max 20); replaces caller manual list, preserves curated global rows; [] clears caller manual media",
+          {
+            maxItems: 20,
+            examples: [
+              [
+                {
+                  type: "youtube",
+                  url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                  source: "manual",
+                  license: "CC BY-SA 4.0",
+                  attribution_text: "Demo",
+                },
+              ],
+            ],
+          },
+        ),
+      },
+      required: ["exercise_id", "media"],
+    },
+    SetExerciseMediaSchema,
+    async (args, token) =>
+      fmt(
+        await apiPut(
+          `/exercise/catalog/${encodeURIComponent(args.exercise_id)}/media`,
+          { media: args.media },
+          token,
+        ),
+      ),
+  ),
+  entry(
+    "remove_exercise_media",
+    "DELETE /api/exercise/catalog/{exercise_id}/media/{media_id}. Removes one caller-owned manual media row from an exercise. Curated/global media rows cannot be deleted (backend answers 403); foreign or missing rows answer 404 so no other user's data is exposed. Get media ids from get_exercise or search_catalog media[]. Returns {ok:true} on success.",
+    {
+      type: "object",
+      properties: {
+        exercise_id: s("Catalog exercise id that owns the media", {
+          minLength: 1,
+          maxLength: 128,
+          examples: ["Push-Ups"],
+        }),
+        media_id: jsonUuid("Caller-owned manual media UUID to remove (from media[])"),
+      },
+      required: ["exercise_id", "media_id"],
+    },
+    RemoveExerciseMediaSchema,
+    async (args, token) =>
+      fmt(
+        await apiDelete(
+          `/exercise/catalog/${encodeURIComponent(args.exercise_id)}/media/${args.media_id}`,
+          token,
+        ),
+      ),
   ),
 ];
 

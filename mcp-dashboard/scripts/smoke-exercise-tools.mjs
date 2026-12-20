@@ -9,7 +9,9 @@
 //   - each request targets the expected /api/exercise URL + HTTP method,
 //   - request bodies/query params match the backend contract,
 //   - workout_complete / session_finish send completed_by="agent_on_user_request",
-//   - workout_create defaults source="agent" and surfaces backend warnings.
+//   - workout_create defaults source="agent" and surfaces backend warnings,
+//   - log_weight sends source="agent", update_measurement preserves explicit
+//     null fields, and media tools target the catalog media endpoints.
 // Exits non-zero on any failure. No backend, database or network is needed.
 
 import assert from "node:assert/strict";
@@ -27,6 +29,7 @@ const ITEM2 = "44444444-4444-4444-8444-444444444444";
 const SESSION = "55555555-5555-4555-8555-555555555555";
 const TEMPLATE = "66666666-6666-4666-8666-666666666666";
 const SETLOG = "77777777-7777-4777-8777-777777777777";
+const MEDIA = "88888888-8888-4888-8888-888888888888";
 
 const EXPECTED_TOOLS = [
   "get_context",
@@ -36,6 +39,13 @@ const EXPECTED_TOOLS = [
   "get_exercise",
   "upsert_exercise",
   "delete_exercise",
+  "get_body",
+  "log_weight",
+  "list_measurements",
+  "update_measurement",
+  "delete_measurement",
+  "set_exercise_media",
+  "remove_exercise_media",
   "workout_create",
   "workout_list",
   "workout_get",
@@ -197,13 +207,30 @@ async function main() {
 
   await run(
     "update_profile",
-    { equipment: ["mat", "bands"], level: "beginner", limitations: "Ninguna", default_minutes: 20 },
+    {
+      equipment: ["mat", "bands"],
+      level: "beginner",
+      limitations: "Ninguna",
+      default_minutes: 20,
+      height_cm: 175,
+      birth_date: "1996-05-10",
+      sex_for_formula: "male",
+      activity_level: "moderate",
+      target_weight_kg: 75,
+      bmr_override_kcal: 1800,
+    },
     (call) => {
       expectCall(call, "PUT", "/api/exercise/profile", (body) => {
         eq(body.equipment, ["mat", "bands"], "update_profile equipment");
         eq(body.level, "beginner", "update_profile level");
         eq(body.limitations, "Ninguna", "update_profile limitations");
         eq(body.default_minutes, 20, "update_profile default_minutes");
+        eq(body.height_cm, 175, "update_profile height_cm");
+        eq(body.birth_date, "1996-05-10", "update_profile birth_date");
+        eq(body.sex_for_formula, "male", "update_profile sex_for_formula");
+        eq(body.activity_level, "moderate", "update_profile activity_level");
+        eq(body.target_weight_kg, 75, "update_profile target_weight_kg");
+        eq(body.bmr_override_kcal, 1800, "update_profile bmr_override_kcal");
       });
     },
   );
@@ -254,6 +281,107 @@ async function main() {
   await run("delete_exercise", { id: "custom-band" }, (call) => {
     expectCall(call, "DELETE", "/api/exercise/catalog/custom-band");
   });
+
+  await run("get_body", { range: "30d" }, (call) => {
+    expectCall(call, "GET", "/api/exercise/body");
+    eq(call.params.get("range"), "30d", "get_body range");
+  });
+
+  await run(
+    "log_weight",
+    {
+      date: "2026-10-03",
+      weight_kg: 78.5,
+      body_fat_pct: 18.2,
+      waist_cm: 88,
+      notes: "Pesaje matutino",
+    },
+    (call) => {
+      expectCall(call, "PUT", "/api/exercise/measurements", (body) => {
+        eq(
+          body,
+          {
+            date: "2026-10-03",
+            weight_kg: 78.5,
+            body_fat_pct: 18.2,
+            waist_cm: 88,
+            notes: "Pesaje matutino",
+            source: "agent",
+          },
+          "log_weight body with source agent",
+        );
+        eq(body.source, "agent", "log_weight source must be agent");
+      });
+    },
+  );
+
+  await run("list_measurements", { from: "2026-09-01", to: "2026-10-03" }, (call) => {
+    expectCall(call, "GET", "/api/exercise/measurements");
+    eq(call.params.get("from"), "2026-09-01", "list_measurements from");
+    eq(call.params.get("to"), "2026-10-03", "list_measurements to");
+  });
+
+  await run(
+    "update_measurement",
+    { date: "2026-10-03", weight_kg: 78, body_fat_pct: null, notes: "Ajuste" },
+    (call) => {
+      expectCall(call, "PATCH", "/api/exercise/measurements/2026-10-03", (body) => {
+        eq(
+          body,
+          { weight_kg: 78, body_fat_pct: null, notes: "Ajuste" },
+          "update_measurement partial body keeps explicit null",
+        );
+        eq(body.date, undefined, "update_measurement must not leak date in body");
+      });
+    },
+  );
+
+  await run("delete_measurement", { date: "2026-10-03" }, (call) => {
+    expectCall(call, "DELETE", "/api/exercise/measurements/2026-10-03");
+  });
+
+  await run(
+    "set_exercise_media",
+    {
+      exercise_id: "Push-Ups",
+      media: [
+        {
+          type: "youtube",
+          url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+          source: "manual",
+          license: "CC BY-SA 4.0",
+          attribution_text: "Demo de Push-Ups",
+        },
+      ],
+    },
+    (call) => {
+      expectCall(call, "PUT", "/api/exercise/catalog/Push-Ups/media", (body) => {
+        eq(
+          body,
+          {
+            media: [
+              {
+                type: "youtube",
+                url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                source: "manual",
+                license: "CC BY-SA 4.0",
+                attribution_text: "Demo de Push-Ups",
+              },
+            ],
+          },
+          "set_exercise_media body",
+        );
+      });
+    },
+  );
+
+  await run(
+    "remove_exercise_media",
+    { exercise_id: "Push-Ups", media_id: MEDIA },
+    (call) => {
+      expectCall(call, "DELETE", `/api/exercise/catalog/Push-Ups/media/${MEDIA}`);
+    },
+  );
 
   await run(
     "workout_create",

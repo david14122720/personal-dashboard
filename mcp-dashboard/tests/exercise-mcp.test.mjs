@@ -30,6 +30,7 @@ const WORKOUT_ID = "11111111-1111-4111-8111-111111111111";
 const ITEM_ID = "22222222-2222-4222-8222-222222222222";
 const SESSION_ID = "33333333-3333-4333-8333-333333333333";
 const TEMPLATE_ID = "44444444-4444-4444-8444-444444444444";
+const MEDIA_ID = "88888888-8888-4888-8888-888888888888";
 
 const EXPECTED_EXERCISE_TOOLS = [
   "get_context",
@@ -39,6 +40,13 @@ const EXPECTED_EXERCISE_TOOLS = [
   "get_exercise",
   "upsert_exercise",
   "delete_exercise",
+  "get_body",
+  "log_weight",
+  "list_measurements",
+  "update_measurement",
+  "delete_measurement",
+  "set_exercise_media",
+  "remove_exercise_media",
   "workout_create",
   "workout_list",
   "workout_get",
@@ -127,6 +135,46 @@ test("all exercise tools are advertised with LLM-oriented schema metadata", () =
   assert.ok(upsert.inputSchema.properties.name_es.description.includes("dataset"));
   const complete = toolDefinitions.find((d) => d.name === "workout_complete");
   assert.match(complete.description, /EXPLICITLY ASKS/);
+
+  const getBody = toolDefinitions.find((d) => d.name === "get_body");
+  assert.equal(getBody.inputSchema.properties.range.default, "90d");
+  assert.match(getBody.inputSchema.properties.range.pattern, /\^/);
+  assert.match(getBody.description, /missing_fields/);
+  assert.match(getBody.description, /hints/);
+
+  const logWeight = toolDefinitions.find((d) => d.name === "log_weight");
+  assert.deepEqual(logWeight.inputSchema.required, ["weight_kg"]);
+  assert.ok(logWeight.inputSchema.properties.body_fat_pct);
+  assert.ok(logWeight.inputSchema.properties.waist_cm);
+
+  const updateProfile = toolDefinitions.find((d) => d.name === "update_profile");
+  for (const field of [
+    "height_cm",
+    "birth_date",
+    "sex_for_formula",
+    "activity_level",
+    "target_weight_kg",
+    "bmr_override_kcal",
+  ]) {
+    assert.ok(updateProfile.inputSchema.properties[field], `update_profile must expose ${field}`);
+  }
+  assert.match(updateProfile.description, /get_profile/);
+  assert.match(updateProfile.description, /FULL-REPLACE/);
+
+  const contextDef = toolDefinitions.find((d) => d.name === "get_context");
+  assert.match(contextDef.description, /body/);
+  assert.match(contextDef.description, /has_media/);
+  assert.match(contextDef.description, /unconfirmed_past/);
+
+  const catalogDef = toolDefinitions.find((d) => d.name === "search_catalog");
+  assert.match(catalogDef.description, /media\[\]/);
+  const getExerciseDef = toolDefinitions.find((d) => d.name === "get_exercise");
+  assert.match(getExerciseDef.description, /media\[\]/);
+
+  const setMedia = toolDefinitions.find((d) => d.name === "set_exercise_media");
+  assert.equal(setMedia.inputSchema.properties.media.items.properties.url.type, "string");
+  assert.match(setMedia.description, /NEVER downloads/);
+  assert.match(setMedia.description, /empty/i);
 });
 
 test("context/profile/catalog tools map to the real endpoints and forward the token", async (t) => {
@@ -440,6 +488,329 @@ test("workout item, template, session and history tools map URLs/methods/bodies"
   assert.equal(stub.calls[24].params.get("range"), "7d");
 });
 
+test("body and measurement tools map endpoints, defaults, ranges and explicit null semantics", async (t) => {
+  const stub = stubFetch(() => jsonResponse({ ok: true }));
+  t.after(() => stub.restore());
+
+  await dispatchTool("get_body", {}, TOKEN);
+  assert.equal(stub.calls[0].method, "GET");
+  assert.equal(stub.calls[0].pathname, "/api/exercise/body");
+  assert.equal(stub.calls[0].params.get("range"), "90d");
+  assert.equal(stub.calls[0].headers.Authorization, `Bearer ${TOKEN}`);
+
+  await dispatchTool("get_body", { range: "365d" }, TOKEN);
+  assert.equal(stub.calls[1].method, "GET");
+  assert.equal(stub.calls[1].pathname, "/api/exercise/body");
+  assert.equal(stub.calls[1].params.get("range"), "365d");
+
+  await dispatchTool("log_weight", { weight_kg: 78.5, notes: "Pesaje" }, TOKEN);
+  assert.equal(stub.calls[2].method, "PUT");
+  assert.equal(stub.calls[2].pathname, "/api/exercise/measurements");
+  assert.deepEqual(stub.calls[2].body, {
+    weight_kg: 78.5,
+    notes: "Pesaje",
+    source: "agent",
+  });
+
+  await dispatchTool(
+    "log_weight",
+    { date: "2026-10-03", weight_kg: "78.50", body_fat_pct: 18.2, waist_cm: 88, notes: "ok" },
+    TOKEN,
+  );
+  assert.equal(stub.calls[3].method, "PUT");
+  assert.equal(stub.calls[3].pathname, "/api/exercise/measurements");
+  assert.deepEqual(stub.calls[3].body, {
+    date: "2026-10-03",
+    weight_kg: "78.50",
+    body_fat_pct: 18.2,
+    waist_cm: 88,
+    notes: "ok",
+    source: "agent",
+  });
+
+  await dispatchTool("list_measurements", { from: "2026-09-01", to: "2026-10-03" }, TOKEN);
+  assert.equal(stub.calls[4].method, "GET");
+  assert.equal(stub.calls[4].pathname, "/api/exercise/measurements");
+  assert.equal(stub.calls[4].params.get("from"), "2026-09-01");
+  assert.equal(stub.calls[4].params.get("to"), "2026-10-03");
+
+  await dispatchTool("list_measurements", {}, TOKEN);
+  assert.equal(stub.calls[5].method, "GET");
+  assert.equal(stub.calls[5].pathname, "/api/exercise/measurements");
+  assert.equal(stub.calls[5].params.get("from"), null);
+  assert.equal(stub.calls[5].params.get("to"), null);
+
+  await dispatchTool(
+    "update_measurement",
+    { date: "2026-10-03", weight_kg: 77.5, body_fat_pct: null, waist_cm: null, notes: null },
+    TOKEN,
+  );
+  assert.equal(stub.calls[6].method, "PATCH");
+  assert.equal(stub.calls[6].pathname, "/api/exercise/measurements/2026-10-03");
+  assert.deepEqual(stub.calls[6].body, {
+    weight_kg: 77.5,
+    body_fat_pct: null,
+    waist_cm: null,
+    notes: null,
+  });
+
+  await dispatchTool("update_measurement", { date: "2026-10-03", source: "import" }, TOKEN);
+  assert.equal(stub.calls[7].method, "PATCH");
+  assert.equal(stub.calls[7].pathname, "/api/exercise/measurements/2026-10-03");
+  assert.deepEqual(stub.calls[7].body, { source: "import" });
+
+  await dispatchTool("delete_measurement", { date: "2026-10-03" }, TOKEN);
+  assert.equal(stub.calls[8].method, "DELETE");
+  assert.equal(stub.calls[8].pathname, "/api/exercise/measurements/2026-10-03");
+});
+
+test("body, measurement and media tools reject invalid input before any backend call", async (t) => {
+  let fetchCalls = 0;
+  const stub = stubFetch(() => {
+    fetchCalls += 1;
+    return jsonResponse({});
+  });
+  t.after(() => stub.restore());
+
+  await assert.rejects(() => dispatchTool("get_body", { range: "366d" }, TOKEN), /365/);
+  await assert.rejects(() => dispatchTool("get_body", { range: "30" }, TOKEN), /range must/);
+  await assert.rejects(() => dispatchTool("log_weight", {}, TOKEN), /weight_kg/);
+  await assert.rejects(() => dispatchTool("log_weight", { weight_kg: 10 }, TOKEN), /20|500/);
+  await assert.rejects(() => dispatchTool("log_weight", { weight_kg: "80.123" }, TOKEN), /decimal|2/);
+  await assert.rejects(
+    () => dispatchTool("log_weight", { weight_kg: 80, date: "2026-02-30" }, TOKEN),
+    /calendar/,
+  );
+  await assert.rejects(
+    () => dispatchTool("list_measurements", { from: "2026-10-05", to: "2026-10-01" }, TOKEN),
+    /to must be/,
+  );
+  await assert.rejects(
+    () => dispatchTool("list_measurements", { from: "10/01/2026" }, TOKEN),
+    /YYYY-MM-DD/,
+  );
+  await assert.rejects(
+    () => dispatchTool("update_measurement", { date: "2026-10-03" }, TOKEN),
+    /at least one/,
+  );
+  await assert.rejects(
+    () => dispatchTool("update_measurement", { date: "2026-10-03", weight_kg: null }, TOKEN),
+    /weight_kg|invalid/i,
+  );
+  await assert.rejects(() => dispatchTool("delete_measurement", {}, TOKEN), /date/);
+  await assert.rejects(
+    () => dispatchTool("set_exercise_media", { exercise_id: "Push-Ups" }, TOKEN),
+    /media/,
+  );
+  await assert.rejects(
+    () =>
+      dispatchTool(
+        "set_exercise_media",
+        { exercise_id: "Push-Ups", media: [{ url: "http://example.com/a.jpg" }] },
+        TOKEN,
+      ),
+    /https/,
+  );
+  await assert.rejects(
+    () =>
+      dispatchTool(
+        "set_exercise_media",
+        {
+          exercise_id: "Push-Ups",
+          media: [{ url: "https://example.com/a.jpg", type: "audio" }],
+        },
+        TOKEN,
+      ),
+    /image|gif|video|youtube/,
+  );
+  await assert.rejects(
+    () =>
+      dispatchTool(
+        "remove_exercise_media",
+        { exercise_id: "Push-Ups", media_id: "not-a-uuid" },
+        TOKEN,
+      ),
+    /uuid/i,
+  );
+  assert.equal(fetchCalls, 0, "validation must not reach the backend");
+});
+
+test("profile, context and catalog pass body/profile/media extensions through", async (t) => {
+  const profilePayload = {
+    user_id: WORKOUT_ID,
+    equipment: ["mat"],
+    level: "beginner",
+    goals: "fuerza",
+    limitations: "Ninguna",
+    days_per_week: 4,
+    default_minutes: 20,
+    notes: null,
+    height_cm: 175,
+    birth_date: "1996-05-10",
+    sex_for_formula: "male",
+    activity_level: "moderate",
+    target_weight_kg: 75,
+    bmr_override_kcal: 1800,
+  };
+  const mediaItem = {
+    id: MEDIA_ID,
+    exercise_id: "Push-Ups",
+    type: "youtube",
+    url: "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ",
+    position: 0,
+    source: "manual",
+    license: "CC BY-SA 4.0",
+    attribution_text: "Demo",
+    match_confidence: "manual",
+  };
+  const bodyPayload = {
+    today: "2026-10-03",
+    height_cm: 175,
+    height: 175,
+    age: 30,
+    current_weight: 78.5,
+    bmi: 25.6,
+    bmi_category: "sobrepeso",
+    bmr_kcal: 1700,
+    bmr_source: "estimation",
+    bmr_label: "estimación",
+    tdee_kcal: 2635,
+    tdee_label: "estimación",
+    trend: { change_7d: -0.2, moving_average_7d: [] },
+    missing_fields: [],
+    hints: [],
+  };
+  const contextPayload = {
+    today: "2026-10-03",
+    body: bodyPayload,
+    profile: profilePayload,
+    profile_complete: true,
+    planned_workouts: [
+      {
+        id: WORKOUT_ID,
+        items: [
+          { exercise_id: "Push-Ups", has_media: true },
+          { exercise_id: "Jumping Jacks", has_media: false },
+        ],
+      },
+    ],
+    unconfirmed_past: [
+      { id: TEMPLATE_ID, items: [{ custom_name: "Movilidad", has_media: false }] },
+    ],
+  };
+  const stub = stubFetch((call) => {
+    if (call.pathname === "/api/exercise/context") return jsonResponse(contextPayload);
+    if (call.pathname === "/api/exercise/profile" && call.method === "GET") {
+      return jsonResponse(profilePayload);
+    }
+    if (call.pathname === "/api/exercise/profile" && call.method === "PUT") {
+      return jsonResponse(profilePayload);
+    }
+    if (call.pathname === "/api/exercise/catalog") {
+      return jsonResponse([{ id: "Push-Ups", media: [mediaItem] }]);
+    }
+    if (call.pathname === "/api/exercise/catalog/Push-Ups") {
+      return jsonResponse({ id: "Push-Ups", media: [mediaItem] });
+    }
+    return jsonResponse({ ok: true });
+  });
+  t.after(() => stub.restore());
+
+  const contextOut = JSON.parse(await dispatchTool("get_context", {}, TOKEN));
+  assert.deepEqual(contextOut.body, bodyPayload);
+  assert.equal(contextOut.planned_workouts[0].items[0].has_media, true);
+  assert.equal(contextOut.planned_workouts[0].items[1].has_media, false);
+  assert.equal(contextOut.unconfirmed_past[0].items[0].has_media, false);
+
+  const profileOut = JSON.parse(await dispatchTool("get_profile", {}, TOKEN));
+  assert.equal(profileOut.height_cm, 175);
+  assert.equal(profileOut.birth_date, "1996-05-10");
+  assert.equal(profileOut.sex_for_formula, "male");
+  assert.equal(profileOut.activity_level, "moderate");
+  assert.equal(profileOut.target_weight_kg, 75);
+  assert.equal(profileOut.bmr_override_kcal, 1800);
+
+  const profileInput = {
+    equipment: ["mat"],
+    level: "beginner",
+    goals: "fuerza",
+    limitations: "Ninguna",
+    days_per_week: 4,
+    default_minutes: 20,
+    height_cm: 175,
+    birth_date: "1996-05-10",
+    sex_for_formula: "male",
+    activity_level: "moderate",
+    target_weight_kg: 75,
+    bmr_override_kcal: 1800,
+  };
+  await dispatchTool("update_profile", profileInput, TOKEN);
+  assert.equal(stub.calls[2].method, "PUT");
+  assert.equal(stub.calls[2].pathname, "/api/exercise/profile");
+  assert.deepEqual(stub.calls[2].body, profileInput);
+
+  await dispatchTool(
+    "update_profile",
+    {
+      equipment: ["mat"],
+      height_cm: null,
+      birth_date: null,
+      sex_for_formula: null,
+      activity_level: null,
+      target_weight_kg: null,
+      bmr_override_kcal: null,
+    },
+    TOKEN,
+  );
+  assert.deepEqual(stub.calls[3].body, {
+    equipment: ["mat"],
+    height_cm: null,
+    birth_date: null,
+    sex_for_formula: null,
+    activity_level: null,
+    target_weight_kg: null,
+    bmr_override_kcal: null,
+  });
+
+  const listOut = JSON.parse(await dispatchTool("search_catalog", { search: "push" }, TOKEN));
+  assert.deepEqual(listOut[0].media, [mediaItem]);
+  const getOut = JSON.parse(await dispatchTool("get_exercise", { id: "Push-Ups" }, TOKEN));
+  assert.deepEqual(getOut.media, [mediaItem]);
+});
+
+test("media tools map to catalog media endpoints and preserve empty replacement", async (t) => {
+  const stub = stubFetch(() => jsonResponse([{ id: MEDIA_ID, type: "youtube" }]));
+  t.after(() => stub.restore());
+
+  const media = [
+    {
+      type: "youtube",
+      url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      source: "manual",
+      license: "CC BY-SA 4.0",
+      attribution_text: "Demo",
+    },
+  ];
+  await dispatchTool("set_exercise_media", { exercise_id: "Push-Ups", media }, TOKEN);
+  assert.equal(stub.calls[0].method, "PUT");
+  assert.equal(stub.calls[0].pathname, "/api/exercise/catalog/Push-Ups/media");
+  assert.deepEqual(stub.calls[0].body, { media });
+  assert.equal(stub.calls[0].headers.Authorization, `Bearer ${TOKEN}`);
+
+  await dispatchTool("set_exercise_media", { exercise_id: "custom-1", media: [] }, TOKEN);
+  assert.equal(stub.calls[1].method, "PUT");
+  assert.equal(stub.calls[1].pathname, "/api/exercise/catalog/custom-1/media");
+  assert.deepEqual(stub.calls[1].body, { media: [] });
+
+  await dispatchTool(
+    "remove_exercise_media",
+    { exercise_id: "Push-Ups", media_id: MEDIA_ID },
+    TOKEN,
+  );
+  assert.equal(stub.calls[2].method, "DELETE");
+  assert.equal(stub.calls[2].pathname, `/api/exercise/catalog/Push-Ups/media/${MEDIA_ID}`);
+});
+
 test("zod validation rejects bad ranges, dates, missing reps/duration and forbidden status targets", async (t) => {
   let fetchCalls = 0;
   const stub = stubFetch(() => {
@@ -571,10 +942,27 @@ test("coach guide is served as an MCP resource and prompt over the real HTTP tra
   }
   assert.match(text, /^1\. Llamar get_context primero\.$/m);
   assert.match(text, /^12\. Sin consejos médicos: ante dolor, sugerir descansar o consultar a un profesional\.$/m);
+  const newRules = [
+    "1. Usar el bloque body para calibrar intensidad, impacto y descansos.",
+    "2. El IMC es una referencia, no un diagnóstico, y no distingue músculo de grasa.",
+    "3. Con bajo peso u obesidad, preferir ejercicios de bajo impacto y progresión conservadora.",
+    "4. No recetar dietas ni déficits calóricos; solo informar TMB y TDEE como datos.",
+    "5. Si faltan datos, preguntármelos por chat y guardarlos.",
+    "6. Pedirme el peso si llevo más de 14 días sin registrarlo, sin insistir.",
+    "7. Preferir ejercicios que tengan ayuda visual cuando haya alternativas equivalentes; si usa uno sin media, puede intentar adjuntar un video con set_exercise_media.",
+  ];
+  for (const rule of newRules) {
+    assert.ok(text.includes(rule), `missing new coach rule: ${rule}`);
+  }
+  const ruleLines = text.split("\n").filter((line) => /^\d+\. /.test(line));
+  assert.equal(ruleLines.length, 19, "guide must have 12 base + 7 body/media rules");
+  assert.match(resource.description, /cuerpo/i);
+  assert.match(resource.description, /19 reglas/);
 
   const prompts = await callRpc(7, "prompts/list");
   const prompt = prompts.prompts.find((p) => p.name === COACH_GUIDE_PROMPT_NAME);
   assert.ok(prompt, "coach prompt must be listed");
+  assert.match(prompt.description, /19 reglas/);
 
   const gotPrompt = await callRpc(8, "prompts/get", {
     name: COACH_GUIDE_PROMPT_NAME,
