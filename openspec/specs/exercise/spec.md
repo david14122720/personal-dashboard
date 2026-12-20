@@ -299,6 +299,7 @@ correct the call. MCP `workout_create` SHALL default `source="agent"`; MCP
 `workout_complete`/`session_finish` SHALL force
 `completed_by="agent_on_user_request"`. `workout_set_status` SHALL only accept
 `planned`/`in_progress`. `upsert_exercise` on dataset rows SHALL allow only
+(and only for the instance owner; other authenticated users receive 403)
 translations/activation; `delete_exercise` SHALL allow custom rows only.
 
 #### Scenario: get_context carries planning signals
@@ -440,7 +441,7 @@ creation. The optional S10 habit toggle is out of scope for this delivery.
   with confirmation
 - THEN the UI calls the catalog POST/PATCH/DELETE endpoints (`upsert_exercise`,
   `delete_exercise`) and the catalog list with `include_inactive=true`
-- AND dataset rows only allow translation/active edits and never expose delete
+- AND dataset rows only allow translation/active edits by the instance owner (other users get 403) and never expose delete
 
 #### Scenario: Historial fetches fresh session detail
 
