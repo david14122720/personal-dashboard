@@ -27,6 +27,7 @@ import {
   muscleLabel,
 } from "@/lib/exercise/options";
 import { t } from "@/lib/i18n";
+import ExerciseCatalogFormModal from "./ExerciseCatalogFormModal";
 import ExerciseDetailModal from "./ExerciseDetailModal";
 import { DumbbellIcon } from "./ExerciseIcons";
 import ExerciseSubNav from "./ExerciseSubNav";
@@ -128,6 +129,16 @@ function CatalogCard({
                 {t("exercise.library.homeEligible")}
               </span>
             ) : null}
+            {exercise.source === "custom" ? (
+              <span className="inline-flex items-center rounded-full border border-signal/30 bg-signal/10 px-2 py-0.5 font-mono text-[10px] font-bold uppercase tracking-[0.08em] text-signal-soft">
+                {t("exercise.library.customBadge")}
+              </span>
+            ) : null}
+            {exercise.active === false ? (
+              <span className="inline-flex items-center rounded-full border border-warn/40 bg-warn/10 px-2 py-0.5 font-mono text-[10px] font-bold uppercase tracking-[0.08em] text-warn-soft">
+                {t("exercise.library.inactiveBadge")}
+              </span>
+            ) : null}
           </div>
         </div>
       </div>
@@ -173,7 +184,12 @@ export default function LibraryScreen() {
   const [level, setLevel] = useState("");
   const [category, setCategory] = useState("");
   const [homeOnly, setHomeOnly] = useState(false);
+  const [includeInactive, setIncludeInactive] = useState(false);
   const [selectedExercise, setSelectedExercise] = useState<ExerciseCatalogWire | null>(null);
+  const [catalogForm, setCatalogForm] = useState<
+    { mode: "create"; exercise: null } | { mode: "edit"; exercise: ExerciseCatalogWire } | null
+  >(null);
+  const [catalogMessage, setCatalogMessage] = useState<string | null>(null);
   const [routineDraft, setRoutineDraft] = useState<{
     initialExercise: ExerciseCatalogWire | null;
     date: string;
@@ -187,12 +203,13 @@ export default function LibraryScreen() {
     level,
     category,
     home_only: homeOnly,
+    include_inactive: includeInactive,
     limit: EXERCISE_CATALOG_LIMIT,
   };
   const { data, error, isLoading, mutate: refetch } = useExerciseCatalog(filters);
   const exercises = Array.isArray(data) ? data : [];
   const hasActiveFilters = Boolean(
-    query.trim() || muscle || equipment || level || category || homeOnly,
+    query.trim() || muscle || equipment || level || category || homeOnly || includeInactive,
   );
   const showLoading = isLoading && data === undefined;
   const showError = Boolean(error) && data === undefined && !showLoading;
@@ -208,6 +225,7 @@ export default function LibraryScreen() {
     setLevel("");
     setCategory("");
     setHomeOnly(false);
+    setIncludeInactive(false);
   }
 
   function openRoutine(initialExercise: ExerciseCatalogWire | null): void {
@@ -215,9 +233,39 @@ export default function LibraryScreen() {
     setRoutineDraft({ initialExercise, date: todayInBogota() });
   }
 
+  function setFormStateForEdit(exercise: ExerciseCatalogWire): void {
+    setCatalogMessage(null);
+    setCatalogForm({ mode: "edit", exercise });
+  }
+
   async function handleRoutineCreated(workout: ExerciseWorkoutWire): Promise<void> {
     const day = (workout.date ?? "").slice(0, 10);
     setCreatedRoutine({ date: day || todayInBogota() });
+    await revalidate(isExerciseKey);
+  }
+
+  async function handleCatalogSaved(saved: ExerciseCatalogWire): Promise<void> {
+    const created = catalogForm?.mode === "create";
+    setCatalogForm(null);
+    if (selectedExercise) setSelectedExercise(saved);
+    setCatalogMessage(
+      t(created ? "exercise.library.createdSuccess" : "exercise.library.updatedSuccess"),
+    );
+    await revalidate(isExerciseKey);
+  }
+
+  async function handleCatalogUpdated(
+    updated: ExerciseCatalogWire,
+    message: string,
+  ): Promise<void> {
+    setSelectedExercise(updated);
+    setCatalogMessage(message);
+    await revalidate(isExerciseKey);
+  }
+
+  async function handleCatalogDeleted(_exercise: ExerciseCatalogWire): Promise<void> {
+    setSelectedExercise(null);
+    setCatalogMessage(t("exercise.library.deletedSuccess"));
     await revalidate(isExerciseKey);
   }
 
@@ -279,6 +327,13 @@ export default function LibraryScreen() {
       remove: () => setHomeOnly(false),
     });
   }
+  if (includeInactive) {
+    activeFilters.push({
+      key: "includeInactive",
+      label: t("exercise.library.activeFilterIncludeInactive"),
+      remove: () => setIncludeInactive(false),
+    });
+  }
 
   return (
     <div className="mx-auto w-full max-w-[1600px]">
@@ -295,13 +350,25 @@ export default function LibraryScreen() {
             {t("exercise.library.subtitle")}
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => openRoutine(null)}
-          className={`${deck.heroCta} w-full justify-center sm:w-auto`}
-        >
-          {t("exercise.library.createManual")}
-        </button>
+        <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row">
+          <button
+            type="button"
+            onClick={() => {
+              setCatalogMessage(null);
+              setCatalogForm({ mode: "create", exercise: null });
+            }}
+            className={`${deck.headerActionSignal} w-full justify-center sm:w-auto`}
+          >
+            {t("exercise.library.newExercise")}
+          </button>
+          <button
+            type="button"
+            onClick={() => openRoutine(null)}
+            className={`${deck.heroCta} w-full justify-center sm:w-auto`}
+          >
+            {t("exercise.library.createManual")}
+          </button>
+        </div>
       </header>
 
       {createdRoutine ? (
@@ -319,6 +386,11 @@ export default function LibraryScreen() {
             <span aria-hidden="true">→</span>
           </Link>
         </div>
+      ) : null}
+      {catalogMessage ? (
+        <p role="status" className={`${deck.successBanner} mb-4`}>
+          {catalogMessage}
+        </p>
       ) : null}
 
       <DeckCard
@@ -454,6 +526,24 @@ export default function LibraryScreen() {
             </button>
           </div>
 
+          <label className="flex min-h-11 cursor-pointer items-start gap-3 rounded-lg border border-hair bg-card p-3">
+            <input
+              type="checkbox"
+              checked={includeInactive}
+              onChange={(event) => setIncludeInactive(event.target.checked)}
+              aria-label={t("exercise.library.includeInactive")}
+              className="mt-0.5 h-5 w-5 shrink-0 accent-[var(--color-signal)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-signal"
+            />
+            <span className="min-w-0">
+              <span className="block text-xs font-semibold text-instrument">
+                {t("exercise.library.includeInactive")}
+              </span>
+              <span className="mt-0.5 block text-[11px] leading-4 text-muted">
+                {t("exercise.library.includeInactiveHint")}
+              </span>
+            </span>
+          </label>
+
           {activeFilters.length > 0 ? (
             <div
               role="group"
@@ -547,6 +637,21 @@ export default function LibraryScreen() {
           onClose={() => setSelectedExercise(null)}
           onUseInRoutine={(exercise) => openRoutine(exercise)}
           onCreateManual={() => openRoutine(null)}
+          onEdit={(exercise) => {
+            setSelectedExercise(null);
+            setFormStateForEdit(exercise);
+          }}
+          onUpdated={handleCatalogUpdated}
+          onDeleted={handleCatalogDeleted}
+        />
+      ) : null}
+
+      {catalogForm ? (
+        <ExerciseCatalogFormModal
+          mode={catalogForm.mode}
+          exercise={catalogForm.exercise}
+          onClose={() => setCatalogForm(null)}
+          onSaved={handleCatalogSaved}
         />
       ) : null}
 

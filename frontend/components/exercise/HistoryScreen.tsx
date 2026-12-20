@@ -30,6 +30,7 @@ import { MUSCLE_TOKENS, muscleLabel } from "@/lib/exercise/options";
 import { t } from "@/lib/i18n";
 import { CalendarIcon, CheckIcon, DumbbellIcon, HelpCircleIcon } from "./ExerciseIcons";
 import ExerciseSubNav from "./ExerciseSubNav";
+import SessionDetailModal from "./SessionDetailModal";
 import SessionEditModal from "./SessionEditModal";
 
 const CHIP =
@@ -128,6 +129,8 @@ function SessionCard({
   session,
   workout,
   onEdit,
+  onView,
+  viewPending,
   deleteConfirmOpen,
   deletePending,
   onRequestDelete,
@@ -137,6 +140,8 @@ function SessionCard({
   session: ExerciseSessionWire;
   workout: ExerciseWorkoutWire | undefined;
   onEdit: (session: ExerciseSessionWire) => void;
+  onView: (session: ExerciseSessionWire) => void;
+  viewPending: boolean;
   deleteConfirmOpen: boolean;
   deletePending: boolean;
   onRequestDelete: () => void;
@@ -198,6 +203,16 @@ function SessionCard({
           </div>
         </div>
         <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={() => onView(session)}
+            disabled={viewPending}
+            aria-busy={viewPending}
+            aria-label={t("exercise.history.viewDetailLabel", { date: longDate })}
+            className={`${deck.ghostButton} min-h-11 justify-center`}
+          >
+            {viewPending ? t("common.loading") : t("exercise.history.viewDetail")}
+          </button>
           <button
             type="button"
             onClick={() => onEdit(session)}
@@ -407,6 +422,8 @@ export default function HistoryScreen() {
   const [exerciseFilter, setExerciseFilter] = useState("");
   const [muscleFilter, setMuscleFilter] = useState("");
   const [editingSession, setEditingSession] = useState<ExerciseSessionWire | null>(null);
+  const [detailSession, setDetailSession] = useState<ExerciseSessionWire | null>(null);
+  const [detailLoadingId, setDetailLoadingId] = useState<string | null>(null);
   const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null);
   const [deletedIds, setDeletedIds] = useState<Set<string>>(new Set());
   const [pending, setPending] = useState<string | null>(null);
@@ -531,6 +548,22 @@ export default function HistoryScreen() {
       setEditingSession(fresh);
     } catch {
       setEditingSession(session);
+    }
+  }
+
+  async function openDetail(session: ExerciseSessionWire): Promise<void> {
+    if (detailLoadingId) return;
+    clearFeedback();
+    setDetailLoadingId(session.id);
+    try {
+      const fresh = await getExerciseSession(session.id);
+      setDetailSession(fresh);
+    } catch (err) {
+      setErrorMessage(
+        serverMessage(err, t("exercise.history.detailLoadFailed")),
+      );
+    } finally {
+      setDetailLoadingId(null);
     }
   }
 
@@ -753,6 +786,8 @@ export default function HistoryScreen() {
               session={session}
               workout={session.workout_id ? workoutsById.get(session.workout_id) : undefined}
               onEdit={(selected) => void openEdit(selected)}
+              onView={(selected) => void openDetail(selected)}
+              viewPending={detailLoadingId === session.id}
               deleteConfirmOpen={deleteTargetId === session.id}
               deletePending={pending === `delete:${session.id}`}
               onRequestDelete={() => {
@@ -765,6 +800,13 @@ export default function HistoryScreen() {
           ))}
         </div>
       )}
+
+      {detailSession ? (
+        <SessionDetailModal
+          session={detailSession}
+          onClose={() => setDetailSession(null)}
+        />
+      ) : null}
 
       {editingSession ? (
         <SessionEditModal

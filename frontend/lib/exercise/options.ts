@@ -44,6 +44,10 @@ export const MUSCLE_TOKENS = [
 
 export const LEVEL_TOKENS = ["beginner", "intermediate", "expert"] as const;
 
+export const FORCE_TOKENS = ["push", "pull", "static"] as const;
+
+export const MECHANIC_TOKENS = ["compound", "isolation"] as const;
+
 export const CATEGORY_TOKENS = [
   "cardio",
   "olympic weightlifting",

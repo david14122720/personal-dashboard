@@ -1,7 +1,13 @@
 "use client";
 
+import { useState } from "react";
 import { deck } from "@/components/ui/deckStyles";
-import type { ExerciseCatalogWire } from "@/lib/api/exercise";
+import { serverMessage } from "@/lib/api/client";
+import {
+  deleteExerciseCatalog,
+  patchExerciseCatalog,
+  type ExerciseCatalogWire,
+} from "@/lib/api/exercise";
 import {
   catalogDisplayName,
   categoryLabel,
@@ -29,12 +35,23 @@ export default function ExerciseDetailModal({
   onClose,
   onUseInRoutine,
   onCreateManual,
+  onEdit,
+  onUpdated,
+  onDeleted,
 }: {
   exercise: ExerciseCatalogWire;
   onClose: () => void;
   onUseInRoutine: (exercise: ExerciseCatalogWire) => void;
   onCreateManual: () => void;
+  onEdit: (exercise: ExerciseCatalogWire) => void;
+  onUpdated: (exercise: ExerciseCatalogWire, message: string) => void | Promise<void>;
+  onDeleted: (exercise: ExerciseCatalogWire) => void | Promise<void>;
 }) {
+  const [pending, setPending] = useState<"toggle" | "delete" | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+  const isCustom = exercise.source === "custom";
+  const isActive = exercise.active !== false;
   const { display, english } = catalogDisplayName(exercise);
   const image = (exercise.images?.[0] ?? "").trim();
   const esInstructions = nonEmptyLines(exercise.instructions_es);
@@ -47,6 +64,36 @@ export default function ExerciseDetailModal({
   const mechanic = mechanicLabel(exercise.mechanic) || t("exercise.common.emptyValue");
   const level = levelLabel(exercise.level) || t("exercise.common.emptyValue");
   const category = categoryLabel(exercise.category) || t("exercise.common.emptyValue");
+
+  async function handleToggle(): Promise<void> {
+    if (pending) return;
+    setError(null);
+    setPending("toggle");
+    try {
+      const updated = await patchExerciseCatalog(exercise.id, {
+        active: exercise.active === false,
+      });
+      await onUpdated(updated, t("exercise.library.toggleSuccess"));
+    } catch (err) {
+      setError(serverMessage(err, t("exercise.library.toggleFailed")));
+    } finally {
+      setPending(null);
+    }
+  }
+
+  async function handleDelete(): Promise<void> {
+    if (pending) return;
+    setError(null);
+    setPending("delete");
+    try {
+      await deleteExerciseCatalog(exercise.id);
+      await onDeleted(exercise);
+    } catch (err) {
+      setError(serverMessage(err, t("exercise.library.deleteFailed")));
+    } finally {
+      setPending(null);
+    }
+  }
 
   return (
     <ExerciseModal
@@ -69,6 +116,16 @@ export default function ExerciseDetailModal({
           <span className={CHIP}>
             {t("exercise.library.detailCategory")}: {category}
           </span>
+          {isCustom ? (
+            <span className="inline-flex items-center rounded-md border border-signal/30 bg-signal/10 px-2.5 py-1 text-xs leading-4 text-signal-soft">
+              {t("exercise.library.customBadge")}
+            </span>
+          ) : null}
+          {!isActive ? (
+            <span className="inline-flex items-center rounded-md border border-warn/40 bg-warn/10 px-2.5 py-1 text-xs leading-4 text-warn-soft">
+              {t("exercise.library.inactiveBadge")}
+            </span>
+          ) : null}
           {exercise.home_only ? (
             <span className="inline-flex items-center rounded-md border border-signal/30 bg-signal/10 px-2.5 py-1 text-xs leading-4 text-signal-soft">
               {t("exercise.library.homeEligible")}
@@ -146,6 +203,88 @@ export default function ExerciseDetailModal({
             </p>
           )}
         </section>
+
+        {error ? (
+          <p role="alert" className={deck.alertBanner}>
+            {error}
+          </p>
+        ) : null}
+
+        {deleteConfirmOpen ? (
+          <div
+            role="group"
+            aria-label={t("exercise.library.deleteConfirmTitle")}
+            className="rounded-lg border border-alert/40 bg-alert/10 p-3.5"
+          >
+            <p className="font-mono text-[11px] font-bold uppercase tracking-[0.08em] text-alert-soft">
+              {t("exercise.library.deleteConfirmTitle")}
+            </p>
+            <p className="mt-1 text-sm leading-5 text-instrument-dim">
+              {t("exercise.library.deleteConfirm")}
+            </p>
+            <div className="mt-3 flex flex-wrap gap-2">
+              <button
+                type="button"
+                disabled={pending !== null}
+                aria-busy={pending === "delete"}
+                onClick={() => void handleDelete()}
+                className={deck.dangerAction}
+              >
+                {pending === "delete"
+                  ? t("exercise.library.deleting")
+                  : t("exercise.library.deleteConfirmAction")}
+              </button>
+              <button
+                type="button"
+                disabled={pending !== null}
+                onClick={() => setDeleteConfirmOpen(false)}
+                className={`${deck.ghostButton} min-h-11 justify-center`}
+              >
+                {t("exercise.library.deleteCancel")}
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        <div className="flex flex-wrap gap-2 border-t border-hair pt-4">
+          <button
+            type="button"
+            onClick={() => onEdit(exercise)}
+            disabled={pending !== null}
+            className={`${deck.ghostButton} min-h-11 justify-center`}
+          >
+            {t("exercise.library.detailEdit")}
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleToggle()}
+            disabled={pending !== null}
+            aria-busy={pending === "toggle"}
+            className={`${deck.ghostButton} min-h-11 justify-center`}
+          >
+            {pending === "toggle"
+              ? t("exercise.library.toggling")
+              : isActive
+                ? t("exercise.library.detailDeactivate")
+                : t("exercise.library.detailActivate")}
+          </button>
+          {isCustom ? (
+            <button
+              type="button"
+              onClick={() => setDeleteConfirmOpen(true)}
+              disabled={pending !== null}
+              className={`${deck.dangerAction} min-h-11`}
+            >
+              {t("exercise.library.detailDelete")}
+            </button>
+          ) : null}
+        </div>
+
+        {isCustom ? (
+          <p className="text-[11px] leading-4 text-muted">
+            {t("exercise.library.detailDatasetHint")}
+          </p>
+        ) : null}
 
         <div className="flex flex-col gap-2 border-t border-hair pt-4 sm:flex-row sm:justify-end">
           <button

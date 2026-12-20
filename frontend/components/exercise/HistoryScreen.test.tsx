@@ -151,6 +151,7 @@ const exerciseHistoryRequests: string[] = [];
 const muscleHistoryRequests: string[] = [];
 const patchRequests: Array<{ id: string; body: Record<string, unknown> }> = [];
 const deleteRequests: string[] = [];
+const sessionDetailRequests: string[] = [];
 
 const server = setupServer(
   http.get("http://test.local/api/exercise/sessions", async ({ request }) => {
@@ -163,6 +164,7 @@ const server = setupServer(
     return HttpResponse.json(sessionsFixture);
   }),
   http.get("http://test.local/api/exercise/sessions/:id", ({ params }) => {
+    sessionDetailRequests.push(params.id as string);
     const session = sessionsFixture.find((entry) => entry.id === params.id);
     if (!session) return HttpResponse.json({ code: "NOT_FOUND", message: "missing" }, { status: 404 });
     return HttpResponse.json(session);
@@ -267,6 +269,7 @@ beforeEach(() => {
   muscleHistoryRequests.length = 0;
   patchRequests.length = 0;
   deleteRequests.length = 0;
+  sessionDetailRequests.length = 0;
 });
 afterEach(() => {
   server.resetHandlers();
@@ -523,5 +526,82 @@ describe("HistoryScreen edit and delete", () => {
       expect(screen.queryByText("Fuerza de cuerpo completo en casa")).toBeNull(),
     );
     expect(screen.getByText("Empuje ligero")).toBeInTheDocument();
+  });
+});
+
+
+describe("HistoryScreen session detail", () => {
+  it("fetches GET /sessions/{id} when opening detail and renders the fetched payload", async () => {
+    const fetched: ExerciseSessionWire = {
+      ...detailedSession(),
+      notes: "Nota fresca del servidor",
+      rpe: 9,
+      set_logs: [
+        {
+          id: "log1",
+          session_id: "s-detailed",
+          workout_item_id: "i1",
+          exercise_id: "ex-row",
+          exercise_name: "Remo con mancuernas",
+          primary_muscles: ["middle back"],
+          secondary_muscles: ["biceps"],
+          phase: "main",
+          set_number: 1,
+          reps: 14,
+          duration_seconds: null,
+          weight: 8,
+          notes: "Fresco",
+        },
+      ],
+      total_sets: 1,
+    };
+    server.use(
+      http.get("http://test.local/api/exercise/sessions/:id", ({ params }) => {
+        sessionDetailRequests.push(params.id as string);
+        return HttpResponse.json(fetched);
+      }),
+    );
+    renderScreen();
+    await screen.findByText("Fuerza de cuerpo completo en casa");
+
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Ver detalle de la sesión del sábado 19 de diciembre",
+      }),
+    );
+    const dialog = await screen.findByRole("dialog", { name: "Detalle de la sesión" });
+    expect(sessionDetailRequests).toEqual(["s-detailed"]);
+    expect(within(dialog).getByText("Nota fresca del servidor")).toBeInTheDocument();
+    expect(within(dialog).getByText("9/10")).toBeInTheDocument();
+    expect(within(dialog).getByText("14 reps")).toBeInTheDocument();
+    expect(within(dialog).getByText("8 kg")).toBeInTheDocument();
+    expect(within(dialog).getByText("Nota: Fresco")).toBeInTheDocument();
+    expect(within(dialog).queryByText("Buena sesión")).toBeNull();
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  });
+
+  it("surfaces a detail load failure without opening the modal", async () => {
+    server.use(
+      http.get("http://test.local/api/exercise/sessions/:id", ({ params }) => {
+        sessionDetailRequests.push(params.id as string);
+        return HttpResponse.json(
+          { code: "INTERNAL_ERROR", message: "boom" },
+          { status: 500 },
+        );
+      }),
+    );
+    renderScreen();
+    await screen.findByText("Fuerza de cuerpo completo en casa");
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Ver detalle de la sesión del sábado 19 de diciembre",
+      }),
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "No se pudo cargar el detalle de la sesión. Inténtalo de nuevo.",
+    );
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 });

@@ -142,8 +142,8 @@ export interface ExerciseSessionListParams {
 
 export interface ExerciseWorkoutWire {
   id: string;
-  /** Calendar day `YYYY-MM-DD` in America/Bogota. */
-  date: string;
+  /** Calendar day `YYYY-MM-DD` in America/Bogota; `null` for templates. */
+  date?: string | null;
   title: string;
   focus?: string | null;
   planned_minutes?: number | null;
@@ -214,6 +214,44 @@ export interface ExerciseCatalogQuery {
   category?: string;
   home_only?: boolean;
   limit?: number;
+  include_inactive?: boolean;
+}
+
+/** `POST /api/exercise/catalog` body (backend `CreateExerciseRequest`). */
+export interface CreateExerciseCatalogBody {
+  id?: string;
+  name: string;
+  force?: string | null;
+  level?: string | null;
+  mechanic?: string | null;
+  equipment?: string[];
+  primary_muscles?: string[];
+  secondary_muscles?: string[];
+  instructions?: string[];
+  category?: string | null;
+  images?: string[];
+  name_es?: string | null;
+  instructions_es?: string[] | null;
+  active?: boolean;
+}
+
+/** `PATCH /api/exercise/catalog/{id}` body (`PatchExerciseRequest`).
+ * Dataset rows only allow `name_es`, `instructions_es` and `active`; custom
+ * rows accept every field. Nullable fields use explicit `null` to clear. */
+export interface PatchExerciseCatalogBody {
+  name?: string;
+  force?: string | null;
+  level?: string | null;
+  mechanic?: string | null;
+  equipment?: string[];
+  primary_muscles?: string[];
+  secondary_muscles?: string[];
+  instructions?: string[];
+  category?: string | null;
+  images?: string[];
+  name_es?: string | null;
+  instructions_es?: string[] | null;
+  active?: boolean;
 }
 
 /** Full-replace body of `PUT /api/exercise/profile` (S9/backend semantics). */
@@ -255,6 +293,50 @@ export interface CreateWorkoutBody {
   items?: CreateWorkoutItemBody[];
   replace?: boolean;
 }
+
+/** `PATCH /api/exercise/workouts/{id}` body (`PatchWorkoutRequest`).
+ * Absent keeps the stored value; explicit `null` clears a nullable column. */
+export interface PatchWorkoutBody {
+  date?: string;
+  title?: string;
+  focus?: string | null;
+  planned_minutes?: number | null;
+  estimated_minutes?: number | null;
+  equipment?: string[];
+  source?: "agent" | "manual" | "template";
+  coach_notes?: string | null;
+  user_notes?: string | null;
+}
+
+/** `PATCH /api/exercise/workouts/{id}/items/{item_id}` body
+ * (`PatchWorkoutItemRequest`). Nullable fields use `null` to clear. */
+export interface PatchWorkoutItemBody {
+  position?: number;
+  phase?: ExercisePhase | string;
+  exercise_id?: string | null;
+  custom_name?: string | null;
+  sets?: number;
+  reps?: number | null;
+  duration_seconds?: number | null;
+  rest_seconds?: number;
+  target_weight?: number | string | null;
+  notes?: string | null;
+}
+
+/** `POST /api/exercise/workouts/{id}/items/reorder` body. */
+export interface ReorderWorkoutItemsBody {
+  ordered_item_ids: string[];
+}
+
+/** `PUT /api/exercise/workouts/{id}/items` body. */
+export interface ReplaceWorkoutItemsBody {
+  items: CreateWorkoutItemBody[];
+}
+
+/** Status targets accepted by `PATCH /api/exercise/workouts/{id}/status`.
+ * (`done`/`skipped` are rejected by the backend with guidance; keep the wider
+ * string type so callers can surface the server message.) */
+export type ExerciseWorkoutStatusTarget = "planned" | "in_progress" | string;
 
 /** Create/update response: the workout plus non-blocking server warnings. */
 export type ExerciseWorkoutCreateResponse = ExerciseWorkoutWire & {
@@ -551,6 +633,7 @@ export function exerciseCatalogQuery(filters: ExerciseCatalogQuery): string {
   appendQueryValue(search, "level", filters.level);
   appendQueryValue(search, "category", filters.category);
   if (filters.home_only) search.set("home_only", "true");
+  if (filters.include_inactive) search.set("include_inactive", "true");
   appendQueryValue(search, "limit", filters.limit ?? EXERCISE_CATALOG_LIMIT);
   return search.toString();
 }
@@ -579,6 +662,12 @@ export function exerciseStatsKey(range: ExerciseStatsRange): string {
 export function exerciseCatalogDetailKey(exerciseId: string): string {
   return `exercise/catalog/${encodeURIComponent(exerciseId)}`;
 }
+
+export function exerciseWorkoutDetailKey(workoutId: string): string {
+  return `exercise/workouts/${encodeURIComponent(workoutId)}`;
+}
+
+export const EXERCISE_TEMPLATES_KEY = "exercise/templates";
 
 export function exerciseHistoryByExerciseKey(exerciseId: string): string {
   return `exercise/history/by-exercise/${encodeURIComponent(exerciseId)}`;
@@ -784,5 +873,176 @@ export function useExerciseCatalogDetail(exerciseId: string | null | undefined) 
 export function getExerciseCatalogDetail(exerciseId: string): Promise<ExerciseCatalogWire> {
   return apiGet<ExerciseCatalogWire>(
     `/exercise/catalog/${encodeURIComponent(exerciseId)}`,
+  );
+}
+
+
+/** `POST /api/exercise/catalog` — create a custom exercise. */
+export function createExerciseCatalog(
+  body: CreateExerciseCatalogBody,
+): Promise<ExerciseCatalogWire> {
+  return apiPost<ExerciseCatalogWire>("/exercise/catalog", body);
+}
+
+/** `PATCH /api/exercise/catalog/{id}` — dataset translations/active or full
+ * custom exercise update. */
+export function patchExerciseCatalog(
+  exerciseId: string,
+  body: PatchExerciseCatalogBody,
+): Promise<ExerciseCatalogWire> {
+  return apiPatch<ExerciseCatalogWire>(
+    `/exercise/catalog/${encodeURIComponent(exerciseId)}`,
+    body,
+  );
+}
+
+/** `DELETE /api/exercise/catalog/{id}` — custom exercises only. */
+export function deleteExerciseCatalog(exerciseId: string): Promise<void> {
+  return apiDelete(`/exercise/catalog/${encodeURIComponent(exerciseId)}`);
+}
+
+/** `GET /api/exercise/workouts/{id}` — fresh routine detail (`workout_get`). */
+export function getExerciseWorkout(workoutId: string): Promise<ExerciseWorkoutWire> {
+  return apiGet<ExerciseWorkoutWire>(
+    `/exercise/workouts/${encodeURIComponent(workoutId)}`,
+  );
+}
+
+/** SWR hook for `GET /api/exercise/workouts/{id}`. */
+export function useExerciseWorkout(workoutId: string | null | undefined) {
+  return useSWR<ExerciseWorkoutWire>(
+    workoutId ? exerciseWorkoutDetailKey(workoutId) : null,
+    () =>
+      apiGet<ExerciseWorkoutWire>(
+        `/exercise/workouts/${encodeURIComponent(workoutId ?? "")}`,
+      ),
+    config,
+  );
+}
+
+/** `PATCH /api/exercise/workouts/{id}` — routine metadata (`workout_update`). */
+export function patchExerciseWorkout(
+  workoutId: string,
+  body: PatchWorkoutBody,
+): Promise<ExerciseWorkoutCreateResponse> {
+  return apiPatch<ExerciseWorkoutCreateResponse>(
+    `/exercise/workouts/${encodeURIComponent(workoutId)}`,
+    body,
+  );
+}
+
+/** `PUT /api/exercise/workouts/{id}/items` — replace all items. */
+export function replaceExerciseWorkoutItems(
+  workoutId: string,
+  items: CreateWorkoutItemBody[],
+): Promise<ExerciseWorkoutCreateResponse> {
+  return apiPut<ExerciseWorkoutCreateResponse>(
+    `/exercise/workouts/${encodeURIComponent(workoutId)}/items`,
+    { items },
+  );
+}
+
+/** `POST /api/exercise/workouts/{id}/items` — append/add one item. */
+export function addExerciseWorkoutItem(
+  workoutId: string,
+  item: CreateWorkoutItemBody,
+): Promise<ExerciseWorkoutItemWire> {
+  return apiPost<ExerciseWorkoutItemWire>(
+    `/exercise/workouts/${encodeURIComponent(workoutId)}/items`,
+    item,
+  );
+}
+
+/** `PATCH /api/exercise/workouts/{id}/items/{item_id}` — update one item. */
+export function patchExerciseWorkoutItem(
+  workoutId: string,
+  itemId: string,
+  body: PatchWorkoutItemBody,
+): Promise<ExerciseWorkoutItemWire> {
+  return apiPatch<ExerciseWorkoutItemWire>(
+    `/exercise/workouts/${encodeURIComponent(workoutId)}/items/${encodeURIComponent(itemId)}`,
+    body,
+  );
+}
+
+/** `DELETE /api/exercise/workouts/{id}/items/{item_id}` — remove one item. */
+export function deleteExerciseWorkoutItem(
+  workoutId: string,
+  itemId: string,
+): Promise<void> {
+  return apiDelete(
+    `/exercise/workouts/${encodeURIComponent(workoutId)}/items/${encodeURIComponent(itemId)}`,
+  );
+}
+
+/** `POST /api/exercise/workouts/{id}/items/reorder` — ordered ids. */
+export function reorderExerciseWorkoutItems(
+  workoutId: string,
+  orderedItemIds: string[],
+): Promise<ExerciseWorkoutCreateResponse> {
+  const body: ReorderWorkoutItemsBody = { ordered_item_ids: orderedItemIds };
+  return apiPost<ExerciseWorkoutCreateResponse>(
+    `/exercise/workouts/${encodeURIComponent(workoutId)}/items/reorder`,
+    body,
+  );
+}
+
+/** `PATCH /api/exercise/workouts/{id}/status` — planned/in_progress targets
+ * (the backend rejects done/skipped with actionable guidance). */
+export function patchExerciseWorkoutStatus(
+  workoutId: string,
+  status: ExerciseWorkoutStatusTarget,
+): Promise<ExerciseWorkoutWire> {
+  return apiPatch<ExerciseWorkoutWire>(
+    `/exercise/workouts/${encodeURIComponent(workoutId)}/status`,
+    { status },
+  );
+}
+
+/** `DELETE /api/exercise/workouts/{id}` — deletes the routine, preserves
+ * finished session history; refused while an open session exists. */
+export function deleteExerciseWorkout(workoutId: string): Promise<void> {
+  return apiDelete(`/exercise/workouts/${encodeURIComponent(workoutId)}`);
+}
+
+/** `POST /api/exercise/workouts/{id}/duplicate` — copy to a new date. */
+export function duplicateExerciseWorkout(
+  workoutId: string,
+  newDate: string,
+): Promise<ExerciseWorkoutCreateResponse> {
+  return apiPost<ExerciseWorkoutCreateResponse>(
+    `/exercise/workouts/${encodeURIComponent(workoutId)}/duplicate`,
+    { new_date: newDate },
+  );
+}
+
+/** `POST /api/exercise/workouts/{id}/save-as-template` — dateless template. */
+export function saveExerciseWorkoutAsTemplate(
+  workoutId: string,
+): Promise<ExerciseWorkoutCreateResponse> {
+  return apiPost<ExerciseWorkoutCreateResponse>(
+    `/exercise/workouts/${encodeURIComponent(workoutId)}/save-as-template`,
+    {},
+  );
+}
+
+/** `GET /api/exercise/templates` — dateless templates newest first. */
+export function useExerciseTemplates() {
+  return useSWR<ExerciseWorkoutWire[]>(
+    EXERCISE_TEMPLATES_KEY,
+    () => apiGet<ExerciseWorkoutWire[]>("/exercise/templates"),
+    config,
+  );
+}
+
+/** `POST /api/exercise/templates/{id}/create` — create a dated routine from
+ * a template (`source='template'`). */
+export function createExerciseWorkoutFromTemplate(
+  templateId: string,
+  date: string,
+): Promise<ExerciseWorkoutCreateResponse> {
+  return apiPost<ExerciseWorkoutCreateResponse>(
+    `/exercise/templates/${encodeURIComponent(templateId)}/create`,
+    { date },
   );
 }

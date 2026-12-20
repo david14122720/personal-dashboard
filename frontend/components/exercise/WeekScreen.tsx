@@ -1,10 +1,18 @@
 "use client";
 
 import Link from "next/link";
+import { useState } from "react";
+import { useSWRConfig } from "swr";
 import { DeckEmptyState } from "@/components/dashboard/DeckCard";
 import { SectionError } from "@/components/dashboard/SectionStates";
 import { deck } from "@/components/ui/deckStyles";
-import { useExerciseWorkouts, type ExerciseWorkoutWire } from "@/lib/api/exercise";
+import { serverMessage } from "@/lib/api/client";
+import {
+  getExerciseWorkout,
+  isExerciseKey,
+  useExerciseWorkouts,
+  type ExerciseWorkoutWire,
+} from "@/lib/api/exercise";
 import {
   addDaysYmd,
   capitalize,
@@ -26,6 +34,9 @@ import {
   FocusIcon,
 } from "./ExerciseIcons";
 import ExerciseSubNav from "./ExerciseSubNav";
+import RoutineDetailModal from "./RoutineDetailModal";
+import RoutineEditModal from "./RoutineEditModal";
+import TemplatesModal from "./TemplatesModal";
 
 const CHIP =
   "inline-flex items-center gap-1.5 rounded-md border border-hair bg-panel px-2.5 py-1 text-xs leading-4 text-instrument-dim";
@@ -70,9 +81,13 @@ function WeekSkeleton() {
 function WorkoutCard({
   workout,
   today,
+  onManage,
+  managing,
 }: {
   workout: ExerciseWorkoutWire;
   today: string;
+  onManage: (workout: ExerciseWorkoutWire) => void;
+  managing: boolean;
 }) {
   const day = (workout.date ?? "").slice(0, 10);
   const isToday = day === today;
@@ -157,8 +172,8 @@ function WorkoutCard({
         )}
       </div>
 
-      {isToday ? (
-        <div className="mt-auto flex justify-end">
+      <div className="mt-auto flex flex-wrap items-center justify-between gap-2">
+        {isToday ? (
           <Link
             href="/dashboard/ejercicio/"
             aria-label={t("exercise.week.openTodayRoutineLabel", {
@@ -169,8 +184,22 @@ function WorkoutCard({
             {t("exercise.week.openTodayRoutine")}
             <span aria-hidden="true">→</span>
           </Link>
-        </div>
-      ) : null}
+        ) : (
+          <span />
+        )}
+        <button
+          type="button"
+          onClick={() => onManage(workout)}
+          disabled={managing}
+          aria-busy={managing}
+          aria-label={t("exercise.routineManage.openDetailLabel", {
+            title: workout.title,
+          })}
+          className={`${deck.signalAction} min-h-11`}
+        >
+          {managing ? t("common.loading") : t("exercise.routineManage.openDetail")}
+        </button>
+      </div>
     </article>
   );
 }
@@ -184,6 +213,8 @@ function WeekSection({
   emptyTitle,
   emptyHint,
   emptyLink,
+  onManage,
+  managingId,
 }: {
   id: string;
   title: string;
@@ -193,6 +224,8 @@ function WeekSection({
   emptyTitle: string;
   emptyHint: string;
   emptyLink?: boolean;
+  onManage: (workout: ExerciseWorkoutWire) => void;
+  managingId: string | null;
 }) {
   const headingId = `${id}-title`;
   return (
@@ -208,7 +241,13 @@ function WeekSection({
       {workouts.length > 0 ? (
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           {workouts.map((workout) => (
-            <WorkoutCard key={workout.id} workout={workout} today={today} />
+            <WorkoutCard
+              key={workout.id}
+              workout={workout}
+              today={today}
+              onManage={onManage}
+              managing={managingId === workout.id}
+            />
           ))}
         </div>
       ) : (
@@ -237,6 +276,14 @@ function WeekSection({
 
 export default function WeekScreen() {
   const today = useTodayBogota();
+  const { mutate: revalidate } = useSWRConfig();
+  const [statusFilter, setStatusFilter] = useState("");
+  const [selectedWorkout, setSelectedWorkout] = useState<ExerciseWorkoutWire | null>(null);
+  const [editingWorkout, setEditingWorkout] = useState<ExerciseWorkoutWire | null>(null);
+  const [templatesOpen, setTemplatesOpen] = useState(false);
+  const [managingId, setManagingId] = useState<string | null>(null);
+  const [actionMessage, setActionMessage] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const currentWeek = today ? weekRangeOf(today) : null;
   const previousWeek = currentWeek
     ? weekRangeOf(addDaysYmd(currentWeek.start, -7))
@@ -244,9 +291,36 @@ export default function WeekScreen() {
   const upcomingEnd = today ? addDaysYmd(today, 7) : null;
   const bounds =
     today && previousWeek && upcomingEnd
-      ? { from: previousWeek.start, to: upcomingEnd }
+      ? { from: previousWeek.start, to: upcomingEnd, status: statusFilter || undefined }
       : null;
   const { data, error, isLoading, mutate: refetch } = useExerciseWorkouts(bounds);
+
+  async function handleManage(workout: ExerciseWorkoutWire): Promise<void> {
+    if (managingId) return;
+    setActionError(null);
+    setActionMessage(null);
+    setManagingId(workout.id);
+    try {
+      const fresh = await getExerciseWorkout(workout.id);
+      setSelectedWorkout(fresh);
+    } catch (err) {
+      setActionError(serverMessage(err, t("exercise.routineManage.loadDetailFailed")));
+    } finally {
+      setManagingId(null);
+    }
+  }
+
+  async function handleChanged(updated: ExerciseWorkoutWire | null): Promise<void> {
+    if (updated) setSelectedWorkout(updated);
+    await revalidate(isExerciseKey);
+  }
+
+  async function handleDeleted(workout: ExerciseWorkoutWire): Promise<void> {
+    setSelectedWorkout(null);
+    setActionMessage(t("exercise.routineManage.deleteSuccess"));
+    await revalidate(isExerciseKey);
+    void workout;
+  }
 
   const workouts = Array.isArray(data) ? data : [];
   const sorted = [...workouts].sort((a, b) =>
@@ -283,6 +357,17 @@ export default function WeekScreen() {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              setActionError(null);
+              setActionMessage(null);
+              setTemplatesOpen(true);
+            }}
+            className={deck.headerAction}
+          >
+            {t("exercise.routineManage.templatesOpen")}
+          </button>
           <Link href="/dashboard/ejercicio/" className={deck.headerAction}>
             {t("exercise.week.openToday")}
           </Link>
@@ -294,6 +379,37 @@ export default function WeekScreen() {
           </Link>
         </div>
       </header>
+
+      <div className="mb-4 flex flex-wrap items-end gap-3 rounded-xl border border-hair bg-card p-3">
+        <div className="flex w-full min-w-0 flex-col gap-1.5 sm:w-64">
+          <label htmlFor="week-status-filter" className="text-[11px] font-bold uppercase tracking-wider text-faint">
+            {t("exercise.routineManage.statusFilterLabel")}
+          </label>
+          <select
+            id="week-status-filter"
+            value={statusFilter}
+            onChange={(event) => setStatusFilter(event.target.value)}
+            className={`${deck.fieldInput} text-sm`}
+          >
+            <option value="">{t("exercise.routineManage.allStatuses")}</option>
+            <option value="planned">{workoutStatusLabel("planned")}</option>
+            <option value="in_progress">{workoutStatusLabel("in_progress")}</option>
+            <option value="done">{workoutStatusLabel("done")}</option>
+            <option value="skipped">{workoutStatusLabel("skipped")}</option>
+          </select>
+        </div>
+      </div>
+
+      {actionError ? (
+        <p role="alert" className={`${deck.alertBanner} mb-4`}>
+          {actionError}
+        </p>
+      ) : null}
+      {actionMessage ? (
+        <p role="status" className={`${deck.successBanner} mb-4`}>
+          {actionMessage}
+        </p>
+      ) : null}
 
       {showLoading ? (
         <WeekSkeleton />
@@ -321,6 +437,8 @@ export default function WeekScreen() {
             emptyTitle={t("exercise.week.emptyUpcomingTitle")}
             emptyHint={t("exercise.week.emptyUpcomingHint")}
             emptyLink
+            onManage={(workout) => void handleManage(workout)}
+            managingId={managingId}
           />
           <WeekSection
             id="exercise-week-past"
@@ -333,8 +451,52 @@ export default function WeekScreen() {
             today={today}
             emptyTitle={t("exercise.week.emptyPastTitle")}
             emptyHint={t("exercise.week.emptyPastHint")}
+            onManage={(workout) => void handleManage(workout)}
+            managingId={managingId}
           />
         </>
+      ) : null}
+
+      {selectedWorkout ? (
+        <RoutineDetailModal
+          workout={selectedWorkout}
+          onClose={() => setSelectedWorkout(null)}
+          onEdit={(workout) => {
+            setSelectedWorkout(null);
+            setEditingWorkout(workout);
+          }}
+          onChanged={handleChanged}
+          onDeleted={handleDeleted}
+          onNotify={(message) => {
+            setActionError(null);
+            setActionMessage(message);
+          }}
+        />
+      ) : null}
+
+      {editingWorkout ? (
+        <RoutineEditModal
+          workout={editingWorkout}
+          onClose={() => setEditingWorkout(null)}
+          onUpdated={async (updated) => {
+            setEditingWorkout(updated);
+            await revalidate(isExerciseKey);
+          }}
+        />
+      ) : null}
+
+      {templatesOpen ? (
+        <TemplatesModal
+          defaultDate={today || ""}
+          onClose={() => setTemplatesOpen(false)}
+          onCreated={async (workout) => {
+            setTemplatesOpen(false);
+            setActionError(null);
+            setActionMessage(t("exercise.routineManage.templateCreatedSuccess"));
+            void workout;
+            await revalidate(isExerciseKey);
+          }}
+        />
       ) : null}
     </div>
   );

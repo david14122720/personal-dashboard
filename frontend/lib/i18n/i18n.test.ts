@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { chartToken, formatMonth, t } from "./index";
+import { chartToken, formatMonth, t, type EsKey } from "./index";
+import { es } from "./es";
 
 describe("i18n foundation", () => {
   it("resolves the Dashboard identity copy from the three existing keys", () => {
@@ -266,5 +267,38 @@ describe("session management copy (W3)", () => {
       "No se pudieron cerrar las sesiones. Inténtalo de nuevo.",
     );
     expect(t("settings.sessionsRevokeConfirm")).toContain("Cerrar");
+  });
+});
+
+
+describe("exercise UI/MCP parity copy (T9)", () => {
+  function leafKeys(node: unknown, prefix: string): string[] {
+    if (typeof node === "string") return [prefix];
+    if (node && typeof node === "object") {
+      return Object.entries(node as Record<string, unknown>).flatMap(([key, value]) =>
+        leafKeys(value, `${prefix}.${key}`),
+      );
+    }
+    return [];
+  }
+
+  it("resolves every exercise key to non-empty Spanish copy", () => {
+    const keys = leafKeys(es.exercise, "exercise");
+    expect(keys.length).toBeGreaterThan(150);
+    for (const key of keys) {
+      expect(t(key as EsKey).trim().length).toBeGreaterThan(0);
+    }
+  });
+
+  it("resolves the custom exercise, routine management and session detail families", () => {
+    expect(t("exercise.library.newExercise")).toBe("Nuevo ejercicio");
+    expect(t("exercise.library.inactiveBadge")).toBe("Inactivo");
+    expect(t("exercise.library.includeInactive")).toBe("Mostrar inactivos");
+    expect(t("exercise.catalogForm.createTitle")).toBe("Nuevo ejercicio personalizado");
+    expect(t("exercise.routineManage.editorTitle")).toBe("Editar rutina");
+    expect(t("exercise.routineManage.templatesTitle")).toBe("Plantillas de rutina");
+    expect(t("exercise.routineManage.statusFilterLabel")).toBe("Estado");
+    expect(t("exercise.history.viewDetail")).toBe("Ver detalle");
+    expect(t("exercise.history.detailTitle")).toBe("Detalle de la sesión");
   });
 });
