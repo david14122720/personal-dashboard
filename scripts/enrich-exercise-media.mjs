@@ -63,14 +63,14 @@ export const REPDB_ATTRIBUTION = "Exercise data by RepDB (repdb.co)";
 export const EXERCEMUS_COMMIT = "8286156245c1ad0536e17e74e04d89036ab83876";
 export const EXERCEMUS_DATA_URL =
   `https://raw.githubusercontent.com/exercemus/exercises/${EXERCEMUS_COMMIT}/minified-exercises.json`;
-export const EXERCEMUS_FALLBACK_LICENSE = "MIT (exercemus/exercises) + upstream source terms";
+export const EXERCEMUS_FALLBACK_LICENSE = "MIT (exercemus/exercises) + términos de la fuente original";
 export const EXERCEMUS_SOURCE_NOTE = `exercemus/exercises @ ${EXERCEMUS_COMMIT}`;
 
 export const FREE_IMAGE_LICENSE =
-  "Unlicense (data); image license unclear — personal use only, do not redistribute";
+  "Unlicense (datos); licencia de imágenes poco clara — solo uso personal, no redistribuir";
 export const FREE_IMAGE_ATTRIBUTION =
-  `Images from yuhonas/free-exercise-db @ ${FREE_EXERCISE_DB_COMMIT}; ` +
-  "upstream image rights unclear — personal use only, no redistribution";
+  `Imágenes de yuhonas/free-exercise-db @ ${FREE_EXERCISE_DB_COMMIT}; ` +
+  "derechos de imagen del upstream poco claros — solo uso personal, sin redistribución";
 
 export const SIMILARITY_THRESHOLD = 0.9;
 export const DEFAULT_TIMEOUT_MS = 30_000;
@@ -577,15 +577,15 @@ export function exercemusLicenseInfo(raw) {
 
   const license = url ? `${label} — ${url}` : label;
   const attributionParts = [];
-  if (author) attributionParts.push(`Video by ${author}`);
+  if (author) attributionParts.push(`Video de ${author}`);
   if (fallback) {
     attributionParts.push(
-      "No per-exercise license metadata; exercemus/exercises MIT and upstream source terms apply",
+      "Sin metadatos de licencia por ejercicio; aplica la licencia MIT de exercemus/exercises y los términos de la fuente original",
     );
   } else {
-    attributionParts.push(`License: ${label}${url ? ` — ${url}` : ""}`);
+    attributionParts.push(`Licencia: ${label}${url ? ` — ${url}` : ""}`);
   }
-  attributionParts.push(`Source: ${EXERCEMUS_SOURCE_NOTE}`);
+  attributionParts.push(`Fuente: ${EXERCEMUS_SOURCE_NOTE}`);
   const attribution = attributionParts.join("; ");
 
   return { license, attribution, author, label, url, fallback };

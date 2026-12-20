@@ -197,8 +197,8 @@ test("exact match: name equal + equipment compatible + primary muscle overlap", 
   );
   assert.equal(freeRow.match_confidence, "exact");
   assert.equal(freeRow.license, FREE_IMAGE_LICENSE);
-  assert.match(freeRow.attribution_text, /personal use/i);
-  assert.match(freeRow.attribution_text, /unclear/i);
+  assert.match(freeRow.attribution_text, /solo uso personal/i);
+  assert.match(freeRow.attribution_text, /poco claros/i);
 
   const repdbRows = entry.media.filter((row) => row.source === "repdb");
   assert.deepEqual(
@@ -502,8 +502,8 @@ test("exercemus maps CC-BY-SA author/license and normalizes YouTube to nocookie 
       license:
         "Creative Commons Attribution Share Alike 3 (CC-BY-SA 3) — https://creativecommons.org/licenses/by-sa/3.0/deed.en",
       attribution_text:
-        "Video by wger.de; License: Creative Commons Attribution Share Alike 3 (CC-BY-SA 3) — https://creativecommons.org/licenses/by-sa/3.0/deed.en; " +
-        `Source: exercemus/exercises @ ${EXERCEMUS_COMMIT}`,
+        "Video de wger.de; Licencia: Creative Commons Attribution Share Alike 3 (CC-BY-SA 3) — https://creativecommons.org/licenses/by-sa/3.0/deed.en; " +
+        `Fuente: exercemus/exercises @ ${EXERCEMUS_COMMIT}`,
       match_confidence: "exact",
       position: 0,
     },

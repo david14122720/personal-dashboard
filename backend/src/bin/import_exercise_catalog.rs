@@ -11,15 +11,18 @@
 //! Every row is upserted by `id` with `source = 'free-exercise-db'` and
 //! `user_id = NULL`. Re-running the import never duplicates rows and preserves
 //! the optional Spanish translation columns (`name_es`, `instructions_es`) and
-//! the `active` flag once set. Custom rows (`source = 'custom'`) are never
-//! touched; an id collision with a non-dataset row aborts the transaction.
+//! the `active` flag once set. A bundled Spanish seed at
+//! `backend/data/free-exercise-db/exercises.es.json` fills only NULL
+//! translation columns via `COALESCE`, so explicit owner/RepDB translations
+//! always win. Custom rows (`source = 'custom'`) are never touched; an id
+//! collision with a non-dataset row aborts the transaction.
 //!
 //! Usage:
 //!   DATABASE_URL=postgres://... \
-//!     cargo run --manifest-path backend/Cargo.toml --bin import-exercise-catalog
+//!     cargo run --manifest-path backend/Cargo.toml --bin import_exercise_catalog
 //!   DATABASE_URL=postgres://... scripts/import-exercise-catalog.sh [--data <path>]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
@@ -35,6 +38,29 @@ pub const UPSTREAM_IMAGE_BASE_URL: &str = "https://raw.githubusercontent.com/yuh
 pub const DATASET_LICENSE: &str = "Unlicense";
 
 pub const DEFAULT_DATA_RELATIVE_PATH: &str = "data/free-exercise-db/exercises.json";
+pub const DEFAULT_TRANSLATIONS_RELATIVE_PATH: &str = "data/free-exercise-db/exercises.es.json";
+
+/// Bundled Spanish translation seed file. It is not upstream data; entries are
+/// generated Spanish renderings of the Unlicense exercise names/instructions
+/// and applied only where `name_es`/`instructions_es` are still NULL.
+#[derive(Debug, Deserialize)]
+pub struct RawTranslationsFile {
+    pub translations: HashMap<String, RawTranslation>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RawTranslation {
+    pub name_es: String,
+    #[serde(default)]
+    pub instructions_es: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NormalizedTranslation {
+    pub id: String,
+    pub name_es: String,
+    pub instructions_es: Vec<String>,
+}
 
 /// Raw upstream shape (fields are camelCase in free-exercise-db).
 #[derive(Debug, Clone, Deserialize)]
@@ -116,6 +142,19 @@ ON CONFLICT (id) DO UPDATE SET
     images = EXCLUDED.images,
     updated_at = now()
 WHERE exercise_catalog.source = 'free-exercise-db'
+RETURNING id
+"#;
+
+/// Fill only NULL Spanish translation columns for a dataset row. Existing
+/// owner/RepDB translations always win (`COALESCE`), and neither `active` nor
+/// any other field is touched. Rows not imported as free-exercise-db cannot
+/// match.
+pub const APPLY_TRANSLATION_SQL: &str = r#"
+UPDATE exercise_catalog
+SET name_es = COALESCE(name_es, $2),
+    instructions_es = COALESCE(instructions_es, $3),
+    updated_at = now()
+WHERE id = $1 AND source = 'free-exercise-db'
 RETURNING id
 "#;
 
@@ -268,9 +307,19 @@ fn default_data_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(DEFAULT_DATA_RELATIVE_PATH)
 }
 
-fn parse_args() -> Result<PathBuf, String> {
+fn default_translations_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join(DEFAULT_TRANSLATIONS_RELATIVE_PATH)
+}
+
+struct ImportArgs {
+    data_path: PathBuf,
+    translations_path: PathBuf,
+}
+
+fn parse_args() -> Result<ImportArgs, String> {
     let mut args = std::env::args().skip(1);
     let mut data_path = default_data_path();
+    let mut translations_path = default_translations_path();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--data" => {
@@ -279,22 +328,101 @@ fn parse_args() -> Result<PathBuf, String> {
                     .ok_or_else(|| "--data requires a path argument".to_string())?;
                 data_path = PathBuf::from(value);
             }
+            "--translations" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--translations requires a path argument".to_string())?;
+                translations_path = PathBuf::from(value);
+            }
             "-h" | "--help" => {
-                return Err("usage: import-exercise-catalog [--data <path>]\n\
+                return Err("usage: import_exercise_catalog [--data <path>] [--translations <path>]\n\
                      Requires DATABASE_URL and an applied exercise schema (migration 0025)."
                     .to_string());
             }
             other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
     }
-    Ok(data_path)
+    Ok(ImportArgs {
+        data_path,
+        translations_path,
+    })
+}
+
+/// Validate and normalize the bundled Spanish translation seed. Names must be
+/// non-empty; blank instruction entries are dropped (matching catalog import
+/// normalization); instruction counts are checked against the catalog later.
+pub fn normalize_translations(
+    raw_json: &str,
+) -> Result<HashMap<String, NormalizedTranslation>, String> {
+    let raw: RawTranslationsFile = serde_json::from_str(raw_json)
+        .map_err(|error| format!("invalid translations JSON: {error}"))?;
+    if raw.translations.is_empty() {
+        return Err("translations object must not be empty".to_string());
+    }
+    let mut normalized = HashMap::with_capacity(raw.translations.len());
+    for (raw_id, item) in raw.translations {
+        let id = normalize_id(&raw_id)?;
+        let name_es = normalize_name(&item.name_es);
+        if name_es.is_empty() {
+            return Err(format!("translation {id:?} has an empty name_es"));
+        }
+        let instructions_es = normalize_instructions(&item.instructions_es);
+        if normalized
+            .insert(
+                id.clone(),
+                NormalizedTranslation {
+                    id,
+                    name_es,
+                    instructions_es,
+                },
+            )
+            .is_some()
+        {
+            return Err(format!("duplicate translation id {raw_id:?}"));
+        }
+    }
+    Ok(normalized)
+}
+
+/// Enforce one Spanish name per bundled exercise and step-for-step parity with
+/// the normalized English instructions (including the two exercises whose
+/// upstream instructions are legitimately empty).
+pub fn validate_translations_against_catalog(
+    exercises: &[NormalizedExercise],
+    translations: &HashMap<String, NormalizedTranslation>,
+) -> Result<(), String> {
+    let expected: HashSet<&str> = exercises.iter().map(|exercise| exercise.id.as_str()).collect();
+    for exercise in exercises {
+        let Some(translation) = translations.get(&exercise.id) else {
+            return Err(format!(
+                "missing Spanish translation for exercise {:?}",
+                exercise.id
+            ));
+        };
+        if translation.instructions_es.len() != exercise.instructions.len() {
+            return Err(format!(
+                "translation {:?} has {} instruction steps, expected {}",
+                exercise.id,
+                translation.instructions_es.len(),
+                exercise.instructions.len()
+            ));
+        }
+    }
+    for id in translations.keys() {
+        if !expected.contains(id.as_str()) {
+            return Err(format!("translation id {id:?} is not in the catalog"));
+        }
+    }
+    Ok(())
 }
 
 async fn upsert_catalog(
     pool: &PgPool,
     exercises: &[NormalizedExercise],
-) -> Result<usize, Box<dyn Error>> {
+    translations: &HashMap<String, NormalizedTranslation>,
+) -> Result<(usize, usize), Box<dyn Error>> {
     let mut tx = pool.begin().await?;
+    let mut translated = 0usize;
     for exercise in exercises {
         let returned: Option<String> = sqlx::query_scalar(UPSERT_SQL)
             .bind(&exercise.id)
@@ -318,15 +446,26 @@ async fn upsert_catalog(
             )
             .into());
         }
+        if let Some(translation) = translations.get(&exercise.id) {
+            let applied: Option<String> = sqlx::query_scalar(APPLY_TRANSLATION_SQL)
+                .bind(&exercise.id)
+                .bind(&translation.name_es)
+                .bind(translation.instructions_es.as_slice())
+                .fetch_optional(&mut *tx)
+                .await?;
+            if applied.is_some() {
+                translated += 1;
+            }
+        }
     }
     tx.commit().await?;
-    Ok(exercises.len())
+    Ok((exercises.len(), translated))
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let data_path = match parse_args() {
-        Ok(path) => path,
+    let args = match parse_args() {
+        Ok(args) => args,
         Err(message) => {
             eprintln!("{message}");
             std::process::exit(2);
@@ -337,23 +476,33 @@ async fn main() -> Result<(), Box<dyn Error>> {
         "DATABASE_URL is required (postgres://user:password@host:port/database)".to_string()
     })?;
 
-    let raw_json = std::fs::read_to_string(&data_path)
-        .map_err(|error| format!("cannot read dataset {}: {error}", data_path.display()))?;
+    let raw_json = std::fs::read_to_string(&args.data_path)
+        .map_err(|error| format!("cannot read dataset {}: {error}", args.data_path.display()))?;
     let raw: Vec<RawExercise> = serde_json::from_str(&raw_json)
-        .map_err(|error| format!("invalid dataset JSON {}: {error}", data_path.display()))?;
+        .map_err(|error| format!("invalid dataset JSON {}: {error}", args.data_path.display()))?;
     let normalized = normalize_catalog(&raw)?;
+
+    let translations_json = std::fs::read_to_string(&args.translations_path).map_err(|error| {
+        format!(
+            "cannot read translations {}: {error}",
+            args.translations_path.display()
+        )
+    })?;
+    let translations = normalize_translations(&translations_json)?;
+    validate_translations_against_catalog(&normalized, &translations)?;
 
     let pool = PgPoolOptions::new()
         .max_connections(2)
         .connect(&database_url)
         .await?;
 
-    let imported = upsert_catalog(&pool, &normalized).await?;
+    let (imported, translated) = upsert_catalog(&pool, &normalized, &translations).await?;
     pool.close().await;
 
     println!(
         "Imported {imported} exercises from free-exercise-db @ {UPSTREAM_COMMIT} \
-         ({DATASET_LICENSE}; source={UPSTREAM_REPO_URL})"
+         ({DATASET_LICENSE}; source={UPSTREAM_REPO_URL}); Spanish seed applied for {translated} \
+         (existing owner/RepDB translations preserved)"
     );
     Ok(())
 }
@@ -467,6 +616,60 @@ mod tests {
         assert!(!UPSERT_SQL.contains("instructions_es ="));
         assert!(!UPSERT_SQL.contains("active ="));
         assert!(!UPSERT_SQL.contains("user_id ="));
+    }
+
+    #[test]
+    fn translation_seed_fills_only_null_columns_for_dataset_rows() {
+        assert!(APPLY_TRANSLATION_SQL.contains("name_es = COALESCE(name_es, $2)"));
+        assert!(APPLY_TRANSLATION_SQL.contains("instructions_es = COALESCE(instructions_es, $3)"));
+        assert!(APPLY_TRANSLATION_SQL.contains("WHERE id = $1 AND source = 'free-exercise-db'"));
+        assert!(!APPLY_TRANSLATION_SQL.contains("active"));
+        assert!(!APPLY_TRANSLATION_SQL.contains("user_id"));
+    }
+
+    #[test]
+    fn normalize_translations_rejects_empty_names_and_accepts_empty_steps() {
+        let raw = r#"{
+            "translations": {
+                "  Sample_Exercise  ": {"name_es": "  Ejercicio   de muestra ", "instructions_es": [" Paso uno ", "", "Paso dos"]},
+                "No_Steps": {"name_es": "Sin pasos", "instructions_es": []}
+            }
+        }"#;
+        let normalized = normalize_translations(raw).expect("valid translations");
+        let sample = &normalized["Sample_Exercise"];
+        assert_eq!(sample.name_es, "Ejercicio de muestra");
+        assert_eq!(sample.instructions_es, vec!["Paso uno", "Paso dos"]);
+        assert!(normalized["No_Steps"].instructions_es.is_empty());
+
+        let blank = r#"{"translations":{"X":{"name_es":"   ","instructions_es":["Paso"]}}}"#;
+        let err = normalize_translations(blank).expect_err("blank name must fail");
+        assert!(err.contains("empty name_es"), "got: {err}");
+        let empty = r#"{"translations":{}}"#;
+        assert!(normalize_translations(empty).is_err());
+    }
+
+    #[test]
+    fn vendored_translations_cover_all_887_exercises_step_for_step() {
+        let raw_json = std::fs::read_to_string(default_data_path())
+            .expect("read vendored exercises.json");
+        let raw: Vec<RawExercise> = serde_json::from_str(&raw_json).expect("valid exercises.json");
+        let normalized = normalize_catalog(&raw).expect("catalog normalizes");
+        let translations_json = std::fs::read_to_string(default_translations_path())
+            .expect("read vendored exercises.es.json");
+        let translations = normalize_translations(&translations_json)
+            .expect("vendored translations normalize");
+        assert_eq!(translations.len(), 887, "every pinned exercise needs Spanish");
+        validate_translations_against_catalog(&normalized, &translations)
+            .expect("translations cover exact ids and step counts");
+        for (id, translation) in &translations {
+            assert!(!translation.name_es.trim().is_empty(), "{id} name");
+            assert!(
+                translation.instructions_es.iter().all(|step| !step.trim().is_empty()),
+                "{id} has blank translated step"
+            );
+        }
+        assert!(translations["Jumping_Jacks"].name_es.to_lowercase().contains("tijera"));
+        assert!(!translations["Dynamic_Back_Stretch"].name_es.to_lowercase().contains("stretch"));
     }
 
     #[test]

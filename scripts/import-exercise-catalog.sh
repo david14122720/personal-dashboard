@@ -10,6 +10,8 @@
 # Requires DATABASE_URL and an applied schema (migration 0025_exercise_module.sql).
 # Safe to run repeatedly: rows are upserted by id with source='free-exercise-db';
 # existing name_es / instructions_es / active values and custom rows are preserved.
+# The bundled Spanish seed (exercises.es.json) fills only NULL translation
+# columns via COALESCE, so explicit owner/RepDB translations always win.
 #
 # Usage:
 #   DATABASE_URL=postgres://... scripts/import-exercise-catalog.sh [--data <path>]
