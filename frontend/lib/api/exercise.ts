@@ -121,6 +121,7 @@ export interface ExerciseWorkoutWire {
 }
 
 export interface ExerciseProfileWire {
+  user_id?: string;
   equipment?: string[] | string | null;
   level?: string | null;
   goals?: string[] | string | null;
@@ -128,7 +129,94 @@ export interface ExerciseProfileWire {
   days_per_week?: number | null;
   default_minutes?: number | null;
   notes?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
 }
+
+/** `GET /api/exercise/catalog` row (backend `CatalogExerciseResponse`). */
+export interface ExerciseCatalogWire {
+  id: string;
+  name: string;
+  force?: string | null;
+  level?: string | null;
+  mechanic?: string | null;
+  equipment?: string[] | null;
+  primary_muscles?: string[] | null;
+  secondary_muscles?: string[] | null;
+  instructions?: string[] | null;
+  category?: string | null;
+  images?: string[] | null;
+  source?: string | null;
+  name_es?: string | null;
+  instructions_es?: string[] | null;
+  active?: boolean;
+  user_id?: string | null;
+  home_only?: boolean;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface ExerciseWorkoutListParams {
+  from?: string;
+  to?: string;
+  status?: string;
+  template?: boolean;
+}
+
+export interface ExerciseCatalogQuery {
+  q?: string;
+  muscle?: string;
+  equipment?: string;
+  level?: string;
+  category?: string;
+  home_only?: boolean;
+  limit?: number;
+}
+
+/** Full-replace body of `PUT /api/exercise/profile` (S9/backend semantics). */
+export interface UpdateProfileBody {
+  equipment: string[];
+  level: string | null;
+  goals: string | null;
+  limitations: string | null;
+  days_per_week: number | null;
+  default_minutes: number | null;
+  notes: string | null;
+}
+
+/** Manual routine item (backend `WorkoutItemInput`). */
+export interface CreateWorkoutItemBody {
+  position?: number;
+  phase?: ExercisePhase | string;
+  exercise_id?: string;
+  custom_name?: string;
+  sets?: number;
+  reps?: number;
+  duration_seconds?: number;
+  rest_seconds?: number;
+  target_weight?: number | string;
+  notes?: string;
+}
+
+/** `POST /api/exercise/workouts` body (backend `CreateWorkoutRequest`). */
+export interface CreateWorkoutBody {
+  date: string;
+  title: string;
+  focus?: string;
+  planned_minutes?: number;
+  estimated_minutes?: number;
+  equipment?: string[];
+  source?: "agent" | "manual" | "template";
+  coach_notes?: string;
+  user_notes?: string;
+  items?: CreateWorkoutItemBody[];
+  replace?: boolean;
+}
+
+/** Create/update response: the workout plus non-blocking server warnings. */
+export type ExerciseWorkoutCreateResponse = ExerciseWorkoutWire & {
+  warnings?: string[] | null;
+};
 
 export interface ExerciseAdherenceWire {
   week_percent?: number | string | null;
@@ -177,7 +265,59 @@ export interface SessionSetLogBody {
 
 export const EXERCISE_CONTEXT_QUERY = "days_back=14&days_ahead=3";
 export const EXERCISE_CONTEXT_KEY = `exercise/context?${EXERCISE_CONTEXT_QUERY}`;
+export const EXERCISE_PROFILE_KEY = "exercise/profile";
 export const EXERCISE_KEYS_PREFIX = "exercise/";
+/** Catalog page size used by the Biblioteca surface (backend max is 200). */
+export const EXERCISE_CATALOG_LIMIT = 100;
+
+function appendQueryValue(
+  params: URLSearchParams,
+  key: string,
+  value: string | number | boolean | undefined | null,
+): void {
+  if (value === undefined || value === null) return;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return;
+    params.set(key, trimmed);
+    return;
+  }
+  params.set(key, String(value));
+}
+
+/** Deterministic query string for `GET /api/exercise/workouts`. */
+export function exerciseWorkoutListQuery(
+  params: ExerciseWorkoutListParams,
+): string {
+  const search = new URLSearchParams();
+  appendQueryValue(search, "from", params.from);
+  appendQueryValue(search, "to", params.to);
+  appendQueryValue(search, "status", params.status);
+  if (params.template) search.set("template", "true");
+  return search.toString();
+}
+
+export function exerciseWorkoutsKey(params: ExerciseWorkoutListParams): string {
+  return `exercise/workouts?${exerciseWorkoutListQuery(params)}`;
+}
+
+/** Deterministic query string for `GET /api/exercise/catalog`. Empty filters
+ * are omitted; `limit` is always bounded by the caller/default. */
+export function exerciseCatalogQuery(filters: ExerciseCatalogQuery): string {
+  const search = new URLSearchParams();
+  appendQueryValue(search, "q", filters.q);
+  appendQueryValue(search, "muscle", filters.muscle);
+  appendQueryValue(search, "equipment", filters.equipment);
+  appendQueryValue(search, "level", filters.level);
+  appendQueryValue(search, "category", filters.category);
+  if (filters.home_only) search.set("home_only", "true");
+  appendQueryValue(search, "limit", filters.limit ?? EXERCISE_CATALOG_LIMIT);
+  return search.toString();
+}
+
+export function exerciseCatalogKey(filters: ExerciseCatalogQuery): string {
+  return `exercise/catalog?${exerciseCatalogQuery(filters)}`;
+}
 
 /** True for every SWR cache key owned by the exercise module. */
 export function isExerciseKey(key: unknown): key is string {
@@ -233,4 +373,50 @@ export function finishSession(
     `/exercise/sessions/${encodeURIComponent(sessionId)}/finish`,
     body,
   );
+}
+
+/** `GET /api/exercise/profile`; resolves to `null` while the user has not
+ * saved a profile yet (backend returns JSON `null`). */
+export function useExerciseProfile() {
+  return useSWR<ExerciseProfileWire | null>(
+    EXERCISE_PROFILE_KEY,
+    () => apiGet<ExerciseProfileWire | null>("/exercise/profile"),
+    config,
+  );
+}
+
+/** `PUT /api/exercise/profile` — full replace (omitted data clears fields). */
+export function updateExerciseProfile(
+  body: UpdateProfileBody,
+): Promise<ExerciseProfileWire> {
+  return apiPut<ExerciseProfileWire>("/exercise/profile", body);
+}
+
+/** `GET /api/exercise/workouts?from=&to=` (pass `null` to hold the read). */
+export function useExerciseWorkouts(params: ExerciseWorkoutListParams | null) {
+  const query = params ? exerciseWorkoutListQuery(params) : "";
+  const key = params ? `exercise/workouts?${query}` : null;
+  return useSWR<ExerciseWorkoutWire[]>(
+    key,
+    () => apiGet<ExerciseWorkoutWire[]>(`/exercise/workouts?${query}`),
+    config,
+  );
+}
+
+/** `GET /api/exercise/catalog` with the backend filter query contract. */
+export function useExerciseCatalog(filters: ExerciseCatalogQuery | null) {
+  const query = filters ? exerciseCatalogQuery(filters) : "";
+  const key = filters ? `exercise/catalog?${query}` : null;
+  return useSWR<ExerciseCatalogWire[]>(
+    key,
+    () => apiGet<ExerciseCatalogWire[]>(`/exercise/catalog?${query}`),
+    config,
+  );
+}
+
+/** `POST /api/exercise/workouts` (manual routine creation, S9). */
+export function createExerciseWorkout(
+  body: CreateWorkoutBody,
+): Promise<ExerciseWorkoutCreateResponse> {
+  return apiPost<ExerciseWorkoutCreateResponse>("/exercise/workouts", body);
 }

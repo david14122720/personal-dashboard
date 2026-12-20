@@ -22,6 +22,10 @@ vi.mock("next/link", () => ({
   ),
 }));
 
+vi.mock("next/navigation", () => ({
+  usePathname: () => "/dashboard/ejercicio/",
+}));
+
 import ExerciseScreen from "./ExerciseScreen";
 
 const TODAY_ID = "w-today";
@@ -298,6 +302,26 @@ describe("ExerciseScreen rendered context", () => {
 
     expect(screen.getByRole("heading", { level: 1, name: "Ejercicio" })).toBeInTheDocument();
     expect(screen.getByText("Modo sesión · 20 listos")).toBeInTheDocument();
+
+    // Module sub-navigation: all six destinations, Hoy current.
+    const subnav = screen.getByRole("navigation", { name: "Secciones de Ejercicio" });
+    const subLinks = within(subnav).getAllByRole("link");
+    expect(subLinks.map((link) => link.textContent?.trim())).toEqual([
+      "Hoy",
+      "Semana",
+      "Historial",
+      "Biblioteca",
+      "Progreso",
+      "Perfil",
+    ]);
+    expect(within(subnav).getByRole("link", { name: "Hoy" })).toHaveAttribute("href", "/dashboard/ejercicio/");
+    expect(within(subnav).getByRole("link", { name: "Hoy" })).toHaveAttribute("aria-current", "page");
+    expect(within(subnav).getByRole("link", { name: "Semana" })).toHaveAttribute("href", "/dashboard/ejercicio/semana/");
+    expect(within(subnav).getByRole("link", { name: "Historial" })).toHaveAttribute("href", "/dashboard/ejercicio/historial/");
+    expect(within(subnav).getByRole("link", { name: "Biblioteca" })).toHaveAttribute("href", "/dashboard/ejercicio/biblioteca/");
+    expect(within(subnav).getByRole("link", { name: "Progreso" })).toHaveAttribute("href", "/dashboard/ejercicio/progreso/");
+    expect(within(subnav).getByRole("link", { name: "Perfil" })).toHaveAttribute("href", "/dashboard/ejercicio/perfil/");
+    expect(within(subnav).getByRole("link", { name: "Semana" })).not.toHaveAttribute("aria-current");
     expect(screen.getAllByText("Hoy · sábado 19 de diciembre")).toHaveLength(2);
 
     // Unconfirmed past alert.

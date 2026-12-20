@@ -43,6 +43,7 @@ import {
   ProfileCard,
   SessionRulesCard,
 } from "./ExerciseSideCards";
+import ExerciseSubNav from "./ExerciseSubNav";
 import RoutinePlan from "./RoutinePlan";
 import SessionFocusStage, { setLogKey } from "./SessionFocusStage";
 import UpcomingDays from "./UpcomingDays";
@@ -52,6 +53,15 @@ const CHIP =
   "inline-flex items-center gap-1.5 rounded-md border border-hair bg-panel px-2.5 py-1 text-xs leading-4 text-instrument-dim";
 const CHIP_SIGNAL =
   "inline-flex items-center gap-1.5 rounded-md border border-signal/30 bg-signal/10 px-2.5 py-1 text-xs leading-4 text-signal-soft";
+
+function ExerciseFrame({ children }: { children: React.ReactNode }) {
+  return (
+    <div className="mx-auto w-full max-w-[1600px]">
+      <ExerciseSubNav />
+      {children}
+    </div>
+  );
+}
 
 function ExerciseSkeleton() {
   return (
@@ -170,10 +180,34 @@ export default function ExerciseScreen() {
   const [finishedToday, setFinishedToday] = useState(false);
   const [skippedToday, setSkippedToday] = useState(false);
 
-  if (!today) return <ExerciseSkeleton />;
-  if (error && !data) return <ExerciseError onRetry={() => void refetch()} />;
-  if (isLoading && !data) return <ExerciseSkeleton />;
-  if (!data) return <ExerciseError onRetry={() => void refetch()} />;
+  if (!today) {
+    return (
+      <ExerciseFrame>
+        <ExerciseSkeleton />
+      </ExerciseFrame>
+    );
+  }
+  if (error && !data) {
+    return (
+      <ExerciseFrame>
+        <ExerciseError onRetry={() => void refetch()} />
+      </ExerciseFrame>
+    );
+  }
+  if (isLoading && !data) {
+    return (
+      <ExerciseFrame>
+        <ExerciseSkeleton />
+      </ExerciseFrame>
+    );
+  }
+  if (!data) {
+    return (
+      <ExerciseFrame>
+        <ExerciseError onRetry={() => void refetch()} />
+      </ExerciseFrame>
+    );
+  }
 
   const plannedWorkouts = Array.isArray(data.planned_workouts) ? data.planned_workouts : [];
   const todayWorkout =
@@ -348,7 +382,7 @@ export default function ExerciseScreen() {
   }
 
   return (
-    <div className="mx-auto w-full max-w-[1600px]">
+    <ExerciseFrame>
       <header className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div className="min-w-0">
           <p className={`${MONO_LABEL} text-[10px] leading-3 text-signal-soft`}>
@@ -564,6 +598,6 @@ export default function ExerciseScreen() {
       </div>
 
       <UpcomingDays plannedWorkouts={plannedWorkouts} today={today} />
-    </div>
+    </ExerciseFrame>
   );
 }
