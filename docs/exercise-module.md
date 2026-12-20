@@ -31,10 +31,11 @@ Biblioteca dataset credit, T5), the T9 parity closure (`bee0933`) and the
 body/media extension (T10 backend `2239338`, T11 enrichment `d400669`, T12 MCP
 `9f95762`, T13 body UI `f73ff26`, T14 media UI `f620f87`) are present in this
 checkout: migration `0027`, body calculations/measurements/media/CSP, the
-pinned RepDB + exercemus enrichment pipeline with Spanish instructions, 7 new
+pinned RepDB + exercemus enrichment pipeline, the committed 887-entry Spanish
+catalog seed, 7 new
 MCP tools (41 total) and 7 new verbatim coach rules (19 total), Perfil Cuerpo +
-weight modal, Progreso body KPIs/chart/history, `<ExerciseMedia>` cascade and
-the Créditos section. Phase 5 documentation is this document plus the three
+weight modal, Progreso body KPIs/chart/history, the responsive
+`<ExerciseMedia>` cascade and the Créditos section. Phase 5 documentation is this document plus the three
 companion docs listed above. See [Known limits and gaps](#known-limits-and-gaps).
 
 ## Architecture
@@ -141,17 +142,19 @@ Biblioteca, Progreso and Perfil.
 
 | Route | Screen | Current state in this checkout |
 | --- | --- | --- |
-| `/dashboard/ejercicio/` | **Hoy** (includes Session focus stage) | **Implemented.** Loads `GET /api/exercise/context` (today + upcoming 3 days, per-item `has_media`, `unconfirmed_past`, adherence, hints, profile summary, additive `body` block). Header has a quick **Registrar peso** button opening `WeightLogModal` (create mode, `PUT /api/exercise/measurements`). Shows the «¿La hiciste?» banner for past unconfirmed routines with **Terminada**/**Omitida**, today's routine card (title, focus, duration, equipment, Coach/Manual badge, `coach_notes`), **Empezar**, **Sesión terminada**, **Terminar con feedback**, **Omitir**, the Session focus stage (current exercise shown with the `<ExerciseMedia>` cascade and Spanish/English instructions fetched from `GET /api/exercise/catalog/{id}`, set checklist/toggle, previous/next, planned-minutes timer ring, phase split, work/rest timer, set logging), the routine plan by phase, adherence/profile/rules side cards, tomorrow + day-after cards, and an empty state suggesting asking Hermes with a link to manual creation in Biblioteca. Finishing or quick-completing snapshots the latest weight into the session `weight_kg`.
+| `/dashboard/ejercicio/` | **Hoy** (includes Session focus stage) | **Implemented.** Loads `GET /api/exercise/context` (today + upcoming 3 days, per-item `has_media`, `unconfirmed_past`, adherence, hints, profile summary, additive `body` block). Header has a quick **Registrar peso** button opening `WeightLogModal` (create mode, `PUT /api/exercise/measurements`). Shows the «¿La hiciste?» banner for past unconfirmed routines with **Terminada**/**Omitida**, today's routine card (title, focus, duration, equipment, Coach/Manual badge, `coach_notes`), **Empezar**, **Sesión terminada**, **Terminar con feedback**, **Omitir**, the Session focus stage (current exercise shown with the `<ExerciseMedia>` cascade—bounded and centered above the details—and Spanish-first instructions fetched from `GET /api/exercise/catalog/{id}`, with English fallback only when Spanish is missing; set checklist/toggle, previous/next, planned-minutes timer ring, phase split, work/rest timer, set logging), the routine plan by phase, adherence/profile/rules side cards, tomorrow + day-after cards, and an empty state suggesting asking Hermes with a link to manual creation in Biblioteca. Finishing or quick-completing snapshots the latest weight into the session `weight_kg`.
 | `/dashboard/ejercicio/semana/` | **Semana** | **Implemented.** Upcoming days (today through `today+7`) and previous Monday–Sunday week, with date blocks, status badges, Coach/Manual badges, focus, planned/estimated minutes, equipment, loading/error/empty states, links to Hoy/Biblioteca, and a status filter (`planned`/`in_progress`/`done`/`skipped`). Each routine offers **Gestionar**: detail modal fetched via `GET /api/exercise/workouts/{id}` (`workout_get`) with items grouped by phase, `coach_notes`/`user_notes`, equipment and note summary, a status control (`PATCH /workouts/{id}/status`; planned/in_progress accepted, done/skipped surface backend guidance), **Guardar como plantilla** (`save_as_template`), duplicate-to-date input (`workout_duplicate`) and explicit delete confirmation (`workout_delete`). **Editar rutina** (`RoutineEditModal`) saves metadata via `PATCH /workouts/{id}` (date, title, focus, planned/estimated minutes, equipment, `coach_notes`, `user_notes`, surfacing warnings) and manages items: add via catalog exercise or `custom_name` (`workout_add_item`), update phase/prescription/notes (`workout_update_item`), remove (`workout_remove_item`) and reorder up/down (`workout_reorder_items`), reloading via `workout_get`. **Plantillas** opens `TemplatesModal` to list templates (`GET /templates`) and create a dated routine from one (`POST /templates/{id}/create`). |
 | `/dashboard/ejercicio/historial/` | **Historial** | **Implemented.** Finished sessions newest-first from `session_list` with card detail (started/ended/duration, RPE, energy, discomfort, notes, `quick_complete` and `completed_by` badges, snapshot set logs grouped by exercise with muscles/reps/duration/weight/notes). **Ver detalle** fetches a fresh session via `GET /api/exercise/sessions/{id}` (`session_get`) into `SessionDetailModal`; opening the edit modal also fetches a fresh session via `session_get` before saving feedback/per-set corrections (`session_update`). Server-side filters by exercise (`history_by_exercise`) and muscle (`history_by_muscle`) with active chips/clear; explicit delete with confirmation (`session_delete`). There is no date-range filter in Historial. |
-| `/dashboard/ejercicio/biblioteca/` | **Biblioteca** | **Implemented.** Search and filter catalog (text, muscle, equipment, level, category, `home_only`, `include_inactive`), active filter chips/clear, results count, cards with `<ExerciseMedia>` cascade (small; legacy `ExerciseThumbnail` only when `media` is undefined) and custom/inactive badges, detail modal (Spanish/English names and instructions, primary/secondary muscles, force/mechanic, equipment, badges, `<ExerciseMedia>` medium, visible media list with per-row source/license/attribution, manual media add form and remove controls for caller-owned rows; curated global rows are preserved and not removable), and manual routine builder with items, reps-or-duration validation, and 409 date-replace confirmation (`source="manual"`). Catalog management: **Nuevo ejercicio** opens the custom-exercise form (`POST /api/exercise/catalog` with name, ES/EN names and instructions, force/level/mechanic, equipment, muscles, category, image URLs, active); **Editar** opens the same form (`PATCH /api/exercise/catalog/{id}` — full edit for custom rows, only `name_es`/`instructions_es`/`active` for dataset rows, restricted to the instance owner); the detail modal toggles active/inactive and deletes custom exercises with confirmation (`DELETE /api/exercise/catalog/{id}`, custom only). The footer renders the visible dataset credit (source, images remote-only/personal-use note, upstream link) plus a **Ver créditos completos** link to the Perfil Créditos section.
+| `/dashboard/ejercicio/biblioteca/` | **Biblioteca** | **Implemented.** Search and filter catalog (text, muscle, equipment, level, category, `home_only`, `include_inactive`), active filter chips/clear, results count, cards with `<ExerciseMedia>` cascade (small; legacy `ExerciseThumbnail` only when `media` is undefined) and custom/inactive badges, detail modal (Spanish-first names and instructions with English fallback only when missing/custom, primary/secondary muscles, force/mechanic, equipment, badges, `<ExerciseMedia>` medium, visible media list with per-row source/license/attribution, manual media add form and remove controls for caller-owned rows; curated global rows are preserved and not removable), and manual routine builder with items, reps-or-duration validation, and 409 date-replace confirmation (`source="manual"`). Catalog management: **Nuevo ejercicio** opens the custom-exercise form (`POST /api/exercise/catalog` with name, ES/EN names and instructions, force/level/mechanic, equipment, muscles, category, image URLs, active); **Editar** opens the same form (`PATCH /api/exercise/catalog/{id}` — full edit for custom rows, only `name_es`/`instructions_es`/`active` for dataset rows, restricted to the instance owner); the detail modal toggles active/inactive and deletes custom exercises with confirmation (`DELETE /api/exercise/catalog/{id}`, custom only). The footer renders the visible dataset credit (source, images remote-only/personal-use note, upstream link) plus a **Ver créditos completos** link to the Perfil Créditos section.
 | `/dashboard/ejercicio/progreso/` | **Progreso** | **Implemented.** Training range selector (7/14/30/90 days) with KPIs (current/best streak, sessions and minutes this week, adherence 7/30 days, distinct exercises 30 days), charts for weekly minutes, muscle volume (7/30/range window), per-exercise progression (selector + `history_by_exercise` comparison with latest/previous sessions and best set), RPE/energy over time, discomforts and actual-vs-planned duration, balance by muscle group and movement pattern, hints, and variety (top repeated/stale). All figures come from the shared metrics service via `stats_get`. **Cuerpo section** (independent fixed `GET /api/exercise/body?range=90d`, not tied to the training range selector): **Registrar peso** button, note «El IMC no distingue músculo de grasa y las calorías son estimaciones», missing-fields card listing exactly the fields required to calculate, KPI tiles **Peso** (with 30-day change), **IMC** (with sober category badge only for adults with birth date, or `bmi_note` for minors/missing birth date), **TMB** (with `estimación`/`manual` label) and **Gasto total**; `BodyWeightChart` with measured weight, backend 7-day moving average and optional target line; editable/deletable measurement history table (edit opens `WeightLogModal` `PATCH`, delete asks confirmation then `DELETE`); body hints. The `stats` payload also carries the additive `body` block.
 | `/dashboard/ejercicio/perfil/` | **Perfil** | **Implemented.** Equipment chips (11 tokens; no-equipment exercises need no chip), level, goals, limitations, days/week (1–7), default minutes (1–600), notes for the coach, **Cuerpo** fieldset (height cm, birth date, sex for formula, activity level, target weight kg, optional manual BMR override), **Registrar peso** button opening `WeightLogModal`, completeness hint based on height + current measurement + birth date + (sex for formula OR manual BMR), full-replace save via `PUT /api/exercise/profile`, and the **Créditos** section (`ExerciseCredits`) listing sources, licenses, attribution requirements and upstream links. The optional S10 habit toggle is intentionally absent (out of scope).
 
 **Session mode** is not a separate route: it is the Session focus stage on Hoy
 (preview before start and active session). It includes the current exercise
-displayed through the `<ExerciseMedia>` cascade (large) with Spanish/English
-instructions fetched when the item references a catalog exercise, set
+displayed through the `<ExerciseMedia>` cascade (large, stacked and centered
+above the exercise details in a bounded `max-w-sm` slot) with Spanish-first
+instructions fetched when the item references a catalog exercise (English
+fallback only when Spanish is missing), set
 checklist/toggle, previous/next exercise, next-up hint, phase timing,
 planned-minutes timer ring, a work/rest timer (work counts down timed exercises
 or counts up rep-based sets; rest counts down; it never marks a set or finishes
@@ -174,7 +177,19 @@ The optional feedback modal collects RPE, energy, discomfort and notes.
   `LibraryScreen` cards (small), and `ExerciseDetailModal` (medium); legacy
   `ExerciseThumbnail` is only a fallback when `media` is undefined. Visible
   attribution/source/license caption renders for medium/large surfaces and
-  screen-reader-only for small cards.
+  screen-reader-only for small cards; free-exercise-db and exercemus rows show
+  the Spanish credit/license strings, while RepDB keeps the verbatim English
+  attribution `Exercise data by RepDB (repdb.co)`.
+- **Responsive layout**: `SessionFocusStage` stacks and centers the media
+  (`mx-auto w-full max-w-sm`) above the exercise details in a
+  `flex min-w-0 flex-col` layout (no side-by-side `sm:flex-row`), and
+  `<ExerciseMedia>` uses bounded figures (`min-w-0 max-w-full`), bounded media
+  heights with `object-contain` for images/videos (visible and undistorted),
+  and captions with `min-w-0 break-words [overflow-wrap:anywhere]`. Biblioteca
+  cards use `min-w-0` text containers. Titles and instructions wrap as normal
+  words with no one-character-per-line collapse and no horizontal overflow on
+  mobile (390 px), tablet (768 px) or desktop; cascade controls, reduced
+  motion, attributions and fallbacks are unchanged.
 - **Credits**: Perfil renders `ExerciseCredits`; Biblioteca footer links to it.
 - **Body UI**: `WeightLogModal` is shared by Hoy, Progreso and Perfil (create
   mode PUT with Bogotá default date; edit mode PATCH with explicit `null`
@@ -522,6 +537,14 @@ routines appear in `unconfirmed_past` until the user confirms done or skip.
 - **License**: **The Unlicense** (public domain) for the data, vendored at
   [`backend/data/free-exercise-db/LICENSE`](../backend/data/free-exercise-db/LICENSE);
   data adapted from [wrkout/exercises.json](https://github.com/wrkout/exercises.json).
+- **Bundled Spanish seed**:
+  [`backend/data/free-exercise-db/exercises.es.json`](../backend/data/free-exercise-db/exercises.es.json)
+  (committed, not part of the pinned upstream commit) contains Spanish es-AR
+  `name_es` and step-for-step `instructions_es` for all **887** exercises. It
+  is a generated Spanish rendering of the Unlicense data (LLM-assisted,
+  schema/step-parity validated, **not upstream official**; no forbidden
+  sources); `Iron_Cross` and `Side_Jackknife` have 0 steps matching the 0
+  English steps (no invented steps).
 - **Real upstream values** (inspected at the pinned commit): 12 equipment
   tokens (`bands`, `barbell`, `body only`, `cable`, `dumbbell`, `e-z curl bar`,
   `exercise ball`, `foam roll`, `kettlebells`, `machine`, `medicine ball`,
@@ -549,17 +572,26 @@ routines appear in `unconfirmed_past` until the user confirms done or skip.
     `240f80216db18050f19d9cd8402ca126476d2b96`): start/peak WebP 512 px
     illustration URLs, Spanish names/instructions and MET. License **RepDB
     Free Tier License v1.0**; required visible attribution
-    `Exercise data by RepDB (repdb.co)`; no dataset redistribution and no AI
-    derivation/training use (see `exercise-credits.md`).
+    `Exercise data by RepDB (repdb.co)` (stays verbatim English, legal
+    requirement); no dataset redistribution and no AI derivation/training use
+    (see `exercise-credits.md`).
   - **exercemus/exercises** (`minified` branch `minified-exercises.json`,
     commit `8286156245c1ad0536e17e74e04d89036ab83876`): embeddable YouTube
     videos normalized to `youtube-nocookie.com/embed/<id>`, with per-exercise
     license/author/attribution metadata (MIT repo fallback plus per-exercise
-    licenses, including CC BY-SA / wger attribution).
+    licenses, including CC BY-SA / wger attribution). Visible strings are
+    Spanish:
+    `Video de <author>; Licencia: <label>[ — <url>]; Fuente: exercemus/exercises @ 8286156245c1ad0536e17e74e04d89036ab83876`;
+    without per-exercise metadata the fallback license is
+    `MIT (exercemus/exercises) + términos de la fuente original` with Spanish
+    fallback attribution `Sin metadatos de licencia por ejercicio; aplica la licencia MIT de exercemus/exercises y los términos de la fuente original`
+    plus the same `Fuente:` note.
   - **free-exercise-db** images (existing pinned commit) become global
     `exercise_media` image rows with `exact` confidence, source
-    `free-exercise-db`, the personal-use/no-redistribution license note and
-    attribution.
+    `free-exercise-db`, and the Spanish visible constants
+    `license = "Unlicense (datos); licencia de imágenes poco clara — solo uso personal, no redistribuir"`
+    and
+    `attribution_text = "Imágenes de yuhonas/free-exercise-db @ d050df22ecb2f202e73363c6d0059d8a478de055; derechos de imagen del upstream poco claros — solo uso personal, sin redistribución"`.
 - **Conservative matching** (`scripts/enrich-exercise-media.mjs`): names are
   normalized (NFKD → strip accents → lowercase → symbols to spaces → collapse
   whitespace) and compared together with equipment compatibility (synonyms and
@@ -576,18 +608,27 @@ routines appear in `unconfirmed_past` until the user confirms done or skip.
   rows (`user_id IS NULL`) using the 0027 unique guard
   `(exercise_id, user_id, type, url)` with `NULLS NOT DISTINCT`, preserves
   manual rows and `active` flags, rejects non-https/disallowed hosts/invalid
-  types or confidence and forbidden source markers, and fills Spanish
-  `name_es`/`instructions_es` with `COALESCE` only for matched dataset rows so
-  existing owner translations are never overwritten. It prints the DB coverage
+  types or confidence and forbidden source markers. It fills RepDB
+  `name_es`/`instructions_es` with `COALESCE` only for matched dataset rows,
+  preserving existing owner/seed translations; the catalog importer's bundled
+  seed likewise fills only `NULL` translations for all 887 rows via `COALESCE`,
+  so existing owner/RepDB values win when the catalog import runs after them
+  (RepDB enrichment also never overwrites existing seed/owner translations).
+  It prints the DB coverage
   summary at the end (total, with image/gif/video/youtube/any, without any,
   home-eligible coverage, global rows by source/confidence, missing home
   examples).
-- **Spanish descriptions (S3)**: the UI already prefers `name_es` /
-  `instructions_es` and falls back to English; RepDB matching fills Spanish
-  for exact/high matches only. Verified example: `Jumping_Jacks` (no
+- **Spanish descriptions (S3)**: the UI prefers `name_es` /
+  `instructions_es` and falls back to English only when Spanish is missing
+  (for example a custom exercise without Spanish). A fresh catalog import
+  validates and applies the bundled Spanish seed for all 887 dataset exercises,
+  filling only `NULL` translations via `COALESCE` so existing owner/RepDB
+  translations win. RepDB matching still fills Spanish for exact/high matches
+  only (also `COALESCE`). Verified RepDB-only example: `Jumping_Jacks` (no
   free-exercise-db images) matched RepDB as `high` with
   `name_es='Saltos de Tijera'`, 5 Spanish instruction steps and 2 RepDB WebP
-  media rows (start/peak).
+  media rows (start/peak); this was the historical pre-seed behavior and fresh
+  imports now get Spanish for every dataset entry from the seed.
 - **Observed coverage** (verification on an ephemeral Postgres 15 database
   with 27 migrations + 887 catalog rows, two idempotent runs with identical
   results): **1,957 global media rows** = 1,746 free-exercise-db + 197 RepDB +
@@ -595,8 +636,12 @@ routines appear in `unconfirmed_past` until the user confirms done or skip.
   dataset exercises: **876 with image**, **876 with any media**, 14 with
   YouTube, and **11 without any media** (home-eligible 328 total / 327 with
   media; missing home example: `Shadow Boxing`). `Jumping_Jacks` received the
-  RepDB media and Spanish text above. These numbers are observations from that
-  run and may change if pinned upstream data changes.
+  RepDB media; in that historical RepDB-only run its Spanish text came from the
+  RepDB match above. Production history: before the bundled seed only 101/887
+  rows (the RepDB matches) had Spanish translations. With the seed, fresh
+  catalog imports populate Spanish for all 887 while `COALESCE` preserves
+  existing owner/RepDB values. These numbers are observations from that run and
+  may change if pinned upstream data changes.
 
 ### Import commands
 
@@ -609,10 +654,19 @@ DATABASE_URL=postgres://... scripts/import-exercise-media.sh
 ```
 
 `import-exercise-catalog.sh` runs `backend/src/bin/import_exercise_catalog.rs`
-with the vendored JSON (override with `--data <path>`). It is **idempotent**:
-it upserts by `id` with `source='free-exercise-db'` and `user_id=NULL`;
-re-running updates dataset fields without duplicating rows and preserves
-existing `name_es`, `instructions_es`, `active`, and all `custom` rows. An id
+with the vendored JSON (the binary also accepts `--data <path>` and
+`--translations <path>`, the latter defaulting to
+`backend/data/free-exercise-db/exercises.es.json`; the wrapper currently passes
+the vendored JSON and uses the default seed). Before writing, the importer
+validates the seed: all 887 catalog IDs present with non-empty `name_es`, no
+unknown/duplicate IDs, and exact step parity with the normalized English
+instructions (0 steps allowed only where English has 0, i.e. `Iron_Cross` and
+`Side_Jackknife`). It is **idempotent**: it upserts by `id` with
+`source='free-exercise-db'` and `user_id=NULL`; re-running updates dataset
+fields without duplicating rows and preserves existing `name_es`,
+`instructions_es`, `active`, and all `custom` rows. A fresh import gives all
+887 dataset rows Spanish names/instructions; Spanish fields are filled only
+when `NULL` via `COALESCE`, so prior owner/RepDB translations win. An id
 collision with a non-dataset row fails the transaction instead of overwriting
 it. Running it repeatedly yields 887 dataset rows, not duplicates.
 
@@ -621,8 +675,9 @@ the pinned RepDB and exercemus JSON at runtime, or using `--repdb-data` /
 `--exercemus-data` for offline testing) and pipes the JSON plan into
 `import_exercise_media`, which upserts global media/translations and prints
 the coverage report. It is idempotent across repeated runs, preserves manual
-media rows and existing translations/active flags, and supports `--data
-<plan.json>` to import an existing plan offline.
+media rows and existing translations/active flags (`COALESCE` keeps seed,
+owner or RepDB translations), and supports `--data <plan.json>` to import an
+existing plan offline.
 
 ### Migration apply note
 
@@ -748,6 +803,13 @@ DATABASE_URL=postgres://... scripts/import-exercise-media.sh
   `weight_kg` snapshot is stored/exposed by the API (and included in
   `get_context`/session responses) but is not separately rendered as a body
   weight field in the Historial detail modal.
+- **Bundled Spanish seed is generated, not upstream official:**
+  `backend/data/free-exercise-db/exercises.es.json` is an LLM-assisted Spanish
+  rendering of the Unlicense names/instructions, schema- and step-parity
+  validated for all 887 IDs; `Iron_Cross` and `Side_Jackknife` intentionally
+  have 0 steps matching the English dataset. The owner can override any row
+  via `name_es`/`instructions_es` and re-imports preserve those values via
+  `COALESCE`.
 - **Shared catalog translations are owner-only** (`JD-B-001`): only the
   instance owner (earliest-created account) may edit
   `name_es`/`instructions_es`/`active` on `free-exercise-db` rows; other

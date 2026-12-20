@@ -60,23 +60,46 @@ The catalog SHALL be based on `yuhonas/free-exercise-db` pinned to commit
 under The Unlicense, adapted from `wrkout/exercises.json`. The import script
 SHALL be idempotent (upsert by `id`, `source='free-exercise-db'`,
 `user_id=NULL`), preserving existing `name_es`, `instructions_es`, `active` and
-custom rows. "Home-only" SHALL be calculated at query time from the profile's
+custom rows. The catalog import SHALL bundle and validate the committed Spanish
+seed `backend/data/free-exercise-db/exercises.es.json` (path overridable with
+`--translations <path>`): Spanish es-AR `name_es` and step-for-step
+`instructions_es` for all **887** exercises, non-empty names, no unknown or
+duplicate IDs, and exact instruction-step parity against the normalized
+English instructions (blank English steps trimmed; 0 steps allowed only where
+English has 0, i.e. `Iron_Cross` and `Side_Jackknife`; never invented). The
+seed is a generated Spanish rendering of the Unlicense data (LLM-assisted,
+schema/step-parity validated, **not upstream official**; no forbidden sources).
+Seeding SHALL fill only `NULL` `name_es`/`instructions_es` via `COALESCE`, so
+existing owner/RepDB translations win and re-imports remain idempotent. The UI
+SHALL prefer Spanish `name_es`/`instructions_es` and fall back to English only
+when Spanish is missing (for example custom exercises or rows without a
+translation). "Home-only" SHALL be calculated at query time from the profile's
 available equipment (including no-equipment exercises) and MUST NOT be a static
-field. English source data SHALL support optional `name_es` and
-`instructions_es`; the UI SHALL show Spanish when present, otherwise English.
-Per-user custom exercises (`source='custom'`) SHALL be supported. Dataset
+field. Per-user custom exercises (`source='custom'`) SHALL be supported. Dataset
 images SHALL NOT be copied or relicensed; only pinned remote URLs may be stored,
 the UI MUST work without images, and dataset credits MUST be documented and
 shown visibly in the module (source attribution, remote-only/personal-use
 images notice and upstream link, plus a link to the full Créditos section).
 
+#### Scenario: Bundled Spanish seed validates all 887 entries with exact step parity
+
+- GIVEN the pinned 887-exercise English catalog and the bundled Spanish seed
+- WHEN `import_exercise_catalog` validates the seed before writing
+- THEN every one of the 887 IDs has a non-empty `name_es` and an
+  `instructions_es` step count equal to the normalized English instructions;
+  `Iron_Cross` and `Side_Jackknife` have 0 steps because English has 0
+- AND unknown/duplicate IDs, empty names or mismatched step counts abort the
+  import before any catalog row is written
+
 #### Scenario: Repeat import does not duplicate or overwrite translations
 
-- GIVEN the 887-exercise dataset is imported, then a row has `name_es` set and a
-  custom exercise exists
+- GIVEN the 887-exercise dataset with bundled Spanish seed is imported, then a
+  row has `name_es`/`instructions_es` set to an owner/RepDB value and a custom
+  exercise exists
 - WHEN `DATABASE_URL=... scripts/import-exercise-catalog.sh` runs again
 - THEN the catalog still contains 887 dataset rows with no duplicates, the
-  translation and active flag remain, and the custom row is untouched
+  existing translation, seed-filled rows and active flag remain, and the custom
+  row is untouched
 
 #### Scenario: Home-only follows the profile
 
@@ -88,11 +111,11 @@ images notice and upstream link, plus a link to the full Créditos section).
 
 #### Scenario: Spanish fallback and missing images
 
-- GIVEN a catalog exercise without `name_es`/`instructions_es` and with no
-  media or a failing remote media URL
+- GIVEN a custom exercise or catalog row without `name_es`/`instructions_es`
+  and with no media or a failing remote media URL
 - WHEN the Biblioteca renders it
-- THEN the English name/instructions are shown and the media cascade falls back
-  to the placeholder + YouTube search link without breaking the layout
+- THEN the English name/instructions are shown as fallback and the media cascade
+  falls back to the placeholder + YouTube search link without breaking the layout
 
 #### Scenario: Credits are present
 
@@ -103,6 +126,10 @@ images notice and upstream link, plus a link to the full Créditos section).
   `yuhonas/free-exercise-db` (Unlicense, adapted from `wrkout/exercises.json`)
   and state that images are remote third-party URLs with unclear rights, not
   relicensed here, personal use only / no redistribution
+- AND the documentation records the committed 887-entry Spanish seed as a
+  generated, schema/step-parity validated Spanish rendering of the Unlicense
+  data (LLM-assisted, not upstream official, no forbidden sources) that fills
+  only `NULL` translations via `COALESCE`
 
 #### Scenario: Biblioteca shows the visible dataset credit
 
@@ -573,18 +600,26 @@ Allowed sources SHALL be limited to:
 - **free-exercise-db** (pinned commit
   `d050df22ecb2f202e73363c6d0059d8a478de055`): remote pose images, personal use
   only, upstream image rights unclear, no redistribution, never vendored/copied.
+  Its media rows SHALL store the Spanish visible constants
+  `license = "Unlicense (datos); licencia de imágenes poco clara — solo uso personal, no redistribuir"`
+  and
+  `attribution_text = "Imágenes de yuhonas/free-exercise-db @ d050df22ecb2f202e73363c6d0059d8a478de055; derechos de imagen del upstream poco claros — solo uso personal, sin redistribución"`.
 - **exercemus/exercises** (`minified` branch `minified-exercises.json`, pinned
   commit `8286156245c1ad0536e17e74e04d89036ab83876`): embeddable YouTube video
   URLs plus per-exercise license/author metadata from wger.de/exercises.json and
   exercises.json; MIT repository plus per-exercise licenses including **CC
   BY-SA**, requiring attribution and wger author credit; fallback `MIT
-  (exercemus/exercises) + upstream source terms` when no per-exercise license
-  metadata exists.
+  (exercemus/exercises) + términos de la fuente original` when no per-exercise
+  license metadata exists. Visible attribution SHALL be Spanish:
+  `Video de <author>; Licencia: <label>[ — <url>]; Fuente: exercemus/exercises @ 8286156245c1ad0536e17e74e04d89036ab83876`
+  (author segment omitted when absent), or without per-exercise metadata
+  `Sin metadatos de licencia por ejercicio; aplica la licencia MIT de exercemus/exercises y los términos de la fuente original; Fuente: exercemus/exercises @ 8286156245c1ad0536e17e74e04d89036ab83876`.
 - **RepDB free tier** (`sergei-argutin/exercise-dataset`, pinned commit
   `240f80216db18050f19d9cd8402ca126476d2b96`): 512 px WebP start/peak
   illustrations, Spanish names/instructions and MET. Read `LICENSE-DATA.md` and
   `ATTRIBUTION.md`: **RepDB Free Tier License v1.0**, free inside apps with
-  required visible attribution **"Exercise data by RepDB (repdb.co)"**, no
+  required visible attribution **"Exercise data by RepDB (repdb.co)"** (verbatim
+  English, legal requirement), no
   dataset redistribution and no AI derivation/training use; store remote URLs and
   matched translations only, never vendor the dataset.
 - **Manual URLs** added by the owner via UI/MCP: YouTube, images, GIFs or videos
@@ -605,9 +640,19 @@ The enrichment script SHALL be idempotent and print a coverage report; the
 importer SHALL transactionally upsert global media rows with `license`,
 `source`, `attribution_text`, `match_confidence` (using the unique guard),
 preserve manual rows and `active` flags, fill `name_es`/`instructions_es` with
-`COALESCE` only for matched dataset rows (never overwriting existing owner
-translations), and print DB coverage (`DATABASE_URL=... scripts/import-exercise-media.sh`).
-The UI SHALL prefer Spanish names/instructions and fall back to English.
+`COALESCE` only for matched dataset rows (never overwriting existing owner or
+seed translations), and print DB coverage
+(`DATABASE_URL=... scripts/import-exercise-media.sh`).
+The catalog import SHALL bundle and validate the committed Spanish seed for all
+887 entries (non-empty es-AR `name_es`, exact step parity with normalized
+English instructions, 0 steps allowed only where English has 0, no
+unknown/duplicate IDs, no forbidden sources) and fill only `NULL`
+`name_es`/`instructions_es` via `COALESCE`, so a fresh import supplies Spanish
+for every dataset exercise while existing owner/RepDB translations win and
+RepDB enrichment remains additive for exact/high matches. The UI SHALL prefer
+Spanish names/instructions and fall back to English only when Spanish is
+missing (for example custom exercises). Spanish SHALL NOT be documented or
+implemented as coming only from RepDB matches.
 
 Observed verification numbers for this checkout (not a guarantee if upstream
 pinned data changes): 1,957 global media rows (1,746 free-exercise-db, 197
@@ -617,11 +662,14 @@ without any media (home-eligible 328 total / 327 with media; missing home
 example `Shadow Boxing`); conservative matching leaves 14/24 usable exercemus
 videos unmatched; `Jumping_Jacks` matched RepDB as `high` with
 `name_es = "Saltos de Tijera"`, 5 Spanish instruction steps and 2 RepDB WebP
-media rows.
+media rows (historical pre-seed RepDB-only run: before the bundled seed only
+101/887 rows, the RepDB matches, had Spanish; fresh catalog imports now
+populate all 887 while `COALESCE` preserves existing owner/RepDB values).
 
 #### Scenario: Jumping Jacks gets Spanish text and RepDB media
 
 - GIVEN `Jumping_Jacks` with no free-exercise-db images and null Spanish fields
+  (pre-seed RepDB-only case)
 - WHEN the pinned enrichment/import runs
 - THEN it receives `name_es='Saltos de Tijera'`, 5 Spanish instruction steps
   and 2 RepDB start/peak media rows with the required attribution
@@ -630,11 +678,11 @@ media rows.
 #### Scenario: Idempotent enrichment with coverage report
 
 - GIVEN a catalog with 887 rows, migrations through 0027 and existing manual
-  media/owner translations
+  media plus owner or seed translations
 - WHEN `DATABASE_URL=... scripts/import-exercise-media.sh` runs twice
 - THEN the second run produces no duplicate global rows, manual rows/active
-  flags/owner translations are preserved, and a coverage report is printed
-  showing counts with image/gif/video/YouTube/any and without any media
+  flags/owner or seed translations are preserved, and a coverage report is
+  printed showing counts with image/gif/video/YouTube/any and without any media
 
 #### Scenario: Conservative matching skips ambiguity
 
@@ -669,7 +717,16 @@ The detail modal SHALL also allow adding a manual URL (with optional type) and
 removing caller-owned manual rows with UI↔MCP parity, client host validation and
 server error surfacing; curated global rows SHALL NOT be removable. Per-media
 attribution/source/license SHALL be shown next to the active medium (visible on
-medium/large, screen-reader-only on small cards).
+medium/large, screen-reader-only on small cards). Media layout SHALL be
+responsive and bounded at mobile (390 px), tablet (768 px) and desktop widths:
+the figure SHALL use `min-w-0 max-w-full` with bounded media heights and
+`object-contain` for images/videos (visible and undistorted), captions SHALL
+wrap with `min-w-0 break-words [overflow-wrap:anywhere]`, Session focus SHALL
+stack and center the media in a `max-w-sm` slot above the exercise details
+(`flex min-w-0 flex-col`, no side-by-side `sm:flex-row`), and Biblioteca cards
+SHALL keep `min-w-0` text containers so titles/instructions never collapse to
+one character per line and no horizontal overflow occurs. Cascade controls,
+reduced motion, attributions and fallback behaviors SHALL remain intact.
 
 #### Scenario: Two images alternate with pause
 
@@ -707,20 +764,43 @@ medium/large, screen-reader-only on small cards).
 - THEN UI calls `PUT`/`DELETE` catalog media endpoints matching MCP semantics,
   curated rows remain, invalid hosts are rejected, and the visible list updates
 
+#### Scenario: Responsive media layout at mobile, tablet and desktop
+
+- GIVEN an exercise with media and a long title/instructions
+- WHEN Session focus or a Biblioteca card renders at 390 px, 768 px and
+  desktop widths
+- THEN the figure is bounded (`min-w-0 max-w-full`), media is bounded and uses
+  `object-contain`, captions wrap as normal words (`break-words`,
+  `overflow-wrap:anywhere`), titles/instructions do not collapse to one
+  character per line, and no horizontal overflow occurs while cascade controls,
+  reduced motion, attributions and fallbacks remain intact
+
 ### Requirement: Credits, Attribution and In-App Créditos
 
 `docs/exercise-credits.md` SHALL document each source and its terms:
 free-exercise-db (Unlicense data adapted from wrkout, images with unclear
-rights, personal use only / no redistribution), RepDB free tier (RepDB Free Tier
-License v1.0, required visible attribution `Exercise data by RepDB
+rights, personal use only / no redistribution, committed Spanish seed as a
+generated LLM-assisted schema/step-parity validated rendering of the Unlicense
+data, not upstream official, no forbidden sources), RepDB free tier (RepDB Free
+Tier License v1.0, required visible attribution `Exercise data by RepDB
 (repdb.co)`, no dataset redistribution and no AI derivation/training terms),
 exercemus/exercises (MIT repository plus per-exercise licenses including CC
 BY-SA, author/wger attribution), manual media (own/free license, URL only), and
-the list of forbidden sources not used. The UI SHALL include a **Créditos**
-section in Perfil listing each source with license, attribution and links, show
-attribution visibly next to displayed media (or sr-only for small cards), and
-link to it from the Biblioteca credit footer; the RepDB attribution text SHALL
-be shown verbatim wherever RepDB media requires it.
+the list of forbidden sources not used. Visible media credit/license strings
+for free-exercise-db and exercemus SHALL be Spanish: free-exercise-db
+`license = "Unlicense (datos); licencia de imágenes poco clara — solo uso personal, no redistribuir"`
+and
+`attribution_text = "Imágenes de yuhonas/free-exercise-db @ d050df22ecb2f202e73363c6d0059d8a478de055; derechos de imagen del upstream poco claros — solo uso personal, sin redistribución"`;
+exercemus
+`Video de <author>; Licencia: <label>[ — <url>]; Fuente: exercemus/exercises @ 8286156245c1ad0536e17e74e04d89036ab83876`
+and without per-exercise metadata `MIT (exercemus/exercises) + términos de la
+fuente original` plus the Spanish fallback attribution (no obsolete English
+constants as current behavior). RepDB attribution SHALL stay verbatim English
+`Exercise data by RepDB (repdb.co)` wherever required. The UI SHALL include a
+**Créditos** section in Perfil listing each source with license, attribution
+and links, show attribution visibly next to displayed media (or sr-only for
+small cards), and link to it from the Biblioteca credit footer; the RepDB
+attribution text SHALL be shown verbatim wherever RepDB media requires it.
 
 #### Scenario: Perfil renders the Créditos section
 
@@ -737,6 +817,16 @@ be shown verbatim wherever RepDB media requires it.
 - THEN the attribution/source/license caption is visible next to the media; on
   small cards it remains in accessible text; the Biblioteca footer links to
   Perfil **Créditos**
+
+#### Scenario: Visible media credits are Spanish and RepDB stays verbatim
+
+- GIVEN free-exercise-db, exercemus and RepDB media rows
+- WHEN `<ExerciseMedia>` renders captions and `ExerciseCredits` renders
+- THEN free-exercise-db and exercemus license/attribution text is the Spanish
+  constants above (including the Spanish fallback license/attribution for
+  exercemus), no obsolete English credit example is presented as current
+  behavior, and the RepDB attribution is exactly
+  `Exercise data by RepDB (repdb.co)`
 
 #### Scenario: Forbidden sources are documented and unused
 
@@ -874,8 +964,9 @@ rules plus operating instructions.
 The UI SHALL expose an «Ejercicio» entry with Spanish screens: **Hoy**
 (`/dashboard/ejercicio/`) with today's routine, quick **Registrar peso** button
 opening `WeightLogModal`, start/finish/skip (one-tap and optional feedback),
-session mode (current exercise `<ExerciseMedia>` cascade + instructions fetched
-when available, set toggle, previous/next, work/rest timer that never
+session mode (current exercise `<ExerciseMedia>` cascade with bounded responsive
+layout + Spanish-first instructions with English fallback only when missing,
+set toggle, previous/next, work/rest timer that never
 auto-completes) and upcoming days; **Semana**
 (`/dashboard/ejercicio/semana/`) with upcoming days, the previous week, a status
 filter (planned/in_progress/done/skipped), routine detail fetched via
@@ -993,8 +1084,17 @@ endpoints + URL allowlist/normalization/no-fetch rule, CSP fix, data model
 `weight_kg`), provenance and credits, enrichment pipeline (pinned RepDB
 `240f8021…` + exercemus `8286156…` fetched at runtime, conservative exact/high
 matching, coverage numbers observed 876/887 with media and 1,957 media rows,
-Jumping Jacks → Saltos de Tijera), import commands
-(`DATABASE_URL=... scripts/import-exercise-media.sh`), manual migration note,
+Jumping Jacks → Saltos de Tijera), bundled Spanish seed
+(`exercises.es.json`, 887 entries, es-AR names and step-for-step instructions,
+`Iron_Cross`/`Side_Jackknife` 0 steps matching English, generated LLM-assisted
+rendering of Unlicense data, schema/step-parity validated, not upstream
+official, committed, no forbidden sources), `import_exercise_catalog`
+`--translations <path>` defaulting to the seed and `COALESCE` preservation of
+owner/RepDB translations, Spanish visible credits/licenses with the verbatim
+English RepDB attribution, responsive media layout (bounded media,
+`object-contain`, stacked/centered Session focus, wrapping captions), import
+commands (`DATABASE_URL=... scripts/import-exercise-catalog.sh`,
+`DATABASE_URL=... scripts/import-exercise-media.sh`), manual migration note,
 verification commands, exclusions and known limits (CSP fixed; remaining 11
 no-media exercises incl Shadow Boxing, conservative 14/24 exercemus match,
 runtime remote availability, free-exercise-db image rights, older informational
@@ -1023,8 +1123,11 @@ inventing actions.
 - GIVEN a reader of `docs/exercise-module.md`
 - WHEN they follow its links
 - THEN they find the coach rules, credits/license, provenance, parity matrix,
-  import commands (catalog + media enrichment), migration note, CSP diagnosis/fix
-  and verification commands in the repository, and all relative links resolve
+  bundled Spanish seed (`--translations`, 887 entries, COALESCE preservation),
+  Spanish visible credits with verbatim RepDB attribution, responsive media
+  layout notes, import commands (catalog + media enrichment), migration note,
+  CSP diagnosis/fix and verification commands in the repository, and all
+  relative links resolve
 
 #### Scenario: Documentation counts and rule text match the code
 
@@ -1034,7 +1137,9 @@ inventing actions.
 - THEN the 19 coach rules match `mcp-dashboard/src/exercise-guide.ts` verbatim,
   all 41 tool names are present in the module README and matrix, the counts
   match the code (41 tools and 19 rules, not older figures), and no stale claim
-  that the CSP omits the remote media hosts remains
+  that the CSP omits the remote media hosts, that Spanish comes only from RepDB
+  matches, that English fallback is the default for seeded dataset rows, or that
+  obsolete English credit/license constants are current behavior remains
 
 ### Requirement: Out of Scope and Non-Destructive Boundaries
 
