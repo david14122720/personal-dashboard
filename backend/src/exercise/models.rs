@@ -88,10 +88,10 @@ pub struct CreateExerciseRequest {
     pub active: Option<bool>,
 }
 
-/// Catalog PATCH body. Dataset rows only accept `name_es`, `instructions_es`
-/// and `active`; custom rows accept every field below. Strings/enums use
-/// double-option semantics: absent keeps, explicit `null` (or blank string)
-/// clears a nullable column.
+/// Catalog PATCH body. Dataset (`free-exercise-db`) rows are shared: only the
+/// instance owner may edit `name_es`, `instructions_es` and `active`; custom
+/// rows accept every field below. Strings/enums use double-option semantics:
+/// absent keeps, explicit `null` (or blank string) clears a nullable column.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PatchExerciseRequest {

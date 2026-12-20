@@ -10,6 +10,8 @@ pub enum AppError {
     Csrf,
     #[error("validation error")]
     Validation(String),
+    #[error("forbidden")]
+    Forbidden(String),
     #[error("not found")]
     NotFound,
     #[error("conflict")]
@@ -28,6 +30,7 @@ impl AppError {
             Self::Auth => (StatusCode::UNAUTHORIZED, "UNAUTHORIZED"),
             Self::Csrf => (StatusCode::FORBIDDEN, "CSRF_FORBIDDEN"),
             Self::Validation(_) => (StatusCode::UNPROCESSABLE_ENTITY, "VALIDATION_ERROR"),
+            Self::Forbidden(_) => (StatusCode::FORBIDDEN, "FORBIDDEN"),
             Self::NotFound => (StatusCode::NOT_FOUND, "NOT_FOUND"),
             Self::Conflict(_) => (StatusCode::CONFLICT, "CONFLICT"),
             Self::RateLimited(_) => (StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED"),
@@ -38,7 +41,7 @@ impl AppError {
 
     fn message(&self) -> String {
         match self {
-            Self::Validation(msg) | Self::Conflict(msg) => msg.clone(),
+            Self::Validation(msg) | Self::Conflict(msg) | Self::Forbidden(msg) => msg.clone(),
             Self::Auth => "Invalid credentials".to_string(),
             Self::Csrf => "Cross-origin request rejected".to_string(),
             Self::NotFound => "Not found".to_string(),
@@ -88,6 +91,15 @@ mod tests {
     fn validation_maps_to_422() {
         let resp = AppError::Validation("bad".into()).into_response();
         assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[test]
+    fn forbidden_maps_to_403_with_its_code_and_message() {
+        let err = AppError::Forbidden("solo el dueño puede editar".into());
+        let (status, code) = err.status_and_code();
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(code, "FORBIDDEN");
+        assert_eq!(err.message(), "solo el dueño puede editar");
     }
 
     #[test]

@@ -330,8 +330,7 @@ async fn catalog_home_only_is_query_time_and_custom_lifecycle() {
     assert_eq!(patched["name_es"], "Press con mancuerna");
     assert_eq!(patched["equipment"], json!(["dumbbell", "band"]));
 
-    // Dataset safety: insert a throwaway global row, verify translations/active
-    // only and that DELETE is refused, then remove the row directly.
+    // Dataset safety: a global dataset row cannot be deleted via the API.
     let dataset_id = format!("test_dataset_{}", Uuid::new_v4());
     sqlx::query(
         "INSERT INTO exercise_catalog (id, name, equipment, primary_muscles, source, user_id) VALUES ($1,'Dataset Row','{}','{chest}','free-exercise-db',NULL)",
@@ -340,24 +339,15 @@ async fn catalog_home_only_is_query_time_and_custom_lifecycle() {
     .execute(&app.pool)
     .await
     .expect("seed dataset row");
-    let (status, err) = app
-        .patch(
-            &format!("/exercise/catalog/{dataset_id}"),
-            json!({"name": "Changed"}),
-        )
-        .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
-    let (status, patched) = app
-        .patch(
-            &format!("/exercise/catalog/{dataset_id}"),
-            json!({"name_es": "Fila base", "instructions_es": ["Hazlo"]}),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{patched}");
-    assert_eq!(patched["name_es"], "Fila base");
-    assert_eq!(patched["source"], "free-exercise-db");
     let (status, err) = app.delete(&format!("/exercise/catalog/{dataset_id}")).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM exercise_catalog WHERE id=$1)")
+            .bind(&dataset_id)
+            .fetch_one(&app.pool)
+            .await
+            .expect("probe dataset row");
+    assert!(exists, "refused DELETE must leave the shared row intact");
 
     // Foreign custom rows are invisible (404).
     let other = setup().await.expect("second test app");
@@ -377,6 +367,132 @@ async fn catalog_home_only_is_query_time_and_custom_lifecycle() {
         .expect("cleanup dataset row");
     other.cleanup().await;
     app.cleanup().await;
+}
+
+#[tokio::test]
+async fn dataset_catalog_rows_owner_patch_only() {
+    let Some(owner) = setup().await else {
+        eprintln!("SKIP dataset_catalog_rows_owner_patch_only: no DATABASE_URL");
+        return;
+    };
+    sqlx::query("UPDATE users SET created_at = '1970-01-01T00:00:00Z'::timestamptz WHERE id=$1")
+        .bind(owner.user_id)
+        .execute(&owner.pool)
+        .await
+        .expect("pin owner as earliest user");
+    let dataset_id = format!("test_dataset_owner_{}", Uuid::new_v4());
+    sqlx::query(
+        "INSERT INTO exercise_catalog (id, name, equipment, primary_muscles, source, user_id) VALUES ($1,'Dataset Row','{}','{chest}','free-exercise-db',NULL)",
+    )
+    .bind(&dataset_id)
+    .execute(&owner.pool)
+    .await
+    .expect("seed dataset row");
+
+    // Owner: translations and active toggle persist; absent fields are kept.
+    let (status, patched) = owner
+        .patch(
+            &format!("/exercise/catalog/{dataset_id}"),
+            json!({"name_es": "Fila base"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    assert_eq!(patched["name_es"], "Fila base");
+    assert_eq!(patched["source"], "free-exercise-db");
+
+    let (status, patched) = owner
+        .patch(
+            &format!("/exercise/catalog/{dataset_id}"),
+            json!({"instructions_es": ["Hazlo", "Respira"]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    assert_eq!(patched["name_es"], "Fila base");
+    assert_eq!(patched["instructions_es"], json!(["Hazlo", "Respira"]));
+
+    let (status, patched) = owner
+        .patch(
+            &format!("/exercise/catalog/{dataset_id}"),
+            json!({"active": false}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    assert_eq!(patched["active"], false);
+
+    let row: (Option<String>, Option<Vec<String>>, bool) =
+        sqlx::query_as("SELECT name_es, instructions_es, active FROM exercise_catalog WHERE id=$1")
+            .bind(&dataset_id)
+            .fetch_one(&owner.pool)
+            .await
+            .expect("read dataset row");
+    assert_eq!(row.0.as_deref(), Some("Fila base"));
+    assert_eq!(
+        row.1,
+        Some(vec!["Hazlo".to_string(), "Respira".to_string()])
+    );
+    assert!(!row.2);
+
+    // Owner: explicit null clears nullable translations; empty/forbidden patch rejected.
+    let (status, patched) = owner
+        .patch(
+            &format!("/exercise/catalog/{dataset_id}"),
+            json!({"name_es": null, "instructions_es": null, "active": true}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    assert!(patched["name_es"].is_null());
+    assert!(patched["instructions_es"].is_null());
+    assert_eq!(patched["active"], true);
+
+    let (status, err) = owner
+        .patch(
+            &format!("/exercise/catalog/{dataset_id}"),
+            json!({"name": "Changed"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+    assert_eq!(err["error"]["code"], "VALIDATION_ERROR");
+    let (status, err) = owner
+        .patch(&format!("/exercise/catalog/{dataset_id}"), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+
+    // Non-owner (a newer account) gets 403 on every dataset PATCH vector.
+    let non_owner = setup().await.expect("second test app");
+    assert_ne!(non_owner.user_id, owner.user_id);
+    for payload in [
+        json!({"name_es": "Hack"}),
+        json!({"instructions_es": ["Hack"]}),
+        json!({"active": false}),
+        json!({"name_es": "Hack", "instructions_es": ["Hack"], "active": false}),
+        json!({"name": "Changed"}),
+    ] {
+        let (status, err) = non_owner
+            .patch(&format!("/exercise/catalog/{dataset_id}"), payload.clone())
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{err}");
+        assert_eq!(err["error"]["code"], "FORBIDDEN");
+        assert!(err["error"]["message"].as_str().unwrap().contains("dueño"));
+    }
+    let row: (Option<String>, Option<Vec<String>>, bool) =
+        sqlx::query_as("SELECT name_es, instructions_es, active FROM exercise_catalog WHERE id=$1")
+            .bind(&dataset_id)
+            .fetch_one(&owner.pool)
+            .await
+            .expect("read dataset row");
+    assert_eq!(
+        row,
+        (None, None, true),
+        "non-owner PATCH must not mutate the shared row"
+    );
+
+    sqlx::query("DELETE FROM exercise_catalog WHERE id=$1")
+        .bind(&dataset_id)
+        .execute(&owner.pool)
+        .await
+        .expect("cleanup dataset row");
+    non_owner.cleanup().await;
+    owner.cleanup().await;
 }
 
 #[tokio::test]

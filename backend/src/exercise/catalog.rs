@@ -12,18 +12,20 @@
 //! profile instantly reclassifies exercises (empty equipment is always a subset
 //! and therefore always home-eligible).
 //!
-//! Dataset rows (`source='free-exercise-db'`) only allow translating
-//! `name_es` / `instructions_es` and toggling `active`; editing the upstream
-//! English data is refused with a 422 pointing to custom exercises. Custom rows
-//! are fully editable. Deleting a custom exercise is refused for dataset rows;
-//! before deletion any referencing `workout_items` get `custom_name` backfilled
-//! from the catalog name in the same transaction so the item CHECK
-//! (`exercise_id OR custom_name`) stays valid. `set_logs` snapshots survive via
-//! `ON DELETE SET NULL`.
+//! Dataset rows (`source='free-exercise-db'`) are shared global data: only the
+//! instance owner (earliest-created user account) may translate `name_es` /
+//! `instructions_es` or toggle `active`; other authenticated users receive a
+//! 403. Editing the upstream English data is refused with a 422 pointing to
+//! custom exercises, and dataset rows can never be deleted. Custom rows are
+//! fully editable and user-scoped. Before deleting a custom exercise any
+//! referencing `workout_items` get `custom_name` backfilled from the catalog
+//! name in the same transaction so the item CHECK (`exercise_id OR custom_name`)
+//! stays valid. `set_logs` snapshots survive via `ON DELETE SET NULL`.
 
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::auth::helper::is_instance_owner;
 use crate::error::AppError;
 use crate::exercise::models::{
     CatalogExerciseResponse, CatalogQuery, CatalogRow, CreateExerciseRequest,
@@ -153,6 +155,11 @@ pub async fn patch_catalog_exercise(
         .ok_or(AppError::NotFound)?;
 
     if current.source == "free-exercise-db" {
+        if !is_instance_owner(pool, user_id).await? {
+            return Err(AppError::Forbidden(
+                "solo el dueño de la instancia puede editar las traducciones o el estado de los ejercicios del catálogo base; crea un ejercicio personalizado para personalizarlo".into(),
+            ));
+        }
         let forbidden = body.name.is_some()
             || body.force.is_some()
             || body.level.is_some()
@@ -330,7 +337,7 @@ pub async fn delete_custom_exercise(
     };
     if source != "custom" {
         return Err(AppError::Validation(
-            "solo se pueden eliminar ejercicios personalizados (source='custom'); los ejercicios del catálogo base se pueden desactivar con active=false".into(),
+            "los ejercicios del catálogo base (free-exercise-db) son compartidos y no se pueden eliminar; solo se pueden eliminar ejercicios personalizados (source='custom')".into(),
         ));
     }
     if owner != Some(user_id) {

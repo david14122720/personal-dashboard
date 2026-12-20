@@ -44,6 +44,21 @@ pub async fn require_session_user_id(
     middleware::resolve_session_token_user_id(pool, &token).await
 }
 
+/// Instance owner lookup: the earliest-created user account, with `id` as the
+/// deterministic tie-break when two rows share `created_at`.
+const INSTANCE_OWNER_SQL: &str = "SELECT id FROM users ORDER BY created_at ASC, id ASC LIMIT 1";
+
+/// Whether `user_id` is the instance owner (earliest-created account). Shared
+/// global catalog writes are gated on this; database failures map to
+/// `AppError::Internal` so they fail closed.
+pub async fn is_instance_owner(pool: &PgPool, user_id: Uuid) -> Result<bool, AppError> {
+    let owner: Option<Uuid> = sqlx::query_scalar(INSTANCE_OWNER_SQL)
+        .fetch_optional(pool)
+        .await
+        .map_err(|_| AppError::Internal)?;
+    Ok(owner == Some(user_id))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -78,6 +93,11 @@ mod tests {
     fn assert_unauthorized(err: AppError) {
         let resp = err.into_response();
         assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn instance_owner_sql_orders_by_created_at_then_id_and_limits_one() {
+        assert!(INSTANCE_OWNER_SQL.contains("ORDER BY created_at ASC, id ASC LIMIT 1"));
     }
 
     #[tokio::test]
