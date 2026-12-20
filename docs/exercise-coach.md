@@ -1,7 +1,9 @@
 # Exercise Coach Guide
 
-Agent-facing guide for the Exercise module (`odd/tasks/exercise-module.md`, S7).
-The 12 rules below are copied verbatim from the single source of truth in
+Agent-facing guide for the Exercise module (`odd/tasks/exercise-module.md`, S7;
+extended by `odd/tasks/exercise-body-media.md`, S1/S2).
+The 19 rules below (12 base + 6 body + 1 media) are copied verbatim from the
+single source of truth in
 [`mcp-dashboard/src/exercise-guide.ts`](../mcp-dashboard/src/exercise-guide.ts)
 and are published unchanged over MCP as:
 
@@ -13,7 +15,7 @@ and are published unchanged over MCP as:
 Do not paraphrase the Spanish rules when updating the MCP guide, this document,
 or the published resource/prompt.
 
-## Guía del coach (verbatim, S7)
+## Guía del coach (verbatim, S7 + body/media extension)
 
 ```markdown
 # Guía del coach de ejercicio
@@ -32,13 +34,25 @@ Reglas para planificar, ajustar y cerrar rutinas con las tools de ejercicio:
 10. Dejar en coach_notes una explicación breve de por qué armó la rutina así.
 11. Marcar una sesión como terminada solo si yo se lo pido.
 12. Sin consejos médicos: ante dolor, sugerir descansar o consultar a un profesional.
+
+## Reglas de cuerpo y medios
+
+1. Usar el bloque body para calibrar intensidad, impacto y descansos.
+2. El IMC es una referencia, no un diagnóstico, y no distingue músculo de grasa.
+3. Con bajo peso u obesidad, preferir ejercicios de bajo impacto y progresión conservadora.
+4. No recetar dietas ni déficits calóricos; solo informar TMB y TDEE como datos.
+5. Si faltan datos, preguntármelos por chat y guardarlos.
+6. Pedirme el peso si llevo más de 14 días sin registrarlo, sin insistir.
+7. Preferir ejercicios que tengan ayuda visual cuando haya alternativas equivalentes; si usa uno sin media, puede intentar adjuntar un video con set_exercise_media.
 ```
 
 ## Operating instructions for agents
 
-These instructions explain how to apply the 12 rules with the MCP tools. All
+These instructions explain how to apply the 19 rules with the MCP tools. All
 tools require the request's `Authorization: Bearer <token>` header, and every
-call is scoped to the token's user.
+call is scoped to the token's user. Body data is sensitive and user-scoped:
+never log it, never send it to external services, and never prescribe diets or
+calorie deficits.
 
 ### 1. Start with context every time
 
@@ -49,25 +63,44 @@ respectively).
 Read and reconcile all of these fields before acting:
 
 - `profile`, `profile_complete`, `today` (Bogotá calendar date)
-- `planned_workouts` (today through `days_ahead`) and `unconfirmed_past`
-- `recent_sessions` with snapshot `set_logs`, RPE, energy, discomfort, notes,
-  and `quick_complete`
+- `planned_workouts` (today through `days_ahead`) and `unconfirmed_past`,
+  each item carrying `has_media` (whether the caller can see at least one
+  media row for the exercise)
+- `recent_sessions` with snapshot `set_logs` (including the session
+  `weight_kg` snapshot), RPE, energy, discomfort, notes, and `quick_complete`
 - `last_done_by_exercise`, `muscle_status`, `adherence`, `hints`
+- `body` (shared body summary: height, age, current weight, BMI + category,
+  BMR/TDEE with labels, trend, `missing_fields` and signal-only body hints)
 - `user_notes` (the user's feedback for the coach)
+
+Call `get_body` when you need the body summary plus the measurement history
+for a range (`range=Nd`, default `90d`, `1..365`) and `list_measurements`
+for explicit `from`/`to` bounds.
 
 ### 2. Complete an incomplete profile before planning
 
-If `profile_complete=false`, ask the user in chat for at least **equipment**
-(what they have available), **level** (`beginner` | `intermediate` |
-`expert`), and **limitations/injuries**. Ask for goals, days per week, default
-minutes, and coach notes only when useful.
+If `profile_complete=false`, ask the user in chat for the missing fields and
+save them. `profile_complete` now requires **height_cm**, a **current weight**
+measurement, **birth_date**, and (**sex_for_formula** OR
+**bmr_override_kcal**). Equipment, level, limitations, goals, days per week and
+default minutes remain useful planning fields; when there are no limitations,
+save the literal `"Ninguna"`.
 
 Save the result with `update_profile`. It is a full-replace `PUT`: call
 `get_profile` first (it returns `null` when unset), merge the new values into
-the existing profile, and send the complete object. `limitations` must be
-non-blank for `profile_complete` to become true; if there are no limitations,
-save the literal `"Ninguna"`. Use `get_profile` any time you need the current
-profile without the rest of context.
+the existing profile, and send the complete object (the body fields are
+`height_cm`, `birth_date`, `sex_for_formula` (`male`/`female`, used ONLY by the
+BMR formula), `activity_level`, `target_weight_kg`, `bmr_override_kcal`; send
+`null` to clear optional values). Record weights with `log_weight` (upserts by
+date, defaults to today in America/Bogotá, and sends `source="agent"`). Use
+`list_measurements`, `update_measurement` and `delete_measurement` to manage
+the history. If `missing_fields` is non-empty, ask for those exact fields
+instead of inventing values; a stored `bmr_override_kcal` wins over the
+Mifflin-St Jeor formula and is labeled `"manual"` while calculated values are
+labeled `"estimación"`. Never prescribe diets or calorie deficits; report BMR
+and TDEE only as data. If the last weight is more than 14 days old, ask the
+user to record it without insisting. Never log body data in console output or
+send it to external services.
 
 ### 3. Resolve unconfirmed past routines before planning ahead
 
@@ -91,6 +124,12 @@ Do not plan the next days as if the question were already answered.
 - Use `search_catalog` (with `home_only` when the profile's equipment matters)
   or `list_templates` / `create_from_template` to choose exercises and reuse
   plans.
+- Prefer exercises with `has_media=true` / visual aid when there are
+  equivalent alternatives. If a chosen exercise has no media, you may attach a
+  video or image URL with `set_exercise_media` (https only on the allowed
+  hosts; YouTube URLs are normalized to privacy-enhanced embeds); remove a
+  caller-owned row with `remove_exercise_media`. Curated global media cannot be
+  deleted and the server never downloads URLs.
 - Use `hints` as signals only; they do not replace the user's instructions or
   your own reading of the context.
 
@@ -142,20 +181,35 @@ when reading it back. Correct a finished session with `session_update` (feedback
 and mutable set values; immutable snapshots never change). Delete a session
 only with explicit user instruction via `session_delete`.
 
-### 9. Safety and medical boundaries
+### 9. Safety, body data and medical boundaries
 
 Respect `limitations` strictly when choosing exercises, intensity, and volume.
-Do not give medical advice. If the user reports pain, injury, dizziness, or
-other symptoms, suggest resting and consulting a qualified professional; do
-not diagnose or prescribe. Lower intensity when RPE is high, energy is low, or
-discomfort is reported (and note `hints` such as recent RPE ≥ 8 or discomfort).
+Use the `body` block to calibrate intensity, impact and rests. Treat BMI as a
+reference, not a diagnosis; it does not distinguish muscle from fat. With
+underweight or obesity BMI categories (when the adult category is available),
+prefer low-impact exercises and conservative progression and suggest
+consulting a professional. If age is under 18 or `birth_date` is missing, the
+BMI has no category and the note advises professional consultation (minors use
+percentiles). Body hints are signals only: rapid sustained weight change
+(~>1% of body weight per week) suggests reviewing with a professional, and
+>14 days without a weight measurement is a reminder to record it. If body data
+is missing, ask for the exact `missing_fields` and save them.
+
+Do not give medical advice and do not prescribe diets or calorie deficits;
+only report BMR/TDEE as data with their `estimación`/`manual` labels. If the
+user reports pain, injury, dizziness, or other symptoms, suggest resting and
+consulting a qualified professional; do not diagnose or prescribe. Lower
+intensity when RPE is high, energy is low, or discomfort is reported (and note
+`hints` such as recent RPE ≥ 8 or discomfort).
 
 ### 10. Tool map for common tasks
 
 | Task | Tools |
 | --- | --- |
 | Context and profile | `get_context`, `get_profile`, `update_profile` |
+| Body and measurements | `get_body`, `log_weight`, `list_measurements`, `update_measurement`, `delete_measurement` |
 | Catalog | `search_catalog`, `get_exercise`, `upsert_exercise`, `delete_exercise` |
+| Media | `set_exercise_media`, `remove_exercise_media` |
 | Plan routines | `workout_create`, `workout_list`, `workout_get`, `workout_update`, `workout_replace_items`, `workout_add_item`, `workout_update_item`, `workout_remove_item`, `workout_reorder_items`, `workout_set_status`, `workout_delete`, `workout_duplicate`, `save_as_template`, `list_templates`, `create_from_template` |
 | Complete/skip | `workout_complete`, `workout_skip` |
 | Run sessions | `session_start`, `session_log_set`, `session_finish` |
@@ -173,7 +227,7 @@ session.
 
 - **Resource URI**: `exercise://coach-guide`
 - **Prompt**: `exercise_coach`
-- Both return the same 12-rule Spanish text shown above and require the same
+- Both return the same 19-rule Spanish text shown above and require the same
   bearer-authenticated `/mcp` session as tool calls.
 
 For the full module reference see [`exercise-module.md`](exercise-module.md);
