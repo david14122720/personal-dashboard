@@ -2,9 +2,12 @@
 //! and REST-facing domain modules. HTTP handlers live in `routes::exercise`
 //! and are thin wrappers over these services.
 
+pub mod body;
 pub mod catalog;
 pub mod context;
 pub mod dates;
+pub mod measurements;
+pub mod media;
 pub mod metrics;
 pub mod models;
 pub mod profile;

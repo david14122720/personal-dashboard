@@ -27,6 +27,7 @@ use uuid::Uuid;
 
 use crate::auth::helper::is_instance_owner;
 use crate::error::AppError;
+use crate::exercise::media;
 use crate::exercise::models::{
     CatalogExerciseResponse, CatalogQuery, CatalogRow, CreateExerciseRequest,
     PatchExerciseRequest,
@@ -72,7 +73,16 @@ pub async fn list_catalog(
         .fetch_all(pool)
         .await
         .map_err(|_| AppError::Internal)?;
-    Ok(rows.into_iter().map(CatalogExerciseResponse::from).collect())
+    let mut responses: Vec<CatalogExerciseResponse> = rows
+        .into_iter()
+        .map(CatalogExerciseResponse::from)
+        .collect();
+    let ids: Vec<String> = responses.iter().map(|row| row.id.clone()).collect();
+    let mut media_map = media::fetch_visible_media(pool, user_id, &ids).await?;
+    for response in &mut responses {
+        response.media = media_map.remove(&response.id).unwrap_or_default();
+    }
+    Ok(responses)
 }
 
 pub async fn get_catalog_exercise(
@@ -96,7 +106,14 @@ async fn fetch_catalog_by_id(
         .fetch_optional(pool)
         .await
         .map_err(|_| AppError::Internal)?;
-    Ok(row.map(CatalogExerciseResponse::from))
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let mut response = CatalogExerciseResponse::from(row);
+    let mut media_map =
+        media::fetch_visible_media(pool, user_id, std::slice::from_ref(&response.id)).await?;
+    response.media = media_map.remove(&response.id).unwrap_or_default();
+    Ok(Some(response))
 }
 
 pub async fn create_custom_exercise(

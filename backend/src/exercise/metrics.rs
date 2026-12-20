@@ -898,7 +898,8 @@ pub fn compute_hints(data: &MetricsData, today: NaiveDate, profile_complete: boo
     let mut hints: Vec<String> = Vec::new();
     if !profile_complete {
         hints.push(
-            "Perfil incompleto: define nivel y limitaciones antes de planificar".to_string(),
+            "Perfil incompleto: completa altura, peso, fecha de nacimiento y sexo o TMB manual antes de planificar"
+                .to_string(),
         );
     }
     let muscle_status = compute_muscle_status(data, today);

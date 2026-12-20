@@ -146,6 +146,13 @@ pub fn script_hashes_from_dir(dir: &Path) -> Vec<String> {
 /// `script-src` as `'sha256-...'` sources. This is the single place the
 /// policy string is assembled; `style-src` keeps `'unsafe-inline'` because
 /// React and recharts still write inline `style` attributes at runtime.
+///
+/// Media extension (S2/S4): `img-src` and `media-src` allow the exact remote
+/// media hosts used by the catalog/manual media (`raw.githubusercontent.com`,
+/// `cdn.jsdelivr.net`, `upload.wikimedia.org`), and `frame-src` allows only
+/// the YouTube privacy-enhanced embed origin (`www.youtube-nocookie.com`).
+/// `script-src` stays strict (no `'unsafe-inline'`, no `'unsafe-eval'`),
+/// `connect-src` stays `'self'`, and no wildcard source is emitted.
 pub fn content_security_policy(script_hashes: &[String]) -> String {
     let mut script_src = String::from("script-src 'self'");
     for hash in script_hashes {
@@ -155,9 +162,11 @@ pub fn content_security_policy(script_hashes: &[String]) -> String {
     }
     format!(
         "default-src 'self'; {script_src}; style-src 'self' 'unsafe-inline'; \
-         img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; \
-         object-src 'none'; base-uri 'self'; form-action 'self'; \
-         frame-ancestors 'none'"
+         img-src 'self' data: blob: https://raw.githubusercontent.com https://cdn.jsdelivr.net https://upload.wikimedia.org; \
+         font-src 'self' data:; connect-src 'self'; \
+         media-src 'self' data: blob: https://raw.githubusercontent.com https://cdn.jsdelivr.net https://upload.wikimedia.org; \
+         frame-src https://www.youtube-nocookie.com; object-src 'none'; \
+         base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
     )
 }
 
@@ -411,9 +420,28 @@ mod tests {
         );
         assert_eq!(
             policy.matches(';').count(),
-            9,
-            "the policy keeps exactly ten directives: {policy}"
+            11,
+            "the policy keeps exactly twelve directives: {policy}"
         );
+    }
+
+    /// Media extension: exact hosts are allowed for images/media/YouTube embeds
+    /// while scripts/connections stay strict and no wildcard source is emitted.
+    #[test]
+    fn policy_allows_exact_media_hosts_and_youtube_nocookie_frame() {
+        let policy = content_security_policy(&[]);
+        for directive in [
+            "img-src 'self' data: blob: https://raw.githubusercontent.com https://cdn.jsdelivr.net https://upload.wikimedia.org",
+            "media-src 'self' data: blob: https://raw.githubusercontent.com https://cdn.jsdelivr.net https://upload.wikimedia.org",
+            "frame-src https://www.youtube-nocookie.com",
+        ] {
+            assert!(policy.contains(directive), "missing {directive}: {policy}");
+        }
+        assert!(policy.contains("connect-src 'self'"), "{policy}");
+        assert!(policy.contains("script-src 'self'"), "{policy}");
+        assert!(!policy.contains('*'), "no wildcard sources: {policy}");
+        assert!(!policy.contains("frame-src https://www.youtube.com"), "{policy}");
+        assert!(!policy.contains("unsafe-eval"), "{policy}");
     }
 
     /// Without hashes, `script-src` is just `'self'` (STATIC_DIR unset).

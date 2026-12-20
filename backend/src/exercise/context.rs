@@ -26,6 +26,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::error::AppError;
+use crate::exercise::body;
 use crate::exercise::dates::{add_days, today_bogota, window_from};
 use crate::exercise::metrics;
 use crate::exercise::models::{ContextQuery, ContextResponse};
@@ -42,7 +43,9 @@ pub async fn build_context(
     let (days_back, days_ahead) = validate_context_days(query.days_back, query.days_ahead)?;
     let today = today_bogota();
     let profile = profile::get_profile(pool, user_id).await?;
-    let profile_complete = profile::is_profile_complete(profile.as_ref());
+    let body_summary =
+        body::load_body_summary_for(pool, user_id, profile.as_ref(), today).await?;
+    let profile_complete = body_summary.profile_complete;
 
     let metrics_data = metrics::load_metrics_data(pool, user_id).await?;
     let adherence = metrics::compute_adherence_summary(&metrics_data, today);
@@ -73,6 +76,7 @@ pub async fn build_context(
         recent_sessions,
         last_done_by_exercise,
         muscle_status,
+        body: body_summary,
         today,
         days_back,
         days_ahead,

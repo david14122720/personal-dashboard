@@ -30,6 +30,8 @@ use uuid::Uuid;
 
 use crate::error::AppError;
 use crate::exercise::catalog::ensure_exercises_active;
+use crate::exercise::measurements;
+use crate::exercise::media;
 use crate::exercise::models::{
     CreateWorkoutRequest, DuplicateWorkoutRequest, ExerciseUserNoteWire, PatchWorkoutItemRequest,
     PatchWorkoutRequest, ReorderItemsRequest, ReplaceItemsRequest, UpdateWorkoutStatusRequest,
@@ -88,7 +90,7 @@ const SET_POSITION_SQL: &str =
 const ITEM_IDS_BY_POSITION_SQL: &str =
     "SELECT id FROM workout_items WHERE workout_id=$1 ORDER BY position ASC, id ASC";
 const COPY_ITEMS_SQL: &str = "SELECT position, phase::text AS phase, exercise_id, custom_name, sets, reps, duration_seconds, rest_seconds, target_weight, notes FROM workout_items WHERE workout_id=$1 ORDER BY position ASC";
-const INSERT_QUICK_SESSION_SQL: &str = "INSERT INTO workout_sessions (user_id, workout_id, started_at, ended_at, duration_seconds, rpe, energy, discomfort, notes, quick_complete) VALUES ($1,$2,$3,$3,NULL,$4,$5,$6,$7,TRUE) RETURNING id";
+const INSERT_QUICK_SESSION_SQL: &str = "INSERT INTO workout_sessions (user_id, workout_id, started_at, ended_at, duration_seconds, rpe, energy, discomfort, notes, quick_complete, weight_kg) VALUES ($1,$2,$3,$3,NULL,$4,$5,$6,$7,TRUE,$8) RETURNING id";
 
 #[derive(Debug, sqlx::FromRow)]
 struct ItemCoreRow {
@@ -182,6 +184,37 @@ fn compute_phase_minutes(items: &[WorkoutItemRow]) -> std::collections::BTreeMap
         .collect()
 }
 
+/// Populate `has_media` from media visible to the caller (global curated or
+/// caller-owned; never another user's row).
+async fn attach_has_media(
+    pool: &PgPool,
+    user_id: Uuid,
+    items: &mut [WorkoutItemWire],
+) -> Result<(), AppError> {
+    let exercise_ids: Vec<String> = items
+        .iter()
+        .filter_map(|item| item.exercise_id.clone())
+        .collect();
+    let with_media = media::exercises_with_media(pool, user_id, &exercise_ids).await?;
+    for item in items {
+        item.has_media = item
+            .exercise_id
+            .as_ref()
+            .is_some_and(|id| with_media.contains(id));
+    }
+    Ok(())
+}
+
+async fn item_wire_with_media(
+    pool: &PgPool,
+    user_id: Uuid,
+    row: WorkoutItemRow,
+) -> Result<WorkoutItemWire, AppError> {
+    let mut items = vec![WorkoutItemWire::from(row)];
+    attach_has_media(pool, user_id, &mut items).await?;
+    Ok(items.pop().expect("one item"))
+}
+
 pub async fn build_workout_wire(
     pool: &PgPool,
     user_id: Uuid,
@@ -189,7 +222,8 @@ pub async fn build_workout_wire(
 ) -> Result<WorkoutWire, AppError> {
     let items = fetch_items(pool, row.id).await?;
     let phase_minutes = compute_phase_minutes(&items);
-    let items_wire: Vec<WorkoutItemWire> = items.into_iter().map(WorkoutItemWire::from).collect();
+    let mut items_wire: Vec<WorkoutItemWire> = items.into_iter().map(WorkoutItemWire::from).collect();
+    attach_has_media(pool, user_id, &mut items_wire).await?;
     let active_session = match find_open_session_id_for_workout(pool, user_id, row.id).await? {
         Some(session_id) => Some(fetch_session_wire(pool, user_id, session_id).await?),
         None => None,
@@ -682,7 +716,7 @@ pub async fn add_item(
         .await
         .map_err(|_| AppError::Internal)?
         .ok_or(AppError::Internal)?;
-    Ok(WorkoutItemWire::from(row))
+    item_wire_with_media(pool, user_id, row).await
 }
 
 pub async fn patch_item(
@@ -856,7 +890,7 @@ pub async fn patch_item(
         .await
         .map_err(|_| AppError::Internal)?
         .ok_or(AppError::Internal)?;
-    Ok(WorkoutItemWire::from(row))
+    item_wire_with_media(pool, user_id, row).await
 }
 
 async fn compact_positions_tx(
@@ -1053,6 +1087,7 @@ pub async fn complete_workout(
             }
         }
         None => {
+            let current_weight = measurements::latest_weight(&mut *tx, user_id).await?;
             let session_id: Uuid = sqlx::query_scalar(INSERT_QUICK_SESSION_SQL)
                 .bind(user_id)
                 .bind(current.id)
@@ -1061,6 +1096,7 @@ pub async fn complete_workout(
                 .bind(feedback.energy)
                 .bind(feedback.discomfort.as_deref())
                 .bind(feedback.notes.as_deref())
+                .bind(current_weight)
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(|_| AppError::Internal)?;

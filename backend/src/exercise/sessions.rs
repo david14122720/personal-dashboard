@@ -33,6 +33,7 @@ use uuid::Uuid;
 
 use crate::error::AppError;
 use crate::exercise::dates::bogota_date_of;
+use crate::exercise::measurements;
 use crate::exercise::metrics;
 use crate::exercise::models::{
     CreateSessionRequest, PatchSessionRequest, SessionListQuery, SessionRow, SessionSetLogRequest,
@@ -45,7 +46,7 @@ use crate::exercise::validation::{
     MAX_ITEM_NOTES_LEN, MAX_NOTES_LEN,
 };
 
-const FETCH_SESSION_SQL: &str = "SELECT s.id, s.user_id, s.workout_id, s.started_at, s.ended_at, s.duration_seconds, s.rpe, s.energy, s.discomfort, s.notes, s.quick_complete, s.created_at, s.updated_at, w.title AS workout_title, w.focus AS workout_focus, w.date AS workout_date FROM workout_sessions s LEFT JOIN workouts w ON w.id = s.workout_id WHERE s.id=$1 AND s.user_id=$2";
+const FETCH_SESSION_SQL: &str = "SELECT s.id, s.user_id, s.workout_id, s.started_at, s.ended_at, s.duration_seconds, s.rpe, s.energy, s.discomfort, s.notes, s.quick_complete, s.weight_kg::float8 AS weight_kg, s.created_at, s.updated_at, w.title AS workout_title, w.focus AS workout_focus, w.date AS workout_date FROM workout_sessions s LEFT JOIN workouts w ON w.id = s.workout_id WHERE s.id=$1 AND s.user_id=$2";
 
 const LOCK_SESSION_SQL: &str = "SELECT id, user_id, workout_id, started_at, ended_at, duration_seconds, rpe, energy, discomfort, notes, quick_complete FROM workout_sessions WHERE id=$1 AND user_id=$2 FOR UPDATE";
 const LOCK_SESSION_BY_WORKOUT_SQL: &str = "SELECT id, user_id, workout_id, started_at, ended_at, duration_seconds, rpe, energy, discomfort, notes, quick_complete FROM workout_sessions WHERE workout_id=$1 AND user_id=$2 FOR UPDATE";
@@ -65,12 +66,12 @@ const LIST_SESSION_LOGS_SQL: &str = "SELECT id, session_id, workout_item_id, exe
 const LOG_ITEM_SQL: &str = "SELECT wi.id, wi.exercise_id, wi.custom_name, wi.phase::text AS phase, c.name, c.name_es, c.primary_muscles, c.secondary_muscles FROM workout_items wi JOIN workouts w ON w.id=wi.workout_id AND w.user_id=$2 LEFT JOIN exercise_catalog c ON c.id=wi.exercise_id WHERE wi.id=$1 AND wi.workout_id=$3";
 const UPSERT_SET_LOG_SQL: &str = "INSERT INTO set_logs (session_id, workout_item_id, exercise_id, exercise_name, primary_muscles, secondary_muscles, phase, set_number, reps, duration_seconds, weight, notes) VALUES ($1,$2,$3,$4,$5,$6,$7::workout_phase,$8,$9,$10,$11,NULL) ON CONFLICT (session_id, workout_item_id, set_number) WHERE workout_item_id IS NOT NULL DO UPDATE SET reps=EXCLUDED.reps, duration_seconds=EXCLUDED.duration_seconds, weight=EXCLUDED.weight, updated_at=now() RETURNING id, session_id, workout_item_id, exercise_id, exercise_name, primary_muscles, secondary_muscles, phase::text AS phase, set_number, reps, duration_seconds, weight, notes, created_at, updated_at";
 const COUNT_SESSION_LOGS_SQL: &str = "SELECT COUNT(*) FROM set_logs WHERE session_id=$1";
-const UPDATE_SESSION_FINISH_SQL: &str = "UPDATE workout_sessions SET ended_at=$3, duration_seconds=$4, quick_complete=$5, rpe=$6, energy=$7, discomfort=$8, notes=$9, updated_at=now() WHERE id=$1 AND user_id=$2";
+const UPDATE_SESSION_FINISH_SQL: &str = "UPDATE workout_sessions SET ended_at=$3, duration_seconds=$4, quick_complete=$5, rpe=$6, energy=$7, discomfort=$8, notes=$9, weight_kg=$10, updated_at=now() WHERE id=$1 AND user_id=$2";
 const UPDATE_SESSION_FEEDBACK_SQL: &str =
     "UPDATE workout_sessions SET rpe=$3, energy=$4, discomfort=$5, notes=$6, updated_at=now() WHERE id=$1 AND user_id=$2";
-const LIST_SESSIONS_SQL: &str = "SELECT s.id, s.user_id, s.workout_id, s.started_at, s.ended_at, s.duration_seconds, s.rpe, s.energy, s.discomfort, s.notes, s.quick_complete, s.created_at, s.updated_at, w.title AS workout_title, w.focus AS workout_focus, w.date AS workout_date FROM workout_sessions s LEFT JOIN workouts w ON w.id = s.workout_id WHERE s.user_id=$1 AND s.ended_at IS NOT NULL AND ($2::date IS NULL OR (((s.started_at AT TIME ZONE 'UTC') - interval '5 hours')::date) >= $2) AND ($3::date IS NULL OR (((s.started_at AT TIME ZONE 'UTC') - interval '5 hours')::date) <= $3) ORDER BY s.ended_at DESC, s.id DESC";
-const RECENT_SESSIONS_SQL: &str = "SELECT s.id, s.user_id, s.workout_id, s.started_at, s.ended_at, s.duration_seconds, s.rpe, s.energy, s.discomfort, s.notes, s.quick_complete, s.created_at, s.updated_at, w.title AS workout_title, w.focus AS workout_focus, w.date AS workout_date FROM workout_sessions s LEFT JOIN workouts w ON w.id = s.workout_id WHERE s.user_id=$1 AND s.ended_at IS NOT NULL AND (((s.started_at AT TIME ZONE 'UTC') - interval '5 hours')::date) >= $2 ORDER BY s.ended_at DESC, s.id DESC LIMIT 50";
-const ALL_FINISHED_SESSIONS_SQL: &str = "SELECT s.id, s.user_id, s.workout_id, s.started_at, s.ended_at, s.duration_seconds, s.rpe, s.energy, s.discomfort, s.notes, s.quick_complete, s.created_at, s.updated_at, w.title AS workout_title, w.focus AS workout_focus, w.date AS workout_date FROM workout_sessions s LEFT JOIN workouts w ON w.id = s.workout_id WHERE s.user_id=$1 AND s.ended_at IS NOT NULL ORDER BY s.ended_at DESC, s.id DESC";
+const LIST_SESSIONS_SQL: &str = "SELECT s.id, s.user_id, s.workout_id, s.started_at, s.ended_at, s.duration_seconds, s.rpe, s.energy, s.discomfort, s.notes, s.quick_complete, s.weight_kg::float8 AS weight_kg, s.created_at, s.updated_at, w.title AS workout_title, w.focus AS workout_focus, w.date AS workout_date FROM workout_sessions s LEFT JOIN workouts w ON w.id = s.workout_id WHERE s.user_id=$1 AND s.ended_at IS NOT NULL AND ($2::date IS NULL OR (((s.started_at AT TIME ZONE 'UTC') - interval '5 hours')::date) >= $2) AND ($3::date IS NULL OR (((s.started_at AT TIME ZONE 'UTC') - interval '5 hours')::date) <= $3) ORDER BY s.ended_at DESC, s.id DESC";
+const RECENT_SESSIONS_SQL: &str = "SELECT s.id, s.user_id, s.workout_id, s.started_at, s.ended_at, s.duration_seconds, s.rpe, s.energy, s.discomfort, s.notes, s.quick_complete, s.weight_kg::float8 AS weight_kg, s.created_at, s.updated_at, w.title AS workout_title, w.focus AS workout_focus, w.date AS workout_date FROM workout_sessions s LEFT JOIN workouts w ON w.id = s.workout_id WHERE s.user_id=$1 AND s.ended_at IS NOT NULL AND (((s.started_at AT TIME ZONE 'UTC') - interval '5 hours')::date) >= $2 ORDER BY s.ended_at DESC, s.id DESC LIMIT 50";
+const ALL_FINISHED_SESSIONS_SQL: &str = "SELECT s.id, s.user_id, s.workout_id, s.started_at, s.ended_at, s.duration_seconds, s.rpe, s.energy, s.discomfort, s.notes, s.quick_complete, s.weight_kg::float8 AS weight_kg, s.created_at, s.updated_at, w.title AS workout_title, w.focus AS workout_focus, w.date AS workout_date FROM workout_sessions s LEFT JOIN workouts w ON w.id = s.workout_id WHERE s.user_id=$1 AND s.ended_at IS NOT NULL ORDER BY s.ended_at DESC, s.id DESC";
 const LOCK_SET_LOG_BY_ID_SQL: &str = "SELECT id, session_id, workout_item_id, exercise_id, exercise_name, primary_muscles, secondary_muscles, phase::text AS phase, set_number, reps, duration_seconds, weight, notes, created_at, updated_at FROM set_logs WHERE id=$1 AND session_id=$2 FOR UPDATE";
 const LOCK_SET_LOG_BY_KEY_SQL: &str = "SELECT id, session_id, workout_item_id, exercise_id, exercise_name, primary_muscles, secondary_muscles, phase::text AS phase, set_number, reps, duration_seconds, weight, notes, created_at, updated_at FROM set_logs WHERE session_id=$1 AND workout_item_id=$2 AND set_number=$3 FOR UPDATE";
 const UPDATE_SET_LOG_MUTABLE_SQL: &str = "UPDATE set_logs SET reps=$2, duration_seconds=$3, weight=$4, notes=$5, updated_at=now() WHERE id=$1 AND session_id=$6 RETURNING id, session_id, workout_item_id, exercise_id, exercise_name, primary_muscles, secondary_muscles, phase::text AS phase, set_number, reps, duration_seconds, weight, notes, created_at, updated_at";
@@ -144,6 +145,7 @@ pub fn session_wire_from_row(row: SessionRow, set_logs: Vec<SetLogWire>) -> Sess
         energy: row.energy,
         discomfort: row.discomfort,
         notes: row.notes,
+        weight_kg: row.weight_kg,
         created_at: row.created_at,
         updated_at: row.updated_at,
         workout_title: row.workout_title,
@@ -381,6 +383,7 @@ pub async fn finish_session_record(
         quick = true;
     }
     let duration = clamp_duration_seconds(session.started_at, now);
+    let current_weight = measurements::latest_weight(&mut **tx, session.user_id).await?;
     let rpe = if body.rpe.is_some() {
         feedback.rpe
     } else {
@@ -411,6 +414,7 @@ pub async fn finish_session_record(
         .bind(energy)
         .bind(discomfort.as_deref())
         .bind(notes.as_deref())
+        .bind(current_weight)
         .execute(&mut **tx)
         .await
         .map_err(|_| AppError::Internal)?;
@@ -853,6 +857,7 @@ fn history_entry(
         "energy": session.energy,
         "discomfort": session.discomfort,
         "notes": session.notes,
+        "weight_kg": session.weight_kg,
         "workout_title": session.workout_title,
         "workout_focus": session.workout_focus,
         "sets": set_logs,

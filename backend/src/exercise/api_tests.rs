@@ -2,7 +2,7 @@
 //!
 //! These tests SKIP when `DATABASE_URL` is unset (same convention as the rest
 //! of the backend tests). When run, they MUST only point at a throwaway
-//! database with migrations 0001..0026 applied; every test seeds a unique
+//! database with migrations 0001..0027 applied; every test seeds a unique
 //! throwaway user and deletes it at the end (all exercise rows cascade).
 
 use std::sync::Arc;
@@ -194,10 +194,15 @@ async fn profile_completeness_validation_and_context_contract() {
         "recent_sessions",
         "last_done_by_exercise",
         "muscle_status",
+        "body",
     ] {
         assert!(context.get(key).is_some(), "context missing key {key}: {context}");
     }
     assert_eq!(context["profile_complete"], false);
+    assert_eq!(
+        context["body"]["missing_fields"],
+        json!(["height_cm", "birth_date", "weight_kg", "sex_for_formula", "activity_level"])
+    );
     for key in [
         "week_percent",
         "week_planned",
@@ -245,16 +250,45 @@ async fn profile_completeness_validation_and_context_contract() {
                 "limitations": "Ninguna",
                 "days_per_week": 3,
                 "default_minutes": 30,
-                "notes": "En casa"
+                "notes": "En casa",
+                "height_cm": 175,
+                "birth_date": "1990-05-10",
+                "sex_for_formula": "male",
+                "activity_level": "moderate",
+                "target_weight_kg": 70,
+                "bmr_override_kcal": null
             }),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{profile}");
     assert_eq!(profile["equipment"], json!(["bands"]));
     assert_eq!(profile["level"], "beginner");
+    assert_eq!(profile["height_cm"], 175.0);
+    assert_eq!(profile["birth_date"], "1990-05-10");
+    assert_eq!(profile["sex_for_formula"], "male");
+    assert_eq!(profile["activity_level"], "moderate");
+    assert_eq!(profile["target_weight_kg"], 70.0);
+    assert!(profile["bmr_override_kcal"].is_null());
+
+    // Without a weight measurement the new completeness rule is still false.
+    let (_, context) = app.get("/exercise/context").await;
+    assert_eq!(context["profile_complete"], false);
+    assert!(context["hints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|hint| hint.as_str().unwrap_or("").contains("Perfil incompleto")));
+
+    let (status, measurement) = app
+        .put("/exercise/measurements", json!({"weight_kg": 80}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{measurement}");
+    assert_eq!(measurement["weight_kg"], 80.0);
+    assert_eq!(measurement["source"], "manual");
 
     let (_, context) = app.get("/exercise/context").await;
     assert_eq!(context["profile_complete"], true);
+    assert_eq!(context["body"]["current_weight"], 80.0);
     assert!(context["hints"]
         .as_array()
         .unwrap()
@@ -1407,8 +1441,20 @@ async fn stats_and_context_use_the_same_metrics_service() {
     let (status, _) = app
         .put(
             "/exercise/profile",
-            json!({"level": "beginner", "limitations": "Ninguna", "equipment": []}),
+            json!({
+                "level": "beginner",
+                "limitations": "Ninguna",
+                "equipment": [],
+                "height_cm": 175,
+                "birth_date": "1990-05-10",
+                "sex_for_formula": "male",
+                "activity_level": "moderate"
+            }),
         )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = app
+        .put("/exercise/measurements", json!({"weight_kg": 70}))
         .await;
     assert_eq!(status, StatusCode::OK);
     let chest = app
@@ -1521,5 +1567,961 @@ async fn unauthenticated_exercise_route_is_401() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn body_profile_measurements_crud_and_privacy() {
+    let Some(app) = setup().await else {
+        eprintln!("SKIP body_profile_measurements_crud_and_privacy: no DATABASE_URL");
+        return;
+    };
+    let today = day(0);
+    let past = day(-30);
+
+    // Extended profile fields persist; profile_complete still needs a weight measurement.
+    let (status, profile) = app
+        .put(
+            "/exercise/profile",
+            json!({
+                "level": "beginner",
+                "limitations": "Ninguna",
+                "equipment": [],
+                "height_cm": 175.5,
+                "birth_date": "1990-05-10",
+                "sex_for_formula": "female",
+                "activity_level": "light",
+                "target_weight_kg": "65.5",
+                "bmr_override_kcal": null
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{profile}");
+    assert_eq!(profile["height_cm"], 175.5);
+    assert_eq!(profile["birth_date"], "1990-05-10");
+    assert_eq!(profile["sex_for_formula"], "female");
+    assert_eq!(profile["activity_level"], "light");
+    assert_eq!(profile["target_weight_kg"], 65.5);
+    assert!(profile["bmr_override_kcal"].is_null());
+    let (_, context) = app.get("/exercise/context").await;
+    assert_eq!(context["profile_complete"], false);
+
+    // Range/enum/date validation.
+    for bad in [
+        json!({"height_cm": 20}),
+        json!({"height_cm": 300}),
+        json!({"height_cm": "abc"}),
+        json!({"birth_date": "not-a-date"}),
+        json!({"birth_date": day(1)}),
+        json!({"birth_date": "1899-12-31"}),
+        json!({"sex_for_formula": "other"}),
+        json!({"activity_level": "extreme"}),
+        json!({"target_weight_kg": 5}),
+        json!({"target_weight_kg": 600}),
+        json!({"bmr_override_kcal": 100}),
+        json!({"bmr_override_kcal": 20_000}),
+    ] {
+        let (status, err) = app.put("/exercise/profile", bad).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+    }
+    // Failed PUTs never mutated the stored profile.
+    let (_, stored) = app.get("/exercise/profile").await;
+    assert_eq!(stored["height_cm"], 175.5);
+    assert_eq!(stored["activity_level"], "light");
+
+    // PUT measurement defaults to today Bogotá and stores all optional fields.
+    let (status, measurement) = app
+        .put(
+            "/exercise/measurements",
+            json!({
+                "weight_kg": 68.4,
+                "body_fat_pct": 23.5,
+                "waist_cm": 78,
+                "notes": "  Ayunas  ",
+                "source": "agent"
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{measurement}");
+    assert_eq!(measurement["date"], today);
+    assert_eq!(measurement["weight_kg"], 68.4);
+    assert_eq!(measurement["body_fat_pct"], 23.5);
+    assert_eq!(measurement["waist_cm"], 78.0);
+    assert_eq!(measurement["notes"], "Ayunas");
+    assert_eq!(measurement["source"], "agent");
+
+    // Upsert by (user, date): PUT replaces optional fields and source defaults manual.
+    let (status, upserted) = app
+        .put(
+            "/exercise/measurements",
+            json!({"date": today, "weight_kg": 67.9}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{upserted}");
+    assert_eq!(upserted["weight_kg"], 67.9);
+    assert!(upserted["body_fat_pct"].is_null());
+    assert!(upserted["waist_cm"].is_null());
+    assert!(upserted["notes"].is_null());
+    assert_eq!(upserted["source"], "manual");
+    let (_, list) = app.get("/exercise/measurements").await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+
+    // Second date, then range filtering (ascending) and inclusive bounds.
+    let (status, _) = app
+        .put(
+            "/exercise/measurements",
+            json!({"date": past, "weight_kg": 70, "waist_cm": 80, "source": "agent"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, ranged) = app
+        .get(&format!("/exercise/measurements?from={past}&to={today}"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{ranged}");
+    let ranged = ranged.as_array().unwrap();
+    assert_eq!(ranged.len(), 2);
+    assert_eq!(ranged[0]["date"], past);
+    assert_eq!(ranged[1]["date"], today);
+    let (status, _) = app
+        .get(&format!("/exercise/measurements?from={today}&to={past}"))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Measurement validation: future dates, implausible values, bad source/date.
+    for bad in [
+        json!({"date": day(1), "weight_kg": 70}),
+        json!({"date": "2026-13-40", "weight_kg": 70}),
+        json!({"weight_kg": 5}),
+        json!({"weight_kg": 600}),
+        json!({"weight_kg": "abc"}),
+        json!({"weight_kg": 70, "body_fat_pct": 0}),
+        json!({"weight_kg": 70, "body_fat_pct": 95}),
+        json!({"weight_kg": 70, "waist_cm": 10}),
+        json!({"weight_kg": 70, "source": "scale"}),
+    ] {
+        let (status, err) = app.put("/exercise/measurements", bad).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+    }
+
+    // Partial PATCH: update weight/notes/source, clear body_fat_pct, keep waist.
+    let (status, patched) = app
+        .patch(
+            &format!("/exercise/measurements/{past}"),
+            json!({
+                "weight_kg": 69.5,
+                "body_fat_pct": null,
+                "notes": "Ajustado",
+                "source": "import"
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    assert_eq!(patched["weight_kg"], 69.5);
+    assert!(patched["body_fat_pct"].is_null());
+    assert_eq!(patched["waist_cm"], 80.0);
+    assert_eq!(patched["notes"], "Ajustado");
+    assert_eq!(patched["source"], "import");
+    let (status, err) = app
+        .patch(&format!("/exercise/measurements/{past}"), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+    let (status, err) = app
+        .patch(
+            &format!("/exercise/measurements/{past}"),
+            json!({"weight_kg": null}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+    let (status, _) = app
+        .patch("/exercise/measurements/2020-01-01", json!({"weight_kg": 70}))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // DELETE removes only that date; a repeat is 404.
+    let (status, _) = app.delete(&format!("/exercise/measurements/{past}")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = app.delete(&format!("/exercise/measurements/{past}")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, list) = app.get("/exercise/measurements").await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+
+    // Completeness: weight present -> true; then BMR override substitutes for sex.
+    let (_, context) = app.get("/exercise/context").await;
+    assert_eq!(context["profile_complete"], true);
+    let (status, _) = app
+        .put(
+            "/exercise/profile",
+            json!({
+                "level": "beginner",
+                "limitations": "Ninguna",
+                "height_cm": 175,
+                "birth_date": "1990-05-10",
+                "sex_for_formula": null,
+                "activity_level": "moderate",
+                "bmr_override_kcal": 1650
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, context) = app.get("/exercise/context").await;
+    assert_eq!(context["profile_complete"], true);
+    assert_eq!(context["body"]["bmr_kcal"], 1650);
+    assert_eq!(context["body"]["bmr_source"], "manual");
+    assert_eq!(context["body"]["bmr_label"], "manual");
+
+    let (status, _) = app
+        .put(
+            "/exercise/profile",
+            json!({
+                "level": "beginner",
+                "limitations": "Ninguna",
+                "height_cm": 175,
+                "birth_date": "1990-05-10",
+                "sex_for_formula": null,
+                "activity_level": "moderate",
+                "bmr_override_kcal": null
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, context) = app.get("/exercise/context").await;
+    assert_eq!(context["profile_complete"], false);
+
+    // Privacy: another user cannot list, patch or delete these measurements.
+    let other = setup().await.expect("second test app");
+    let (_, other_list) = other.get("/exercise/measurements").await;
+    assert!(other_list.as_array().unwrap().is_empty());
+    let (_, other_body) = other.get("/exercise/body").await;
+    assert!(other_body["current_weight"].is_null());
+    let (status, _) = other
+        .patch(
+            &format!("/exercise/measurements/{today}"),
+            json!({"weight_kg": 99}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = other.delete(&format!("/exercise/measurements/{today}")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, app_list) = app.get("/exercise/measurements").await;
+    assert_eq!(app_list.as_array().unwrap().len(), 1, "foreign writes changed nothing");
+
+    other.cleanup().await;
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn body_endpoint_calculations_trend_context_and_missing_fields() {
+    let Some(app) = setup().await else {
+        eprintln!("SKIP body_endpoint_calculations_trend_context_and_missing_fields: no DATABASE_URL");
+        return;
+    };
+    let today = today_bogota();
+    let today_str = day(0);
+    let birth = chrono::NaiveDate::from_ymd_opt(1990, 5, 10).unwrap();
+    let age = crate::exercise::body::age_years(birth, today);
+
+    let (status, _) = app
+        .put(
+            "/exercise/profile",
+            json!({
+                "level": "beginner",
+                "limitations": "Ninguna",
+                "height_cm": 180,
+                "birth_date": "1990-05-10",
+                "sex_for_formula": "male",
+                "activity_level": "moderate",
+                "target_weight_kg": 72
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    for (date, weight, body_fat) in [
+        (day(-40), 80.0, Some(25.0)),
+        (day(-10), 78.0, Some(24.0)),
+        (today_str.clone(), 76.5, None),
+    ] {
+        let mut payload = json!({"date": date, "weight_kg": weight, "source": "manual"});
+        if let Some(body_fat) = body_fat {
+            payload["body_fat_pct"] = json!(body_fat);
+        }
+        let (status, saved) = app.put("/exercise/measurements", payload).await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+    }
+
+    let (status, body) = app.get("/exercise/body?range=30d").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["range"]["days"], 30);
+    assert_eq!(body["range"]["from"], day(-29));
+    assert_eq!(body["range"]["to"], today_str);
+    assert_eq!(body["height_cm"], 180.0);
+    assert_eq!(body["height"], 180.0);
+    assert_eq!(body["age"], age);
+    assert_eq!(body["current_weight"], 76.5);
+    assert_eq!(body["bmi"], 23.6); // 76.5 / 1.8^2 = 23.61 -> 23.6
+    assert_eq!(body["bmi_category"], "normal");
+    assert!(body["bmi_note"].is_null());
+    let expected_bmr = (10.0 * 76.5 + 6.25 * 180.0 - 5.0 * age as f64 + 5.0).round() as i64;
+    let expected_tdee = (expected_bmr as f64 * 1.55).round() as i64;
+    assert_eq!(body["bmr_kcal"], expected_bmr);
+    assert_eq!(body["bmr_source"], "estimation");
+    assert_eq!(body["bmr_label"], "estimación");
+    assert_eq!(body["tdee_kcal"], expected_tdee);
+    assert_eq!(body["tdee_label"], "estimación");
+    assert_eq!(body["activity_factor"], 1.55);
+    assert_eq!(body["target_weight"], 72.0);
+    assert_eq!(body["distance_to_target"], -4.5);
+    // Trend windows: latest vs latest measurement at/before latest - N days.
+    assert_eq!(body["trend"]["change_7d"], -1.5);
+    assert_eq!(body["trend"]["change_30d"], -3.5);
+    assert!(body["trend"]["change_90d"].is_null());
+    assert_eq!(body["trend"]["target_weight"], 72.0);
+    assert_eq!(body["trend"]["distance_to_target"], -4.5);
+    assert_eq!(body["trend"]["latest_date"], today_str);
+    assert_eq!(body["trend"]["days_since_last"], 0);
+    let moving = body["trend"]["moving_average_7d"].as_array().unwrap();
+    assert!(!moving.is_empty());
+    assert_eq!(moving.last().unwrap()["weight"], 76.5);
+    assert_eq!(body["missing_fields"], json!([]));
+    assert_eq!(body["hints"], json!([]));
+    assert_eq!(body["profile_complete"], true);
+
+    // History inside the requested 30-day window excludes the -40d measurement.
+    let history = body["measurements"].as_array().unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0]["date"], day(-10));
+    assert_eq!(history[0]["weight"], 78.0);
+    assert_eq!(history[0]["body_fat"], 24.0);
+    assert_eq!(history[0]["source"], "manual");
+    assert_eq!(history[1]["date"], today_str);
+    assert_eq!(history[1]["weight"], 76.5);
+
+    let (status, body7) = app.get("/exercise/body?range=7d").await;
+    assert_eq!(status, StatusCode::OK, "{body7}");
+    assert_eq!(body7["measurements"].as_array().unwrap().len(), 1);
+    for bad_range in ["0d", "366d", "30", "month"] {
+        let (status, _) = app
+            .get(&format!("/exercise/body?range={bad_range}"))
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "range {bad_range}");
+    }
+
+    // Context/stats expose the same shared body summary.
+    let (status, context) = app.get("/exercise/context").await;
+    assert_eq!(status, StatusCode::OK, "{context}");
+    let (status, stats) = app.get("/exercise/stats?range=30d").await;
+    assert_eq!(status, StatusCode::OK, "{stats}");
+    for key in [
+        "current_weight",
+        "bmi",
+        "bmi_category",
+        "bmr_kcal",
+        "bmr_source",
+        "tdee_kcal",
+        "distance_to_target",
+        "trend",
+        "missing_fields",
+        "hints",
+    ] {
+        assert_eq!(context["body"][key], body[key], "context body.{key}");
+        assert_eq!(stats["body"][key], body[key], "stats body.{key}");
+    }
+
+    // Minor (or missing birth date): BMI without category + consultation note.
+    let (status, _) = app
+        .put(
+            "/exercise/profile",
+            json!({
+                "height_cm": 180,
+                "birth_date": day(-4000),
+                "sex_for_formula": "male",
+                "activity_level": "moderate"
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, minor) = app.get("/exercise/body").await;
+    assert_eq!(status, StatusCode::OK, "{minor}");
+    assert!(minor["age"].as_i64().unwrap() < 18);
+    assert!(minor["bmi"].is_number());
+    assert!(minor["bmi_category"].is_null());
+    let note = minor["bmi_note"].as_str().expect("minor note");
+    assert!(note.contains("menores") && note.contains("profesional"));
+    assert_eq!(minor["range"]["days"], 90, "default range is 90d");
+
+    // Override wins with missing sex, then a missing activity level nulls TDEE.
+    let other = setup().await.expect("second test app");
+    let (status, _) = other
+        .put(
+            "/exercise/profile",
+            json!({
+                "height_cm": 180,
+                "birth_date": "1992-01-01",
+                "sex_for_formula": null,
+                "activity_level": "high",
+                "bmr_override_kcal": 1800
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = other
+        .put("/exercise/measurements", json!({"weight_kg": 76.5}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, manual) = other.get("/exercise/body").await;
+    assert_eq!(status, StatusCode::OK, "{manual}");
+    assert_eq!(manual["bmr_kcal"], 1800);
+    assert_eq!(manual["bmr_source"], "manual");
+    assert_eq!(manual["bmr_label"], "manual");
+    assert_eq!(manual["tdee_kcal"], 3105); // 1800 * 1.725
+    assert_eq!(manual["missing_fields"], json!([]));
+    assert_eq!(manual["profile_complete"], true);
+
+    let (status, _) = other
+        .put(
+            "/exercise/profile",
+            json!({
+                "height_cm": 180,
+                "birth_date": "1992-01-01",
+                "sex_for_formula": null,
+                "activity_level": null,
+                "bmr_override_kcal": 1800
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, missing_tdee) = other.get("/exercise/body").await;
+    assert_eq!(status, StatusCode::OK, "{missing_tdee}");
+    assert_eq!(missing_tdee["bmr_kcal"], 1800);
+    assert!(missing_tdee["tdee_kcal"].is_null());
+    assert!(missing_tdee["missing_fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|field| field == "activity_level"));
+
+    // Stale weight (>14 days) triggers the reminder hint.
+    let today_measure_date = other
+        .put("/exercise/measurements", json!({"date": day(-15), "weight_kg": 76.5}))
+        .await;
+    assert_eq!(today_measure_date.0, StatusCode::OK);
+    // Delete today's measurement so the latest one is 15 days old.
+    let (status, _) = other
+        .delete(&format!("/exercise/measurements/{}", day(0)))
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, stale) = other.get("/exercise/body").await;
+    assert_eq!(status, StatusCode::OK, "{stale}");
+    assert_eq!(stale["trend"]["days_since_last"], 15);
+    assert!(stale["hints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|hint| hint.as_str().unwrap().contains("15 días sin registrar")));
+
+    other.cleanup().await;
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn media_catalog_api_visibility_isolation_and_validation() {
+    let Some(app) = setup().await else {
+        eprintln!("SKIP media_catalog_api_visibility_isolation_and_validation: no DATABASE_URL");
+        return;
+    };
+    let exercise = app
+        .create_exercise(exercise_payload("Media Move", vec![], &["Chest"], &[]))
+        .await;
+    let exercise_id = exercise["id"].as_str().unwrap().to_string();
+
+    // Add media: YouTube normalized, types inferred, positions array order,
+    // match_confidence always manual; source defaults manual unless provided.
+    let (status, media) = app
+        .put(
+            &format!("/exercise/catalog/{exercise_id}/media"),
+            json!({
+                "media": [
+                    {"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=5"},
+                    {
+                        "url": "https://raw.githubusercontent.com/yuhonas/free-exercise-db/d050/exercises/3_4_Sit-Up/0.jpg",
+                        "source": "free-exercise-db",
+                        "license": "Unlicense",
+                        "attribution_text": "free-exercise-db"
+                    },
+                    {"url": "https://cdn.jsdelivr.net/gh/a/b@main/x.gif"},
+                    {
+                        "url": "https://upload.wikimedia.org/wikipedia/commons/x/demo.mp4",
+                        "license": "CC BY-SA 4.0",
+                        "attribution_text": "Autor"
+                    }
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{media}");
+    let media = media.as_array().unwrap();
+    assert_eq!(media.len(), 4);
+    assert_eq!(media[0]["type"], "youtube");
+    assert_eq!(
+        media[0]["url"],
+        "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ"
+    );
+    assert_eq!(media[0]["position"], 0);
+    assert_eq!(media[0]["source"], "manual");
+    assert_eq!(media[0]["match_confidence"], "manual");
+    assert!(media[0]["license"].is_null());
+    assert_eq!(media[1]["type"], "image");
+    assert_eq!(media[1]["position"], 1);
+    assert_eq!(media[1]["source"], "free-exercise-db");
+    assert_eq!(media[1]["license"], "Unlicense");
+    assert_eq!(media[1]["attribution_text"], "free-exercise-db");
+    assert_eq!(media[2]["type"], "gif");
+    assert_eq!(media[3]["type"], "video");
+    assert_eq!(media[3]["license"], "CC BY-SA 4.0");
+    for row in media {
+        assert_eq!(row["exercise_id"], exercise_id);
+        assert_eq!(row["match_confidence"], "manual");
+        assert!(row["id"].is_string());
+    }
+
+    // Catalog list/detail expose media[] and keep images[] for compatibility.
+    let (status, fetched) = app.get(&format!("/exercise/catalog/{exercise_id}")).await;
+    assert_eq!(status, StatusCode::OK, "{fetched}");
+    assert_eq!(fetched["media"].as_array().unwrap().len(), 4);
+    assert!(fetched["images"].is_array());
+    let (status, listed) = app.get("/exercise/catalog?q=media%20move").await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let listed_row = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == exercise_id)
+        .expect("custom exercise listed");
+    assert_eq!(listed_row["media"].as_array().unwrap().len(), 4);
+
+    // Replacing own media drops prior manual rows; empty list clears them.
+    let (status, replaced) = app
+        .put(
+            &format!("/exercise/catalog/{exercise_id}/media"),
+            json!({"media": [{"url": "https://youtu.be/dQw4w9WgXcQ", "type": "youtube"}]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{replaced}");
+    assert_eq!(replaced.as_array().unwrap().len(), 1);
+    let (status, cleared) = app
+        .put(
+            &format!("/exercise/catalog/{exercise_id}/media"),
+            json!({"media": []}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{cleared}");
+    assert!(cleared.as_array().unwrap().is_empty());
+
+    // URL/type validation rejects insecure schemes, disallowed hosts and tricks.
+    for bad_media in [
+        json!([{"url": "http://cdn.jsdelivr.net/a.jpg"}]),
+        json!([{"url": "javascript:alert(1)"}]),
+        json!([{"url": "data:image/png;base64,AAAA"}]),
+        json!([{"url": "file:///etc/passwd"}]),
+        json!([{"url": "https://example.com/a.jpg"}]),
+        json!([{"url": "https://evil.youtube.com/watch?v=dQw4w9WgXcQ"}]),
+        json!([{"url": "https://cdn.jsdelivr.net.evil.com/a.jpg"}]),
+        json!([{"url": "https://raw.githubusercontent.com@evil.com/a.jpg"}]),
+        json!([{"url": "https://youtu.be/short"}]),
+        json!([{"url": "https://cdn.jsdelivr.net/no-extension"}]),
+        json!([{"url": "https://cdn.jsdelivr.net/a.jpg", "type": "youtube"}]),
+        json!([{"url": "https://youtu.be/dQw4w9WgXcQ", "type": "image"}]),
+        json!([{"url": "https://cdn.jsdelivr.net/a.jpg"}, {"url": "https://cdn.jsdelivr.net/a.jpg"}]),
+        json!([{"url": "https://cdn.jsdelivr.net/a.jpg", "type": "audio"}]),
+    ] {
+        let (status, err) = app
+            .put(
+                &format!("/exercise/catalog/{exercise_id}/media"),
+                json!({"media": bad_media}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+    }
+    let (status, _) = app
+        .put(
+            "/exercise/catalog/missing-exercise/media",
+            json!({"media": []}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Global curated media visibility + per-user isolation on a global exercise.
+    let dataset_id = format!("test_media_dataset_{}", Uuid::new_v4());
+    sqlx::query(
+        "INSERT INTO exercise_catalog (id, name, equipment, primary_muscles, source, user_id) VALUES ($1,'Dataset Media','{}','{chest}','free-exercise-db',NULL)",
+    )
+    .bind(&dataset_id)
+    .execute(&app.pool)
+    .await
+    .expect("seed dataset row");
+    let global_media_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO exercise_media (exercise_id, user_id, type, url, position, source, license, attribution_text, match_confidence) VALUES ($1,NULL,'image','https://raw.githubusercontent.com/yuhonas/free-exercise-db/d050/exercises/3_4_Sit-Up/0.jpg',0,'free-exercise-db','Unlicense','free-exercise-db','exact') RETURNING id",
+    )
+    .bind(&dataset_id)
+    .fetch_one(&app.pool)
+    .await
+    .expect("seed global media");
+    let global_media_id = global_media_id.to_string();
+
+    let other = setup().await.expect("second test app");
+    for client in [&app, &other] {
+        let (status, fetched) = client.get(&format!("/exercise/catalog/{dataset_id}")).await;
+        assert_eq!(status, StatusCode::OK, "{fetched}");
+        let rows = fetched["media"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], global_media_id);
+        assert_eq!(rows[0]["match_confidence"], "exact");
+        assert_eq!(rows[0]["source"], "free-exercise-db");
+    }
+
+    // App adds own manual media on the global exercise; curated row is preserved
+    // and invisible changes do not leak to the other user.
+    let (status, app_media) = app
+        .put(
+            &format!("/exercise/catalog/{dataset_id}/media"),
+            json!({"media": [{"url": "https://youtu.be/dQw4w9WgXcQ"}]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{app_media}");
+    let app_media = app_media.as_array().unwrap();
+    assert_eq!(app_media.len(), 2);
+    let app_media_id = app_media
+        .iter()
+        .find(|row| row["id"] != global_media_id)
+        .expect("own media row")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (_, other_fetched) = other.get(&format!("/exercise/catalog/{dataset_id}")).await;
+    assert_eq!(other_fetched["media"].as_array().unwrap().len(), 1);
+    assert_eq!(other_fetched["media"][0]["id"], global_media_id);
+
+    // Foreign user cannot delete someone else's manual media (404) or global (403).
+    let (status, err) = other
+        .delete(&format!(
+            "/exercise/catalog/{dataset_id}/media/{app_media_id}"
+        ))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{err}");
+    let (status, err) = app
+        .delete(&format!(
+            "/exercise/catalog/{dataset_id}/media/{global_media_id}"
+        ))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{err}");
+    let (_, still_two) = app.get(&format!("/exercise/catalog/{dataset_id}")).await;
+    assert_eq!(still_two["media"].as_array().unwrap().len(), 2);
+
+    // Other user adds own manual row; app's empty PUT clears only app's row.
+    let (status, other_media) = other
+        .put(
+            &format!("/exercise/catalog/{dataset_id}/media"),
+            json!({"media": [{"url": "https://cdn.jsdelivr.net/gh/a/b@main/x.gif"}]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{other_media}");
+    let other_media = other_media.as_array().unwrap();
+    assert_eq!(other_media.len(), 2);
+    let other_media_id = other_media
+        .iter()
+        .find(|row| row["id"] != global_media_id)
+        .expect("other own media")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status, app_after_clear) = app
+        .put(
+            &format!("/exercise/catalog/{dataset_id}/media"),
+            json!({"media": []}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{app_after_clear}");
+    assert_eq!(app_after_clear.as_array().unwrap().len(), 1);
+    assert_eq!(app_after_clear[0]["id"], global_media_id);
+    let (_, other_still) = other.get(&format!("/exercise/catalog/{dataset_id}")).await;
+    assert_eq!(other_still["media"].as_array().unwrap().len(), 2);
+    // App cannot delete other's row; other can delete its own.
+    let (status, _) = app
+        .delete(&format!(
+            "/exercise/catalog/{dataset_id}/media/{other_media_id}"
+        ))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = other
+        .delete(&format!(
+            "/exercise/catalog/{dataset_id}/media/{other_media_id}"
+        ))
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, other_one) = other.get(&format!("/exercise/catalog/{dataset_id}")).await;
+    assert_eq!(other_one["media"].as_array().unwrap().len(), 1);
+    assert_eq!(other_one["media"][0]["id"], global_media_id);
+
+    // Foreign custom exercise is invisible: media GET/PUT/DELETE behave as 404.
+    app.put(
+        &format!("/exercise/catalog/{exercise_id}/media"),
+        json!({"media": [{"url": "https://cdn.jsdelivr.net/a.jpg"}]}),
+    )
+    .await;
+    let (status, _) = other.get(&format!("/exercise/catalog/{exercise_id}")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = other
+        .put(
+            &format!("/exercise/catalog/{exercise_id}/media"),
+            json!({"media": []}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, app_custom) = app.get(&format!("/exercise/catalog/{exercise_id}")).await;
+    let app_custom_media_id = app_custom["media"][0]["id"].as_str().unwrap().to_string();
+    let (status, _) = other
+        .delete(&format!(
+            "/exercise/catalog/{exercise_id}/media/{app_custom_media_id}"
+        ))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, app_custom_still) = app.get(&format!("/exercise/catalog/{exercise_id}")).await;
+    assert_eq!(app_custom_still["media"].as_array().unwrap().len(), 1);
+
+    sqlx::query("DELETE FROM exercise_catalog WHERE id=$1")
+        .bind(&dataset_id)
+        .execute(&app.pool)
+        .await
+        .expect("cleanup dataset row");
+    other.cleanup().await;
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn context_has_media_and_session_weight_snapshot() {
+    let Some(app) = setup().await else {
+        eprintln!("SKIP context_has_media_and_session_weight_snapshot: no DATABASE_URL");
+        return;
+    };
+    let with_media = app
+        .create_exercise(exercise_payload("Press B", vec![], &["Chest"], &[]))
+        .await;
+    let media_exercise_id = with_media["id"].as_str().unwrap().to_string();
+    let without_media = app
+        .create_exercise(exercise_payload("Row A", vec![], &["Back"], &[]))
+        .await;
+    let plain_exercise_id = without_media["id"].as_str().unwrap().to_string();
+
+    let workout = app
+        .create_workout(json!({
+            "date": day(0),
+            "title": "Hoy",
+            "items": [
+                {"position": 0, "exercise_id": media_exercise_id, "sets": 1, "reps": 5},
+                {"position": 1, "exercise_id": plain_exercise_id, "sets": 1, "reps": 5},
+                {"position": 2, "custom_name": "Estiramiento", "sets": 1, "duration_seconds": 30}
+            ]
+        }))
+        .await;
+    let workout_id = workout["id"].as_str().unwrap().to_string();
+    let item_id = workout["items"][0]["id"].as_str().unwrap().to_string();
+
+    let (_, context) = app.get("/exercise/context").await;
+    let planned = context["planned_workouts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["id"] == workout_id)
+        .expect("planned workout in context");
+    assert!(planned["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|item| item["has_media"] == false));
+
+    let (status, _) = app
+        .put(
+            &format!("/exercise/catalog/{media_exercise_id}/media"),
+            json!({"media": [{"url": "https://cdn.jsdelivr.net/gh/a/b@main/x.gif"}]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, context) = app.get("/exercise/context").await;
+    let planned = context["planned_workouts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["id"] == workout_id)
+        .expect("planned workout in context");
+    let item_by_exercise = |id: &str| {
+        planned["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["exercise_id"] == id)
+            .expect("exercise item")
+    };
+    assert_eq!(item_by_exercise(&media_exercise_id)["has_media"], true);
+    assert_eq!(item_by_exercise(&plain_exercise_id)["has_media"], false);
+    let custom = planned["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["exercise_id"].is_null())
+        .unwrap();
+    assert_eq!(custom["has_media"], false);
+
+    // Weight snapshot on session_finish path.
+    let (status, _) = app
+        .put("/exercise/measurements", json!({"weight_kg": 70.5}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, session) = app
+        .post("/exercise/sessions", json!({"workout_id": workout_id}))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{session}");
+    let session_id = session["id"].as_str().unwrap().to_string();
+    let (status, _) = app
+        .put(
+            &format!("/exercise/sessions/{session_id}/sets"),
+            json!({"workout_item_id": item_id, "set_number": 1, "reps": 5}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, finished) = app
+        .post(&format!("/exercise/sessions/{session_id}/finish"), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{finished}");
+    assert_eq!(finished["weight_kg"], 70.5);
+    let (_, detail) = app.get(&format!("/exercise/sessions/{session_id}")).await;
+    assert_eq!(detail["weight_kg"], 70.5);
+    let (_, sessions) = app.get("/exercise/sessions").await;
+    assert_eq!(sessions[0]["weight_kg"], 70.5);
+    let (_, context) = app.get("/exercise/context").await;
+    let context_session = context["recent_sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == session_id)
+        .expect("session in context");
+    assert_eq!(context_session["weight_kg"], 70.5);
+    let (_, history) = app
+        .get(&format!("/exercise/history/by-exercise/{media_exercise_id}"))
+        .await;
+    assert_eq!(history["sessions"][0]["weight_kg"], 70.5);
+    let (_, muscle_history) = app.get("/exercise/history/by-muscle/chest").await;
+    assert_eq!(muscle_history["sessions"][0]["weight_kg"], 70.5);
+
+    // Later weight changes never rewrite the stored snapshot.
+    let (status, _) = app
+        .put("/exercise/measurements", json!({"weight_kg": 72}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, detail_after) = app.get(&format!("/exercise/sessions/{session_id}")).await;
+    assert_eq!(detail_after["weight_kg"], 70.5);
+
+    // Quick-complete path snapshots the latest weight at completion time.
+    let quick_workout = app
+        .create_workout(json!({
+            "date": day(1),
+            "title": "Mañana",
+            "items": [{"custom_name": "Movilidad", "sets": 1, "duration_seconds": 60}]
+        }))
+        .await;
+    let quick_workout_id = quick_workout["id"].as_str().unwrap().to_string();
+    let (status, completed) = app
+        .post(
+            &format!("/exercise/workouts/{quick_workout_id}/complete"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{completed}");
+    assert_eq!(completed["status"], "done");
+    let (_, sessions) = app.get("/exercise/sessions").await;
+    let quick_session = sessions
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["workout_id"] == quick_workout_id)
+        .expect("quick session");
+    assert_eq!(quick_session["quick_complete"], true);
+    assert_eq!(quick_session["weight_kg"], 72.0);
+    let (_, context) = app.get("/exercise/context").await;
+    let quick_context_session = context["recent_sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["workout_id"] == quick_workout_id)
+        .expect("quick session in context");
+    assert_eq!(quick_context_session["weight_kg"], 72.0);
+
+    // has_media visibility for another user on a global exercise: only global
+    // or own media count, never another user's manual row.
+    let dataset_id = format!("test_has_media_dataset_{}", Uuid::new_v4());
+    sqlx::query(
+        "INSERT INTO exercise_catalog (id, name, equipment, primary_muscles, source, user_id) VALUES ($1,'Dataset Has Media','{}','{chest}','free-exercise-db',NULL)",
+    )
+    .bind(&dataset_id)
+    .execute(&app.pool)
+    .await
+    .expect("seed dataset row");
+    let (status, _) = app
+        .put(
+            &format!("/exercise/catalog/{dataset_id}/media"),
+            json!({"media": [{"url": "https://cdn.jsdelivr.net/gh/a/b@main/x.gif"}]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let other = setup().await.expect("second test app");
+    let other_workout = other
+        .create_workout(json!({
+            "date": day(0),
+            "title": "Global",
+            "items": [{"exercise_id": dataset_id, "sets": 1, "reps": 5}]
+        }))
+        .await;
+    let other_workout_id = other_workout["id"].as_str().unwrap().to_string();
+    let (_, other_context) = other.get("/exercise/context").await;
+    let other_planned = other_context["planned_workouts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["id"] == other_workout_id)
+        .expect("other planned workout");
+    assert_eq!(other_planned["items"][0]["has_media"], false);
+    // Completing without any measurement snapshots NULL (never invented).
+    let (status, _) = other
+        .post(
+            &format!("/exercise/workouts/{other_workout_id}/complete"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, other_sessions) = other.get("/exercise/sessions").await;
+    assert!(other_sessions[0]["weight_kg"].is_null());
+
+    let (status, _) = other
+        .put(
+            &format!("/exercise/catalog/{dataset_id}/media"),
+            json!({"media": [{"url": "https://cdn.jsdelivr.net/gh/a/b@main/x.gif"}]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, other_context) = other.get("/exercise/context").await;
+    let other_planned = other_context["planned_workouts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["id"] == other_workout_id)
+        .expect("other planned workout");
+    assert_eq!(other_planned["items"][0]["has_media"], true);
+
+    // Delete the other user first so its workout_items no longer reference the
+    // shared dataset row (ON DELETE SET NULL would violate the item CHECK).
+    other.cleanup().await;
+    sqlx::query("DELETE FROM exercise_catalog WHERE id=$1")
+        .bind(&dataset_id)
+        .execute(&app.pool)
+        .await
+        .expect("cleanup dataset row");
     app.cleanup().await;
 }

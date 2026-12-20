@@ -13,6 +13,7 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 
 use crate::error::AppError;
+use crate::exercise::dates::today_bogota;
 use crate::exercise::models::{
     CatalogQuery, DecimalInput, UpdateProfileRequest, WorkoutFeedbackRequest, WorkoutItemInput,
 };
@@ -438,12 +439,164 @@ pub fn validate_optional_weight(
     parse_weight(raw.as_ref(), field)
 }
 
-/// Profile completeness contract: `level` AND `limitations` must both be set
-/// (non-null and non-blank). An empty limitations string means "unset"; agents
-/// wanting to explicitly say "none" should save `"Ninguna"`.
-pub fn profile_complete(level: Option<&str>, limitations: Option<&str>) -> bool {
-    level.is_some_and(|v| !v.trim().is_empty())
-        && limitations.is_some_and(|v| !v.trim().is_empty())
+/// Parse a JSON number or decimal string into a bounded NUMERIC with at most
+/// `max_scale` decimal places. Used by body profile and measurement inputs.
+pub fn parse_decimal_bounded(
+    input: &DecimalInput,
+    field: &str,
+    min: Decimal,
+    max: Decimal,
+    max_scale: u32,
+) -> Result<Decimal, AppError> {
+    let raw = match input {
+        DecimalInput::Number(n) => n.to_string(),
+        DecimalInput::String(s) => s.trim().to_string(),
+    };
+    let value = Decimal::from_str(&raw).map_err(|_| {
+        AppError::Validation(format!(
+            "{field} debe ser un número entre {min} y {max} con máximo {max_scale} decimales"
+        ))
+    })?;
+    if value < min || value > max || value.scale() > max_scale {
+        return Err(AppError::Validation(format!(
+            "{field} debe ser un número entre {min} y {max} con máximo {max_scale} decimales"
+        )));
+    }
+    Ok(value)
+}
+
+pub fn validate_sex_for_formula(raw: Option<&str>) -> Result<Option<String>, AppError> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(value) => {
+            let normalized = value.to_lowercase();
+            if matches!(normalized.as_str(), "male" | "female") {
+                Ok(Some(normalized))
+            } else {
+                Err(AppError::Validation(
+                    "sex_for_formula debe ser male o female".into(),
+                ))
+            }
+        }
+    }
+}
+
+pub fn validate_activity_level(raw: Option<&str>) -> Result<Option<String>, AppError> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(value) => {
+            let normalized = value.to_lowercase();
+            if matches!(
+                normalized.as_str(),
+                "sedentary" | "light" | "moderate" | "high" | "very_high"
+            ) {
+                Ok(Some(normalized))
+            } else {
+                Err(AppError::Validation(
+                    "activity_level debe ser sedentary, light, moderate, high o very_high".into(),
+                ))
+            }
+        }
+    }
+}
+
+/// Validate a birth date: strict YYYY-MM-DD, not in the future (America/Bogota)
+/// and not before a plausible adult lifespan bound (1900-01-01).
+pub fn validate_birth_date(raw: Option<&str>) -> Result<Option<NaiveDate>, AppError> {
+    let Some(raw) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    let date = parse_date(raw, "birth_date")?;
+    let min = NaiveDate::from_ymd_opt(1900, 1, 1).expect("valid date");
+    if date < min {
+        return Err(AppError::Validation(
+            "birth_date debe ser una fecha posterior a 1900-01-01".into(),
+        ));
+    }
+    if date > today_bogota() {
+        return Err(AppError::Validation(
+            "birth_date no puede ser una fecha futura".into(),
+        ));
+    }
+    Ok(Some(date))
+}
+
+/// Validate an optional measurement date (`YYYY-MM-DD`, not future, not before
+/// 1900-01-01) in America/Bogota.
+pub fn validate_measurement_date(raw: &str, field: &str) -> Result<NaiveDate, AppError> {
+    let date = parse_date(raw, field)?;
+    let min = NaiveDate::from_ymd_opt(1900, 1, 1).expect("valid date");
+    if date < min {
+        return Err(AppError::Validation(format!(
+            "{field} debe ser una fecha posterior a 1900-01-01"
+        )));
+    }
+    if date > today_bogota() {
+        return Err(AppError::Validation(format!(
+            "{field} no puede ser una fecha futura (hoy en Bogotá es {})",
+            today_bogota().format("%Y-%m-%d")
+        )));
+    }
+    Ok(date)
+}
+
+pub fn validate_measurement_source(raw: Option<&str>) -> Result<String, AppError> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok("manual".to_string()),
+        Some(value) => {
+            let normalized = value.to_lowercase();
+            if matches!(normalized.as_str(), "manual" | "agent" | "import") {
+                Ok(normalized)
+            } else {
+                Err(AppError::Validation(
+                    "source debe ser manual, agent o import".into(),
+                ))
+            }
+        }
+    }
+}
+
+/// `GET /api/exercise/body?range=` accepts `Nd` with `1 <= N <= 365`;
+/// default `90d` (the documented 7d/30d/90d/180d/365d presets are all `Nd`).
+pub fn parse_body_range(raw: Option<&str>) -> Result<i64, AppError> {
+    let Some(raw) = raw else {
+        return Ok(90);
+    };
+    let value = raw.trim().to_lowercase();
+    let Some(days_raw) = value.strip_suffix('d') else {
+        return Err(AppError::Validation(
+            "range debe tener el formato Nd (por ejemplo 7d, 30d, 90d, 180d, 365d), con 1 <= N <= 365"
+                .into(),
+        ));
+    };
+    let days: i64 = days_raw.parse().map_err(|_| {
+        AppError::Validation(
+            "range debe tener el formato Nd (por ejemplo 7d, 30d, 90d, 180d, 365d), con 1 <= N <= 365"
+                .into(),
+        )
+    })?;
+    if !(1..=365).contains(&days) {
+        return Err(AppError::Validation(
+            "range debe ser Nd con 1 <= N <= 365 (por ejemplo 7d, 30d, 90d, 180d)".into(),
+        ));
+    }
+    Ok(days)
+}
+
+/// Profile completeness contract (S1): `height_cm`, a current weight
+/// measurement, `birth_date`, and (`sex_for_formula` OR `bmr_override_kcal`)
+/// must all be present. Existing profile fields (`level`, `limitations`, ...)
+/// remain stored and editable but no longer gate completeness.
+pub fn profile_complete(
+    height_cm: Option<f64>,
+    birth_date: Option<NaiveDate>,
+    sex_for_formula: Option<&str>,
+    bmr_override_kcal: Option<i32>,
+    has_current_weight: bool,
+) -> bool {
+    let height = height_cm.is_some_and(|value| value > 0.0);
+    let sex = sex_for_formula.is_some_and(|value| matches!(value.trim(), "male" | "female"));
+    height && birth_date.is_some() && has_current_weight && (sex || bmr_override_kcal.is_some())
 }
 
 #[derive(Debug, Clone)]
@@ -455,6 +608,12 @@ pub struct ValidatedProfile {
     pub days_per_week: Option<i16>,
     pub default_minutes: Option<i16>,
     pub notes: Option<String>,
+    pub height_cm: Option<Decimal>,
+    pub birth_date: Option<NaiveDate>,
+    pub sex_for_formula: Option<String>,
+    pub activity_level: Option<String>,
+    pub target_weight_kg: Option<Decimal>,
+    pub bmr_override_kcal: Option<i32>,
 }
 
 /// Validate a full PUT profile body. Omitted fields replace with empty/null
@@ -489,6 +648,44 @@ pub fn validate_profile_request(
         }
     };
     let notes = normalize_optional_text(body.notes.as_deref(), MAX_TEXT_LEN, "notes")?;
+    let height_cm = body
+        .height_cm
+        .as_ref()
+        .map(|input| {
+            parse_decimal_bounded(
+                input,
+                "height_cm",
+                Decimal::from(50),
+                Decimal::from(250),
+                2,
+            )
+        })
+        .transpose()?;
+    let birth_date = validate_birth_date(body.birth_date.as_deref())?;
+    let sex_for_formula = validate_sex_for_formula(body.sex_for_formula.as_deref())?;
+    let activity_level = validate_activity_level(body.activity_level.as_deref())?;
+    let target_weight_kg = body
+        .target_weight_kg
+        .as_ref()
+        .map(|input| {
+            parse_decimal_bounded(
+                input,
+                "target_weight_kg",
+                Decimal::from(20),
+                Decimal::from(500),
+                2,
+            )
+        })
+        .transpose()?;
+    let bmr_override_kcal = match body.bmr_override_kcal {
+        None => None,
+        Some(v) if (500..=10_000).contains(&v) => Some(v),
+        Some(_) => {
+            return Err(AppError::Validation(
+                "bmr_override_kcal debe ser un entero entre 500 y 10000".into(),
+            ))
+        }
+    };
     Ok(ValidatedProfile {
         equipment,
         level,
@@ -497,6 +694,12 @@ pub fn validate_profile_request(
         days_per_week,
         default_minutes,
         notes,
+        height_cm,
+        birth_date,
+        sex_for_formula,
+        activity_level,
+        target_weight_kg,
+        bmr_override_kcal,
     })
 }
 
@@ -905,12 +1108,32 @@ mod tests {
     }
 
     #[test]
-    fn profile_complete_requires_level_and_non_blank_limitations() {
-        assert!(!profile_complete(None, Some("Ninguna")));
-        assert!(!profile_complete(Some("beginner"), None));
-        assert!(!profile_complete(Some("beginner"), Some("   ")));
-        assert!(profile_complete(Some("beginner"), Some("Ninguna")));
-        assert!(profile_complete(Some("expert"), Some("rodilla izquierda")));
+    fn profile_complete_requires_body_fields_weight_and_sex_or_override() {
+        let birth = NaiveDate::from_ymd_opt(1990, 5, 10).unwrap();
+        assert!(!profile_complete(Some(175.0), Some(birth), Some("male"), None, false));
+        assert!(!profile_complete(None, Some(birth), Some("male"), None, true));
+        assert!(!profile_complete(Some(175.0), None, Some("male"), None, true));
+        assert!(!profile_complete(Some(175.0), Some(birth), None, None, true));
+        assert!(profile_complete(Some(175.0), Some(birth), Some("male"), None, true));
+        assert!(profile_complete(Some(175.0), Some(birth), Some("female"), None, true));
+        assert!(profile_complete(Some(175.0), Some(birth), None, Some(1800), true));
+    }
+
+    #[test]
+    fn body_range_parser_defaults_and_bounds() {
+        assert_eq!(parse_body_range(None).unwrap(), 90);
+        for (raw, expected) in [
+            ("7d", 7),
+            ("30d", 30),
+            ("90d", 90),
+            ("180d", 180),
+            ("365D", 365),
+        ] {
+            assert_eq!(parse_body_range(Some(raw)).unwrap(), expected);
+        }
+        for bad in ["0d", "366d", "30", "month", "7x", ""] {
+            assert_422(parse_body_range(Some(bad)).unwrap_err());
+        }
     }
 
     #[test]

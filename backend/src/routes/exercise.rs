@@ -24,7 +24,7 @@ use crate::{
     auth::helper::require_user_id,
     error::AppError,
     exercise::{
-        catalog, context, models, profile, sessions, stats, workouts,
+        body, catalog, context, measurements, media, models, profile, sessions, stats, workouts,
     },
     state::AppState,
 };
@@ -409,4 +409,76 @@ pub async fn get_stats_handler(
     let user_id = require_user_id(&headers, &state.pool).await?;
     let response = stats::get_stats(&state.pool, user_id, &query).await?;
     Ok(Json(response))
+}
+
+pub async fn get_body_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<models::BodyQuery>,
+) -> Result<Json<models::BodyResponse>, AppError> {
+    let user_id = require_user_id(&headers, &state.pool).await?;
+    let response = body::get_body(&state.pool, user_id, &query).await?;
+    Ok(Json(response))
+}
+
+pub async fn list_measurements_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<models::MeasurementListQuery>,
+) -> Result<Json<Vec<models::MeasurementWire>>, AppError> {
+    let user_id = require_user_id(&headers, &state.pool).await?;
+    let response = measurements::list_measurements(&state.pool, user_id, &query).await?;
+    Ok(Json(response))
+}
+
+pub async fn put_measurement_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<models::PutMeasurementRequest>,
+) -> Result<Json<models::MeasurementWire>, AppError> {
+    let user_id = require_user_id(&headers, &state.pool).await?;
+    let response = measurements::upsert_measurement(&state.pool, user_id, &body).await?;
+    Ok(Json(response))
+}
+
+pub async fn patch_measurement_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(date): Path<String>,
+    Json(body): Json<models::PatchMeasurementRequest>,
+) -> Result<Json<models::MeasurementWire>, AppError> {
+    let user_id = require_user_id(&headers, &state.pool).await?;
+    let response = measurements::patch_measurement(&state.pool, user_id, &date, &body).await?;
+    Ok(Json(response))
+}
+
+pub async fn delete_measurement_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(date): Path<String>,
+) -> Result<StatusCode, AppError> {
+    let user_id = require_user_id(&headers, &state.pool).await?;
+    measurements::delete_measurement(&state.pool, user_id, &date).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn put_catalog_media_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(exercise_id): Path<String>,
+    Json(body): Json<models::SetExerciseMediaRequest>,
+) -> Result<Json<Vec<models::ExerciseMediaWire>>, AppError> {
+    let user_id = require_user_id(&headers, &state.pool).await?;
+    let response = media::set_exercise_media(&state.pool, user_id, &exercise_id, &body).await?;
+    Ok(Json(response))
+}
+
+pub async fn delete_catalog_media_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((exercise_id, media_id)): Path<(String, Uuid)>,
+) -> Result<StatusCode, AppError> {
+    let user_id = require_user_id(&headers, &state.pool).await?;
+    media::delete_exercise_media(&state.pool, user_id, &exercise_id, media_id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }

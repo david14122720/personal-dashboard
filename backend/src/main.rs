@@ -378,6 +378,14 @@ fn api_routes() -> Router<AppState> {
                 .delete(routes::exercise::delete_catalog_handler),
         )
         .route(
+            "/exercise/catalog/{id}/media",
+            put(routes::exercise::put_catalog_media_handler),
+        )
+        .route(
+            "/exercise/catalog/{id}/media/{media_id}",
+            delete(routes::exercise::delete_catalog_media_handler),
+        )
+        .route(
             "/exercise/workouts",
             get(routes::exercise::list_workouts_handler)
                 .post(routes::exercise::create_workout_handler),
@@ -458,6 +466,17 @@ fn api_routes() -> Router<AppState> {
             get(routes::exercise::history_by_muscle_handler),
         )
         .route("/exercise/stats", get(routes::exercise::get_stats_handler))
+        .route("/exercise/body", get(routes::exercise::get_body_handler))
+        .route(
+            "/exercise/measurements",
+            get(routes::exercise::list_measurements_handler)
+                .put(routes::exercise::put_measurement_handler),
+        )
+        .route(
+            "/exercise/measurements/{date}",
+            patch(routes::exercise::patch_measurement_handler)
+                .delete(routes::exercise::delete_measurement_handler),
+        )
         // A5 (login hardening): session listing and revoke-all. Mounted next
         // to `/tokens`; both handlers are session-only (API tokens get 401).
         .route(
@@ -485,9 +504,11 @@ fn api_routes() -> Router<AppState> {
 /// `style-src 'unsafe-inline'` is deliberately unchanged: React and recharts
 /// write inline `style` attributes at runtime. `'unsafe-eval'` stays absent: no
 /// shipped chunk calls `eval` or `new Function` (checked against the deployed
-/// bundle). Everything else is same-origin, so a compromised third-party asset
-/// cannot pull in a remote script, frame the app, rewrite the document base or
-/// post a form outwards.
+/// bundle). Scripts, fonts, connections and frames stay same-origin except for
+/// the exact media hosts/media policy approved for the Exercise module
+/// (`img-src`/`media-src` remote media hosts and the `www.youtube-nocookie.com`
+/// embed frame), so a compromised third-party asset cannot pull in a remote
+/// script, frame the app, rewrite the document base or post a form outwards.
 /// Root router: health probes stay at `/`, the API nests under `/api`, and
 /// static assets (the exported frontend) serve same-origin with an SPA
 /// fallback to `index.html` so the client router owns non-API misses.
@@ -1396,8 +1417,11 @@ mod api_nest_tests {
     /// no-static-dir shape: `script-src` is just `'self'` because there is
     /// nothing to hash.
     const EXPECTED_CSP: &str = "default-src 'self'; script-src 'self'; \
-        style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; \
-        font-src 'self' data:; connect-src 'self'; object-src 'none'; \
+        style-src 'self' 'unsafe-inline'; \
+        img-src 'self' data: blob: https://raw.githubusercontent.com https://cdn.jsdelivr.net https://upload.wikimedia.org; \
+        font-src 'self' data:; connect-src 'self'; \
+        media-src 'self' data: blob: https://raw.githubusercontent.com https://cdn.jsdelivr.net https://upload.wikimedia.org; \
+        frame-src https://www.youtube-nocookie.com; object-src 'none'; \
         base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
 
     /// Hardening round 11 (security audit S5): the `/api` subtree keeps an
@@ -1825,12 +1849,16 @@ mod api_nest_tests {
         let csp = csp.to_str().unwrap();
         assert_eq!(
             csp.matches(';').count(),
-            9,
-            "{context}: the policy must keep exactly ten directives"
+            11,
+            "{context}: the policy must keep exactly twelve directives"
         );
         for directive in [
             "default-src 'self'",
             "script-src 'self'",
+            "connect-src 'self'",
+            "img-src 'self' data: blob: https://raw.githubusercontent.com https://cdn.jsdelivr.net https://upload.wikimedia.org",
+            "media-src 'self' data: blob: https://raw.githubusercontent.com https://cdn.jsdelivr.net https://upload.wikimedia.org",
+            "frame-src https://www.youtube-nocookie.com",
             "object-src 'none'",
             "base-uri 'self'",
             "frame-ancestors 'none'",
@@ -1857,6 +1885,10 @@ mod api_nest_tests {
         assert!(
             !csp.contains("unsafe-eval"),
             "{context}: CSP must not allow eval"
+        );
+        assert!(
+            !csp.contains('*'),
+            "{context}: CSP must not use wildcard sources"
         );
         assert_eq!(
             headers

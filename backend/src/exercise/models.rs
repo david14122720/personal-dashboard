@@ -48,6 +48,76 @@ pub struct UpdateProfileRequest {
     pub days_per_week: Option<i16>,
     pub default_minutes: Option<i16>,
     pub notes: Option<String>,
+    // Body-profile fields (S1). PUT is a full replace: an omitted field is
+    // stored as NULL.
+    pub height_cm: Option<DecimalInput>,
+    pub birth_date: Option<String>,
+    pub sex_for_formula: Option<String>,
+    pub activity_level: Option<String>,
+    pub target_weight_kg: Option<DecimalInput>,
+    pub bmr_override_kcal: Option<i32>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BodyQuery {
+    pub range: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeasurementListQuery {
+    pub from: Option<String>,
+    pub to: Option<String>,
+}
+
+/// `PUT /api/exercise/measurements` upsert by `(user, date)`. `date` defaults
+/// to today in America/Bogota; omitting the optional fields replaces them with
+/// NULL (PUT semantics) and `source` defaults to `manual`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PutMeasurementRequest {
+    pub date: Option<String>,
+    pub weight_kg: DecimalInput,
+    pub body_fat_pct: Option<DecimalInput>,
+    pub waist_cm: Option<DecimalInput>,
+    pub notes: Option<String>,
+    pub source: Option<String>,
+}
+
+/// `PATCH /api/exercise/measurements/{date}` partial update. Absent keeps the
+/// stored value; explicit `null` clears a nullable field.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PatchMeasurementRequest {
+    #[serde(default, deserialize_with = "double_option")]
+    pub weight_kg: Option<Option<DecimalInput>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub body_fat_pct: Option<Option<DecimalInput>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub waist_cm: Option<Option<DecimalInput>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub notes: Option<Option<String>>,
+    pub source: Option<String>,
+}
+
+/// `PUT /api/exercise/catalog/{id}/media` body (replaces the caller's manual
+/// media list; curated global rows are preserved).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetExerciseMediaRequest {
+    pub media: Vec<ExerciseMediaInput>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExerciseMediaInput {
+    #[serde(rename = "type")]
+    pub media_type: Option<String>,
+    pub url: String,
+    pub source: Option<String>,
+    pub license: Option<String>,
+    pub attribution_text: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -328,8 +398,56 @@ pub struct ProfileResponse {
     pub days_per_week: Option<i16>,
     pub default_minutes: Option<i16>,
     pub notes: Option<String>,
+    pub height_cm: Option<f64>,
+    pub birth_date: Option<NaiveDate>,
+    pub sex_for_formula: Option<String>,
+    pub activity_level: Option<String>,
+    pub target_weight_kg: Option<f64>,
+    pub bmr_override_kcal: Option<i32>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// Plain body-profile input for the pure calculation service (extracted from
+/// [`ProfileResponse`] so calculations need no database types).
+#[derive(Debug, Clone, Default)]
+pub struct BodyProfileInput {
+    pub height_cm: Option<f64>,
+    pub birth_date: Option<NaiveDate>,
+    pub sex_for_formula: Option<String>,
+    pub activity_level: Option<String>,
+    pub target_weight_kg: Option<f64>,
+    pub bmr_override_kcal: Option<i32>,
+}
+
+impl BodyProfileInput {
+    pub fn from_profile(profile: Option<&ProfileResponse>) -> Self {
+        match profile {
+            Some(profile) => Self {
+                height_cm: profile.height_cm,
+                birth_date: profile.birth_date,
+                sex_for_formula: profile.sex_for_formula.clone(),
+                activity_level: profile.activity_level.clone(),
+                target_weight_kg: profile.target_weight_kg,
+                bmr_override_kcal: profile.bmr_override_kcal,
+            },
+            None => Self::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct ExerciseMediaWire {
+    pub id: Uuid,
+    pub exercise_id: String,
+    #[serde(rename = "type")]
+    pub media_type: String,
+    pub url: String,
+    pub position: i32,
+    pub source: String,
+    pub license: Option<String>,
+    pub attribution_text: Option<String>,
+    pub match_confidence: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -353,8 +471,103 @@ pub struct CatalogExerciseResponse {
     /// Computed at query time: every required equipment token is available in
     /// the caller's profile (empty equipment is always home-eligible).
     pub home_only: bool,
+    /// Visible visual media sorted by position/id (global curated rows plus
+    /// rows owned by the caller; foreign user rows are never included).
+    pub media: Vec<ExerciseMediaWire>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct MeasurementWire {
+    pub date: NaiveDate,
+    pub weight_kg: f64,
+    pub body_fat_pct: Option<f64>,
+    pub waist_cm: Option<f64>,
+    pub notes: Option<String>,
+    pub source: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Measurement point inside `GET /api/exercise/body` history.
+#[derive(Debug, Clone, Serialize)]
+pub struct BodyMeasurementPoint {
+    pub date: NaiveDate,
+    pub weight: f64,
+    pub body_fat: Option<f64>,
+    pub waist: Option<f64>,
+    pub notes: Option<String>,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MovingAveragePoint {
+    pub date: NaiveDate,
+    /// Trailing 7-calendar-day average of recorded weights ending on `date`.
+    pub weight: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct WeightTrend {
+    pub change_7d: Option<f64>,
+    pub change_30d: Option<f64>,
+    pub change_90d: Option<f64>,
+    /// Recent rate of change in kg/week, computed over at least 7 days
+    /// (preferring a >=14-day reference) for the rapid-change hint.
+    pub weekly_rate_kg: Option<f64>,
+    pub moving_average_7d: Vec<MovingAveragePoint>,
+    pub target_weight: Option<f64>,
+    /// Signed `target_weight - current_weight`: negative means the user is
+    /// above the target and needs to lose weight.
+    pub distance_to_target: Option<f64>,
+    pub latest_date: Option<NaiveDate>,
+    pub days_since_last: Option<i64>,
+}
+
+/// Shared body summary used by `GET /api/exercise/body`, the context `body`
+/// block, stats and (through HTTP) MCP. All numbers come from the single pure
+/// calculation service in `exercise::body`.
+#[derive(Debug, Clone, Serialize)]
+pub struct BodySummary {
+    pub today: NaiveDate,
+    pub height_cm: Option<f64>,
+    /// Alias of `height_cm` matching the documented `get_body` contract.
+    pub height: Option<f64>,
+    pub age: Option<i64>,
+    pub current_weight: Option<f64>,
+    pub bmi: Option<f64>,
+    pub bmi_category: Option<String>,
+    pub bmi_note: Option<String>,
+    pub bmr_kcal: Option<i32>,
+    /// `"estimation"`, `"manual"` or `null`.
+    pub bmr_source: Option<String>,
+    /// Human label: `"estimación"`, `"manual"` or `null`.
+    pub bmr_label: Option<String>,
+    pub tdee_kcal: Option<i32>,
+    pub tdee_label: Option<String>,
+    pub activity_factor: Option<f64>,
+    pub target_weight: Option<f64>,
+    pub distance_to_target: Option<f64>,
+    pub trend: WeightTrend,
+    pub missing_fields: Vec<String>,
+    pub hints: Vec<String>,
+    pub profile_complete: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BodyRange {
+    pub days: i64,
+    pub from: NaiveDate,
+    pub to: NaiveDate,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BodyResponse {
+    #[serde(flatten)]
+    pub summary: BodySummary,
+    pub range: BodyRange,
+    pub measurements: Vec<BodyMeasurementPoint>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -373,6 +586,10 @@ pub struct WorkoutItemWire {
     pub rest_seconds: i32,
     pub target_weight: Option<Decimal>,
     pub notes: Option<String>,
+    /// Whether the caller can see at least one media row for this item's
+    /// exercise (global curated rows or caller-owned rows only). False for
+    /// free-form `custom_name` items and exercises without visible media.
+    pub has_media: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -447,6 +664,8 @@ pub struct SessionWire {
     pub energy: Option<i16>,
     pub discomfort: Option<String>,
     pub notes: Option<String>,
+    /// Body-weight snapshot (kg) captured when the session finished.
+    pub weight_kg: Option<f64>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub workout_title: Option<String>,
@@ -478,6 +697,9 @@ pub struct ContextResponse {
     pub recent_sessions: Vec<SessionWire>,
     pub last_done_by_exercise: Vec<crate::exercise::metrics::LastDoneByExercise>,
     pub muscle_status: BTreeMap<String, crate::exercise::metrics::MuscleStatusEntry>,
+    /// Body summary from the shared body service (same numbers as
+    /// `GET /api/exercise/body`).
+    pub body: BodySummary,
     pub today: NaiveDate,
     pub days_back: i64,
     pub days_ahead: i64,
@@ -497,6 +719,12 @@ pub struct ProfileRow {
     pub days_per_week: Option<i16>,
     pub default_minutes: Option<i16>,
     pub notes: Option<String>,
+    pub height_cm: Option<f64>,
+    pub birth_date: Option<NaiveDate>,
+    pub sex_for_formula: Option<String>,
+    pub activity_level: Option<String>,
+    pub target_weight_kg: Option<f64>,
+    pub bmr_override_kcal: Option<i32>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -512,6 +740,12 @@ impl From<ProfileRow> for ProfileResponse {
             days_per_week: row.days_per_week,
             default_minutes: row.default_minutes,
             notes: row.notes,
+            height_cm: row.height_cm,
+            birth_date: row.birth_date,
+            sex_for_formula: row.sex_for_formula,
+            activity_level: row.activity_level,
+            target_weight_kg: row.target_weight_kg,
+            bmr_override_kcal: row.bmr_override_kcal,
             created_at: row.created_at,
             updated_at: row.updated_at,
         }
@@ -561,6 +795,7 @@ impl From<CatalogRow> for CatalogExerciseResponse {
             active: row.active,
             user_id: row.user_id,
             home_only: row.home_only,
+            media: Vec::new(),
             created_at: row.created_at,
             updated_at: row.updated_at,
         }
@@ -622,6 +857,7 @@ impl From<WorkoutItemRow> for WorkoutItemWire {
             rest_seconds: row.rest_seconds,
             target_weight: row.target_weight,
             notes: row.notes,
+            has_media: false,
         }
     }
 }
@@ -639,6 +875,7 @@ pub struct SessionRow {
     pub discomfort: Option<String>,
     pub notes: Option<String>,
     pub quick_complete: bool,
+    pub weight_kg: Option<f64>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub workout_title: Option<String>,
