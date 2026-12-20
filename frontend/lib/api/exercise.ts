@@ -71,6 +71,9 @@ export interface ExerciseWorkoutItemWire {
   rest_seconds?: number | null;
   target_weight?: number | string | null;
   notes?: string | null;
+  /** Whether the caller can see at least one media row for this item's
+   * exercise (global curated or caller-owned). False for custom_name items. */
+  has_media?: boolean;
 }
 
 export interface ExerciseSetLogWire {
@@ -189,6 +192,38 @@ export interface ExerciseProfileWire {
   updated_at?: string | null;
 }
 
+/** Visual media row returned by the backend (`ExerciseMediaWire`).
+ * Global curated rows plus caller-owned manual rows are visible to the caller;
+ * `match_confidence === "manual"` identifies caller-owned rows that can be
+ * removed through the media endpoints. */
+export type ExerciseMediaType = "image" | "gif" | "video" | "youtube";
+
+export interface ExerciseMediaWire {
+  id: string;
+  exercise_id: string;
+  type: ExerciseMediaType | string;
+  url: string;
+  position: number;
+  source: string;
+  license: string | null;
+  attribution_text: string | null;
+  match_confidence: string;
+}
+
+/** One item accepted by `PUT /api/exercise/catalog/{id}/media`. The backend
+ * infers `type` from the URL when omitted and defaults `source` to `manual`. */
+export interface ExerciseMediaInput {
+  type?: ExerciseMediaType | string;
+  url: string;
+  source?: string | null;
+  license?: string | null;
+  attribution_text?: string | null;
+}
+
+export interface SetExerciseMediaBody {
+  media: ExerciseMediaInput[];
+}
+
 /** `GET /api/exercise/catalog` row (backend `CatalogExerciseResponse`). */
 export interface ExerciseCatalogWire {
   id: string;
@@ -208,6 +243,9 @@ export interface ExerciseCatalogWire {
   active?: boolean;
   user_id?: string | null;
   home_only?: boolean;
+  /** Visible media sorted by position/id (global curated + caller-owned).
+   * Optional for older fixtures; the backend always serializes it. */
+  media?: ExerciseMediaWire[];
   created_at?: string | null;
   updated_at?: string | null;
 }
@@ -1146,6 +1184,50 @@ export function patchExerciseCatalog(
 /** `DELETE /api/exercise/catalog/{id}` — custom exercises only. */
 export function deleteExerciseCatalog(exerciseId: string): Promise<void> {
   return apiDelete(`/exercise/catalog/${encodeURIComponent(exerciseId)}`);
+}
+
+/** `PUT /api/exercise/catalog/{id}/media` — replace the caller's manual media
+ * rows, preserving curated global rows. Returns the full visible media list. */
+export function setExerciseMedia(
+  exerciseId: string,
+  media: ExerciseMediaInput[],
+): Promise<ExerciseMediaWire[]> {
+  const body: SetExerciseMediaBody = { media };
+  return apiPut<ExerciseMediaWire[]>(
+    `/exercise/catalog/${encodeURIComponent(exerciseId)}/media`,
+    body,
+  );
+}
+
+/** `DELETE /api/exercise/catalog/{id}/media/{media_id}` — remove one
+ * caller-owned manual media row. Curated global rows answer 403. */
+export function removeExerciseMedia(
+  exerciseId: string,
+  mediaId: string,
+): Promise<void> {
+  return apiDelete(
+    `/exercise/catalog/${encodeURIComponent(exerciseId)}/media/${encodeURIComponent(mediaId)}`,
+  );
+}
+
+/** Media mutations bound to the active SWR cache: every mutation revalidates
+ * the whole `exercise/` prefix (catalog list/search/detail). */
+export function useExerciseMediaActions() {
+  const { mutate } = useSWRConfig();
+  return {
+    async saveMedia(
+      exerciseId: string,
+      media: ExerciseMediaInput[],
+    ): Promise<ExerciseMediaWire[]> {
+      const result = await setExerciseMedia(exerciseId, media);
+      await mutate(isExerciseKey);
+      return result;
+    },
+    async removeMedia(exerciseId: string, mediaId: string): Promise<void> {
+      await removeExerciseMedia(exerciseId, mediaId);
+      await mutate(isExerciseKey);
+    },
+  };
 }
 
 /** `GET /api/exercise/workouts/{id}` — fresh routine detail (`workout_get`). */

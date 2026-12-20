@@ -3,7 +3,11 @@ import { SWRConfig } from "swr";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
-import type { ExerciseCatalogWire, ExerciseWorkoutWire } from "@/lib/api/exercise";
+import type {
+  ExerciseCatalogWire,
+  ExerciseMediaWire,
+  ExerciseWorkoutWire,
+} from "@/lib/api/exercise";
 
 vi.mock("@/lib/exercise/exercise", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/exercise/exercise")>();
@@ -365,6 +369,78 @@ describe("LibraryScreen detail modal", () => {
     expect(within(routine).getByLabelText("Fecha")).toHaveValue("2026-12-19");
     fireEvent.click(within(routine).getByRole("button", { name: "Cancelar" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  });
+});
+
+describe("LibraryScreen visual media", () => {
+  const media: ExerciseMediaWire[] = [
+    {
+      id: "repdb-1",
+      exercise_id: "ex-media",
+      type: "image",
+      url: "https://cdn.jsdelivr.net/gh/repdb/pose.webp",
+      position: 0,
+      source: "repdb",
+      license: "RepDB Free Tier License v1.0",
+      attribution_text: "Exercise data by RepDB (repdb.co)",
+      match_confidence: "high",
+    },
+  ];
+  const mediaExercise: ExerciseCatalogWire = {
+    ...bench,
+    id: "ex-media",
+    name: "Band Pull Apart",
+    name_es: "Apertura con banda",
+    images: [],
+    media,
+  };
+
+  it("uses ExerciseMedia in catalog cards with accessible attribution and no legacy thumbnail", async () => {
+    server.use(
+      http.get("http://test.local/api/exercise/catalog", () => HttpResponse.json([mediaExercise])),
+    );
+    renderScreen();
+    const card = await screen.findByRole("article", { name: "Apertura con banda" });
+    expect(
+      within(card).getByRole("img", { name: "Imagen de Apertura con banda" }),
+    ).toHaveAttribute("src", media[0].url);
+    expect(within(card).getByText("Exercise data by RepDB (repdb.co)")).toBeInTheDocument();
+    const figure = card.querySelector("figure");
+    expect(figure?.getAttribute("title")).toContain("Exercise data by RepDB (repdb.co)");
+  });
+
+  it("renders ExerciseMedia and the manual media manager in the detail modal", async () => {
+    const youtube: ExerciseMediaWire = {
+      id: "yt-1",
+      exercise_id: "ex-media",
+      type: "youtube",
+      url: "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ",
+      position: 0,
+      source: "exercemus",
+      license: "CC BY-SA 4.0",
+      attribution_text: "Video por autora / exercemus",
+      match_confidence: "high",
+    };
+    server.use(
+      http.get("http://test.local/api/exercise/catalog", () =>
+        HttpResponse.json([{ ...mediaExercise, media: [youtube] }]),
+      ),
+    );
+    renderScreen();
+    await screen.findByRole("article", { name: "Apertura con banda" });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Ver detalle de Apertura con banda" }),
+    );
+    const dialog = screen.getByRole("dialog", { name: "Apertura con banda" });
+    expect(within(dialog).getByRole("button", { name: "Ver video" })).toBeInTheDocument();
+    expect(dialog.querySelector("iframe")).toBeNull();
+    expect(
+      within(dialog).getAllByText("Video por autora / exercemus").length,
+    ).toBeGreaterThanOrEqual(1);
+    expect(within(dialog).getByRole("heading", { name: "Medios visuales" })).toBeInTheDocument();
+    expect(
+      within(dialog).getByRole("button", { name: "Agregar medio" }),
+    ).toHaveClass("min-h-11");
   });
 });
 

@@ -24,6 +24,7 @@ import {
   CircleIcon,
   PlayIcon,
 } from "./ExerciseIcons";
+import ExerciseMedia from "./ExerciseMedia";
 import ExerciseThumbnail from "./ExerciseThumbnail";
 import WorkRestTimer from "./WorkRestTimer";
 
@@ -174,6 +175,7 @@ export default function SessionFocusStage({
       ).display
     : "";
   const image = (catalogDetail.data?.images?.[0] ?? "").trim();
+  const media = catalogDetail.data?.media;
   const esInstructions = nonEmptyLines(catalogDetail.data?.instructions_es);
   const instructions =
     esInstructions.length > 0
@@ -269,12 +271,21 @@ export default function SessionFocusStage({
                     {t(PHASE_LABEL_KEY[normalizePhase(currentItem.phase)])}
                   </span>
                 </div>
-                <div className="flex flex-wrap items-start gap-3 sm:flex-nowrap">
-                  <ExerciseThumbnail
-                    src={image}
-                    alt={t("exercise.session.imageAlt", { name: currentDisplayName })}
-                    className="flex h-20 w-20 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-hair bg-card"
-                  />
+                <div className="flex flex-col gap-4 sm:flex-row sm:items-start">
+                  {media !== undefined ? (
+                    <ExerciseMedia
+                      media={media}
+                      name={currentDisplayName}
+                      size="lg"
+                      className="shrink-0 sm:w-72"
+                    />
+                  ) : (
+                    <ExerciseThumbnail
+                      src={image}
+                      alt={t("exercise.session.imageAlt", { name: currentDisplayName })}
+                      className="flex h-20 w-20 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-hair bg-card"
+                    />
+                  )}
                   <div className="min-w-0 flex-1">
                     <h3 className="break-words font-display text-xl font-semibold tracking-[-0.01em] text-instrument">
                       {currentDisplayName}

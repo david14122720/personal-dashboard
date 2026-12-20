@@ -30,6 +30,7 @@ import { t } from "@/lib/i18n";
 import ExerciseCatalogFormModal from "./ExerciseCatalogFormModal";
 import ExerciseDetailModal from "./ExerciseDetailModal";
 import { DumbbellIcon } from "./ExerciseIcons";
+import ExerciseMedia from "./ExerciseMedia";
 import ExerciseSubNav from "./ExerciseSubNav";
 import ExerciseThumbnail from "./ExerciseThumbnail";
 import RoutineCreateModal from "./RoutineCreateModal";
@@ -85,6 +86,7 @@ function CatalogCard({
 }) {
   const { display, english } = catalogDisplayName(exercise);
   const image = (exercise.images?.[0] ?? "").trim();
+  const media = exercise.media;
   const primaryMuscles = (exercise.primary_muscles ?? []).map(muscleLabel).filter(Boolean);
   const equipment = (exercise.equipment ?? []).map(equipmentLabel).filter(Boolean);
   const level = levelLabel(exercise.level);
@@ -97,10 +99,14 @@ function CatalogCard({
       className={`${deck.panel} flex h-full flex-col gap-3 p-4`}
     >
       <div className="flex items-start gap-3">
-        <ExerciseThumbnail
-          src={image}
-          alt={t("exercise.library.imageAlt", { name: display })}
-        />
+        {media !== undefined ? (
+          <ExerciseMedia media={media} name={display} size="sm" />
+        ) : (
+          <ExerciseThumbnail
+            src={image}
+            alt={t("exercise.library.imageAlt", { name: display })}
+          />
+        )}
         <div className="min-w-0 flex-1">
           <h3
             id={headingId}
@@ -684,6 +690,12 @@ export default function LibraryScreen() {
           {t("exercise.credit.repoLink")}
           <span aria-hidden="true">↗</span>
         </a>
+        <Link
+          href="/dashboard/ejercicio/perfil/"
+          className="mt-2 ml-4 inline-flex min-h-11 items-center gap-1.5 font-semibold text-signal transition-colors hover:text-signal-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-signal"
+        >
+          {t("exercise.credit.fullCredits")}
+        </Link>
       </footer>
     </div>
   );

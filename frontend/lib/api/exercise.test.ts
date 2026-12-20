@@ -29,12 +29,15 @@ import {
   patchExerciseWorkoutItem,
   patchExerciseWorkoutStatus,
   putExerciseMeasurement,
+  removeExerciseMedia,
   reorderExerciseWorkoutItems,
   replaceExerciseWorkoutItems,
   saveExerciseWorkoutAsTemplate,
+  setExerciseMedia,
   updateExerciseProfile,
   type BodySummary,
   type ExerciseCatalogWire,
+  type ExerciseMediaWire,
   type ExerciseWorkoutWire,
   type MeasurementWire,
 } from "./exercise";
@@ -176,6 +179,77 @@ describe("exercise catalog API functions", () => {
     await expect(deleteExerciseCatalog("custom-1")).resolves.toBeUndefined();
     expect(calls).toEqual([
       { method: "DELETE", path: "/api/exercise/catalog/custom-1", body: null },
+    ]);
+  });
+
+  it("PUTs the manual media list to /catalog/:id/media and returns visible media", async () => {
+    const mediaRows: ExerciseMediaWire[] = [
+      {
+        id: "m-global",
+        exercise_id: "ex/1",
+        type: "youtube",
+        url: "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ",
+        position: 0,
+        source: "exercemus",
+        license: "CC BY-SA 4.0",
+        attribution_text: "Autor / exercemus",
+        match_confidence: "exact",
+      },
+      {
+        id: "m-manual",
+        exercise_id: "ex/1",
+        type: "image",
+        url: "https://cdn.jsdelivr.net/gh/example/a.jpg",
+        position: 1,
+        source: "manual",
+        license: null,
+        attribution_text: null,
+        match_confidence: "manual",
+      },
+    ];
+    const calls = captureServer(
+      "PUT",
+      "/api/exercise/catalog/ex%2F1/media",
+      mediaRows,
+    );
+    const input = [
+      {
+        type: "youtube" as const,
+        url: "https://youtu.be/dQw4w9WgXcQ",
+        source: "manual",
+      },
+      {
+        type: "image" as const,
+        url: "https://cdn.jsdelivr.net/gh/example/a.jpg",
+        source: "manual",
+        license: null,
+        attribution_text: null,
+      },
+    ];
+    await expect(setExerciseMedia("ex/1", input)).resolves.toEqual(mediaRows);
+    expect(calls).toEqual([
+      {
+        method: "PUT",
+        path: "/api/exercise/catalog/ex%2F1/media",
+        body: { media: input },
+      },
+    ]);
+  });
+
+  it("DELETEs one media row via /catalog/:id/media/:media_id", async () => {
+    const calls = captureServer(
+      "DELETE",
+      "/api/exercise/catalog/ex-1/media/media%2F1",
+      null,
+      204,
+    );
+    await expect(removeExerciseMedia("ex-1", "media/1")).resolves.toBeUndefined();
+    expect(calls).toEqual([
+      {
+        method: "DELETE",
+        path: "/api/exercise/catalog/ex-1/media/media%2F1",
+        body: null,
+      },
     ]);
   });
 });

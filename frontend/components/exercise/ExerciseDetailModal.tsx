@@ -6,8 +6,18 @@ import { serverMessage } from "@/lib/api/client";
 import {
   deleteExerciseCatalog,
   patchExerciseCatalog,
+  useExerciseMediaActions,
   type ExerciseCatalogWire,
+  type ExerciseMediaInput,
+  type ExerciseMediaType,
+  type ExerciseMediaWire,
 } from "@/lib/api/exercise";
+import {
+  isCallerManualMedia,
+  toExerciseMediaInput,
+  validateExerciseMediaUrl,
+  type ExerciseMediaUrlError,
+} from "@/lib/exercise/media";
 import {
   catalogDisplayName,
   categoryLabel,
@@ -17,7 +27,8 @@ import {
   mechanicLabel,
   muscleLabel,
 } from "@/lib/exercise/options";
-import { t } from "@/lib/i18n";
+import { t, type EsKey } from "@/lib/i18n";
+import ExerciseMedia from "./ExerciseMedia";
 import ExerciseModal from "./ExerciseModal";
 import ExerciseThumbnail from "./ExerciseThumbnail";
 
@@ -28,6 +39,26 @@ const SECTION_LABEL =
 
 function nonEmptyLines(lines: string[] | null | undefined): string[] {
   return (lines ?? []).map((line) => String(line ?? "").trim()).filter(Boolean);
+}
+
+const MEDIA_URL_ERROR_KEYS: Record<ExerciseMediaUrlError, EsKey> = {
+  required: "exercise.media.errors.urlRequired",
+  tooLong: "exercise.media.errors.urlTooLong",
+  invalid: "exercise.media.errors.urlInvalid",
+  https: "exercise.media.errors.urlHttps",
+  host: "exercise.media.errors.hostNotAllowed",
+};
+
+const MEDIA_TYPE_KEYS: Record<string, EsKey> = {
+  image: "exercise.media.typeImage",
+  gif: "exercise.media.typeGif",
+  video: "exercise.media.typeVideo",
+  youtube: "exercise.media.typeYoutube",
+};
+
+function mediaTypeLabel(raw: string): string {
+  const key = MEDIA_TYPE_KEYS[raw.trim().toLowerCase()];
+  return key ? t(key) : t("exercise.media.typeUnknown");
 }
 
 export default function ExerciseDetailModal({
@@ -47,13 +78,26 @@ export default function ExerciseDetailModal({
   onUpdated: (exercise: ExerciseCatalogWire, message: string) => void | Promise<void>;
   onDeleted: (exercise: ExerciseCatalogWire) => void | Promise<void>;
 }) {
+  const { saveMedia, removeMedia } = useExerciseMediaActions();
   const [pending, setPending] = useState<"toggle" | "delete" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+  const [mediaOverride, setMediaOverride] = useState<{
+    exerciseId: string;
+    media: ExerciseMediaWire[];
+  } | null>(null);
+  const [mediaUrl, setMediaUrl] = useState("");
+  const [mediaType, setMediaType] = useState<"" | ExerciseMediaType>("");
+  const [mediaPending, setMediaPending] = useState<"add" | string | null>(null);
+  const [mediaError, setMediaError] = useState<string | null>(null);
+  const [mediaSuccess, setMediaSuccess] = useState<string | null>(null);
   const isCustom = exercise.source === "custom";
   const isActive = exercise.active !== false;
   const { display, english } = catalogDisplayName(exercise);
   const image = (exercise.images?.[0] ?? "").trim();
+  const effectiveMedia =
+    mediaOverride?.exerciseId === exercise.id ? mediaOverride.media : exercise.media;
+  const visibleMedia = Array.isArray(effectiveMedia) ? effectiveMedia : [];
   const esInstructions = nonEmptyLines(exercise.instructions_es);
   const instructions =
     esInstructions.length > 0 ? esInstructions : nonEmptyLines(exercise.instructions);
@@ -95,6 +139,57 @@ export default function ExerciseDetailModal({
     }
   }
 
+  async function handleAddMedia(event: React.FormEvent): Promise<void> {
+    event.preventDefault();
+    if (mediaPending) return;
+    setMediaError(null);
+    setMediaSuccess(null);
+    const validation = validateExerciseMediaUrl(mediaUrl);
+    if (validation) {
+      setMediaError(t(MEDIA_URL_ERROR_KEYS[validation]));
+      return;
+    }
+    setMediaPending("add");
+    try {
+      const existingManual = visibleMedia
+        .filter(isCallerManualMedia)
+        .map(toExerciseMediaInput);
+      const newItem: ExerciseMediaInput = {
+        url: mediaUrl.trim(),
+        source: "manual",
+        ...(mediaType ? { type: mediaType } : {}),
+      };
+      const updated = await saveMedia(exercise.id, [...existingManual, newItem]);
+      setMediaOverride({ exerciseId: exercise.id, media: updated });
+      setMediaUrl("");
+      setMediaType("");
+      setMediaSuccess(t("exercise.media.addSuccess"));
+    } catch (err) {
+      setMediaError(serverMessage(err, t("exercise.media.errors.addFailed")));
+    } finally {
+      setMediaPending(null);
+    }
+  }
+
+  async function handleRemoveMedia(item: ExerciseMediaWire): Promise<void> {
+    if (mediaPending) return;
+    setMediaError(null);
+    setMediaSuccess(null);
+    setMediaPending(item.id);
+    try {
+      await removeMedia(exercise.id, item.id);
+      setMediaOverride({
+        exerciseId: exercise.id,
+        media: visibleMedia.filter((entry) => entry.id !== item.id),
+      });
+      setMediaSuccess(t("exercise.media.removeSuccess"));
+    } catch (err) {
+      setMediaError(serverMessage(err, t("exercise.media.errors.removeFailed")));
+    } finally {
+      setMediaPending(null);
+    }
+  }
+
   return (
     <ExerciseModal
       title={display}
@@ -103,13 +198,161 @@ export default function ExerciseDetailModal({
       panelClassName="max-w-2xl"
     >
       <div className="flex flex-col gap-4">
-        {image ? (
+        {effectiveMedia !== undefined ? (
+          <ExerciseMedia media={visibleMedia} name={display} size="md" />
+        ) : image ? (
           <ExerciseThumbnail
             src={image}
             alt={t("exercise.library.imageAlt", { name: display })}
             className="flex h-44 w-full items-center justify-center overflow-hidden rounded-xl border border-hair bg-card"
           />
         ) : null}
+
+        <section
+          aria-labelledby="exercise-detail-media-title"
+          className="rounded-lg border border-hair bg-card p-3"
+        >
+          <h3 id="exercise-detail-media-title" className={SECTION_LABEL}>
+            {t("exercise.media.manageTitle")}
+          </h3>
+          <p className="mt-1 text-[11px] leading-4 text-muted">
+            {t("exercise.media.manageHint")}
+          </p>
+
+          {mediaError ? (
+            <p role="alert" className={`${deck.alertBanner} mt-2`}>
+              {mediaError}
+            </p>
+          ) : null}
+          {mediaSuccess ? (
+            <p role="status" className={`${deck.successBanner} mt-2`}>
+              {mediaSuccess}
+            </p>
+          ) : null}
+
+          {visibleMedia.length > 0 ? (
+            <ul
+              aria-label={t("exercise.media.listLabel")}
+              className="mt-2.5 flex flex-col gap-1.5"
+            >
+              {visibleMedia.map((item) => {
+                const removable = isCallerManualMedia(item);
+                const typeLabel = mediaTypeLabel(item.type);
+                return (
+                  <li
+                    key={item.id}
+                    className="flex flex-wrap items-start justify-between gap-2 rounded-md border border-hair bg-panel/60 px-2.5 py-2 text-xs leading-4"
+                  >
+                    <div className="min-w-0">
+                      <p className="font-semibold text-instrument">{typeLabel}</p>
+                      <p className="break-all text-[11px] leading-4 text-muted">
+                        {item.url}
+                      </p>
+                      <p className="break-words text-muted">
+                        {t("exercise.media.sourceValue", { source: item.source })}
+                      </p>
+                      {item.license?.trim() ? (
+                        <p className="break-words text-muted">
+                          {t("exercise.media.licenseValue", {
+                            license: item.license.trim(),
+                          })}
+                        </p>
+                      ) : null}
+                      {item.attribution_text?.trim() ? (
+                        <p className="break-words text-instrument-dim">
+                          {item.attribution_text.trim()}
+                        </p>
+                      ) : null}
+                    </div>
+                    {removable ? (
+                      <button
+                        type="button"
+                        onClick={() => void handleRemoveMedia(item)}
+                        disabled={mediaPending !== null}
+                        aria-busy={mediaPending === item.id}
+                        aria-label={t("exercise.media.removeAria", {
+                          type: typeLabel,
+                          name: display,
+                        })}
+                        className={`${deck.ghostButton} min-h-11 justify-center`}
+                      >
+                        {mediaPending === item.id
+                          ? t("exercise.media.removing")
+                          : t("exercise.media.removeAction")}
+                      </button>
+                    ) : null}
+                  </li>
+                );
+              })}
+            </ul>
+          ) : (
+            <p className="mt-2 text-xs leading-4 text-muted">
+              {t("exercise.media.emptyList")}
+            </p>
+          )}
+
+          <form
+            noValidate
+            onSubmit={(event) => void handleAddMedia(event)}
+            className="mt-3 flex flex-col gap-2.5"
+          >
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-[minmax(0,1fr)_180px]">
+              <div className="flex flex-col gap-1">
+                <label
+                  htmlFor="exercise-media-url"
+                  className="text-[11px] font-bold uppercase tracking-wider text-faint"
+                >
+                  {t("exercise.media.urlLabel")}
+                </label>
+                <input
+                  id="exercise-media-url"
+                  type="url"
+                  value={mediaUrl}
+                  onChange={(event) => setMediaUrl(event.target.value)}
+                  placeholder={t("exercise.media.urlPlaceholder")}
+                  className={`${deck.fieldInput} min-h-11 text-sm`}
+                />
+              </div>
+              <div className="flex flex-col gap-1">
+                <label
+                  htmlFor="exercise-media-type"
+                  className="text-[11px] font-bold uppercase tracking-wider text-faint"
+                >
+                  {t("exercise.media.typeSelectLabel")}
+                </label>
+                <select
+                  id="exercise-media-type"
+                  value={mediaType}
+                  onChange={(event) =>
+                    setMediaType(event.target.value as "" | ExerciseMediaType)
+                  }
+                  className={`${deck.fieldInput} min-h-11 text-sm`}
+                >
+                  <option value="">{t("exercise.media.typeAuto")}</option>
+                  <option value="image">{t("exercise.media.typeImage")}</option>
+                  <option value="gif">{t("exercise.media.typeGif")}</option>
+                  <option value="video">{t("exercise.media.typeVideo")}</option>
+                  <option value="youtube">{t("exercise.media.typeYoutube")}</option>
+                </select>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="submit"
+                disabled={mediaPending !== null}
+                aria-busy={mediaPending === "add"}
+                className={`${deck.signalAction} min-h-11 justify-center`}
+              >
+                {mediaPending === "add"
+                  ? t("exercise.media.adding")
+                  : t("exercise.media.addAction")}
+              </button>
+              <span className="text-[11px] leading-4 text-muted">
+                {t("exercise.media.curatedNote")}
+              </span>
+            </div>
+          </form>
+        </section>
 
         <div className="flex flex-wrap gap-1.5">
           <span className={CHIP}>{t("exercise.library.detailLevel")}: {level}</span>

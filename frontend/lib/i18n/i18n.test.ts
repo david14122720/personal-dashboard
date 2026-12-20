@@ -350,3 +350,25 @@ describe("exercise body and weight modal copy (T13/S1)", () => {
     );
   });
 });
+
+describe("exercise media and credits copy (T14/S2/S3)", () => {
+  it("resolves media cascade, manual manager and credits copy", () => {
+    expect(t("exercise.media.play")).toBe("Reproducir");
+    expect(t("exercise.media.pause")).toBe("Pausar");
+    expect(t("exercise.media.watchVideo")).toBe("Ver video");
+    expect(t("exercise.media.hideVideo")).toBe("Ocultar video");
+    expect(t("exercise.media.searchYouTube")).toBe("Buscar demo en YouTube");
+    expect(t("exercise.media.addAction")).toBe("Agregar medio");
+    expect(t("exercise.media.typeYoutube")).toBe("YouTube");
+    expect(t("exercise.media.errors.hostNotAllowed")).toMatch(/Host no permitido/);
+    expect(t("exercise.credits.title")).toBe("Créditos");
+    expect(t("exercise.credits.repdbAttribution")).toBe(
+      "Exercise data by RepDB (repdb.co)",
+    );
+    expect(t("exercise.credits.repdbBody")).toMatch(/RepDB Free Tier License v1\.0/);
+    expect(t("exercise.credits.exercemusBody")).toMatch(/CC BY-SA/);
+    expect(t("exercise.credits.exercemusBody")).toMatch(/wger\.de\/exercises\.json/);
+    expect(t("exercise.credits.manualTitle")).toBe("Medios manuales");
+    expect(t("exercise.credit.fullCredits")).toBe("Ver créditos completos");
+  });
+});

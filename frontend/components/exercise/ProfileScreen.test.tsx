@@ -215,6 +215,30 @@ describe("ProfileScreen", () => {
     );
   });
 
+  it("renders the Créditos section with every source, license and safe links", async () => {
+    renderScreen();
+    await screen.findByRole("heading", { name: "Créditos" });
+    expect(screen.getByText(/yuhonas\/free-exercise-db \(Unlicense\)/)).toBeInTheDocument();
+    expect(screen.getByText(/RepDB Free Tier License v1\.0/)).toBeInTheDocument();
+    expect(
+      screen.getAllByText("Exercise data by RepDB (repdb.co)").length,
+    ).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText(/exercemus\/exercises/).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText(/CC BY-SA/).length).toBeGreaterThanOrEqual(1);
+    expect(
+      screen.getAllByText(/wger\.de\/exercises\.json/).length,
+    ).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText("Medios manuales")).toBeInTheDocument();
+    const creditLinks = screen
+      .getAllByRole("link")
+      .filter((link) => link.closest("section[aria-labelledby='exercise-credits-title']"));
+    expect(creditLinks.length).toBeGreaterThanOrEqual(4);
+    for (const link of creditLinks) {
+      expect(link).toHaveAttribute("target", "_blank");
+      expect(link.getAttribute("rel")).toContain("noreferrer");
+    }
+  });
+
   it("saves the full profile with PUT /exercise/profile including body fields", async () => {
     storedWeight = 70;
     renderScreen();

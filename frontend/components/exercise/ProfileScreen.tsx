@@ -30,6 +30,7 @@ import {
   levelLabel,
 } from "@/lib/exercise/options";
 import { t } from "@/lib/i18n";
+import ExerciseCredits from "./ExerciseCredits";
 import ExerciseSubNav from "./ExerciseSubNav";
 import WeightLogModal from "./WeightLogModal";
 
@@ -587,6 +588,9 @@ export default function ProfileScreen() {
       ) : (
         <ProfileForm initialProfile={data ?? null} bodySummary={bodyRead.data ?? null} />
       )}
+      <div className="mt-5">
+        <ExerciseCredits />
+      </div>
     </div>
   );
 }

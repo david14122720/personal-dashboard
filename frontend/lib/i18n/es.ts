@@ -1368,6 +1368,94 @@ export const es = {
         "Las imágenes pertenecen al proyecto upstream y solo se enlazan de forma remota; la interfaz funciona sin ellas.",
       repoLink: "yuhonas/free-exercise-db",
       repoAria: "Abrir yuhonas/free-exercise-db en GitHub (se abre en una pestaña nueva)",
+      fullCredits: "Ver créditos completos",
+    },
+    media: {
+      play: "Reproducir",
+      pause: "Pausar",
+      imageAlt: "Imagen de {name}",
+      videoAria: "Video de {name}",
+      pausedGif: "Animación en pausa",
+      sourceLabel: "Fuente: {source}",
+      licenseLabel: "Licencia: {license}",
+      watchVideo: "Ver video",
+      hideVideo: "Ocultar video",
+      youtubeTitle: "Video de {name} en YouTube",
+      youtubePlaceholder: "Video de YouTube disponible",
+      searchYouTube: "Buscar demo en YouTube",
+      searchTitle: "Buscar demo de {name} en YouTube (se abre en una pestaña nueva)",
+      manageTitle: "Medios visuales",
+      manageHint:
+        "Agregá una URL de YouTube, imagen o GIF con https de un host permitido. Los medios curados del catálogo se conservan y no se pueden quitar.",
+      listLabel: "Medios del ejercicio",
+      sourceValue: "Fuente: {source}",
+      licenseValue: "Licencia: {license}",
+      typeLabel: "Tipo",
+      typeAuto: "Automático",
+      typeImage: "Imagen",
+      typeGif: "GIF",
+      typeVideo: "Video",
+      typeYoutube: "YouTube",
+      typeUnknown: "Medio",
+      urlLabel: "URL del medio (YouTube o imagen)",
+      urlPlaceholder: "https://…",
+      typeSelectLabel: "Tipo (opcional)",
+      addAction: "Agregar medio",
+      adding: "Agregando…",
+      removeAction: "Quitar",
+      removing: "Quitando…",
+      removeAria: "Quitar medio {type} de {name}",
+      emptyList: "Sin medios cargados para este ejercicio.",
+      curatedNote:
+        "Los medios curados/globales no se pueden eliminar; solo tus medios manuales.",
+      addSuccess: "Medio agregado.",
+      removeSuccess: "Medio quitado.",
+      errors: {
+        urlRequired: "Ingresá una URL de medio.",
+        urlTooLong: "La URL debe tener como máximo 1000 caracteres.",
+        urlHttps: "La URL debe usar https://.",
+        urlInvalid:
+          "La URL del medio no es válida (sin usuario, puerto ni espacios).",
+        hostNotAllowed:
+          "Host no permitido. Usá youtube.com, youtu.be, youtube-nocookie.com, cdn.jsdelivr.net, raw.githubusercontent.com o upload.wikimedia.org.",
+        addFailed:
+          "No se pudo agregar el medio. Revisá la URL e inténtalo de nuevo.",
+        removeFailed: "No se pudo quitar el medio. Inténtalo de nuevo.",
+      },
+    },
+    credits: {
+      eyebrow: "Fuentes y licencias",
+      title: "Créditos",
+      subtitle:
+        "Fuentes de datos y medios visuales del módulo, con sus licencias y atribuciones.",
+      sourcesLabel: "Fuentes del catálogo y medios",
+      freeExerciseDbTitle: "free-exercise-db",
+      freeExerciseDbBody:
+        "Datos de yuhonas/free-exercise-db (Unlicense), adaptados de wrkout/exercises.json. Las imágenes se enlazan de forma remota desde el upstream para uso personal, sin redistribuirlas; la licencia de las imágenes no es clara.",
+      freeExerciseDbLink:
+        "yuhonas/free-exercise-db en GitHub (se abre en una pestaña nueva)",
+      repdbTitle: "RepDB (free tier)",
+      repdbBody:
+        "Ilustraciones WebP de pose inicial y final e instrucciones en español bajo RepDB Free Tier License v1.0. Uso permitido en la app con atribución visible obligatoria; no se redistribuye como dataset.",
+      repdbAttribution: "Exercise data by RepDB (repdb.co)",
+      repdbLink: "repdb.co (se abre en una pestaña nueva)",
+      repdbRepoLink:
+        "sergei-argutin/exercise-dataset en GitHub (se abre en una pestaña nueva)",
+      exercemusTitle: "exercemus/exercises",
+      exercemusBody:
+        "Repositorio MIT con licencias por ejercicio, incluidas obras CC BY-SA que exigen atribución. Datos de wger.de/exercises.json (rama minified). La atribución y la licencia de cada medio se muestran junto al medio.",
+      exercemusAttribution:
+        "Autores y licencia indicados por ejercicio (CC BY-SA cuando corresponda).",
+      exercemusLink:
+        "exercemus/exercises en GitHub (se abre en una pestaña nueva)",
+      manualTitle: "Medios manuales",
+      manualBody:
+        "URLs de YouTube, imágenes o GIFs agregadas a mano desde la app o Hermes con licencia propia o libre. Solo se guardan y enlazan las URLs; no se copian los archivos.",
+      manualAttribution:
+        "Autoría y licencia indicadas por quien agrega el medio.",
+      attributionsTitle: "Atribuciones visibles requeridas",
+      attributionHint:
+        "La atribución de cada medio visible se muestra junto al medio; las fuentes que exigen atribución incluyen:",
     },
     history: {
       eyebrow: "Tus sesiones terminadas",

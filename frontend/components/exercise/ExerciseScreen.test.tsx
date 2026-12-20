@@ -6,6 +6,7 @@ import { setupServer } from "msw/node";
 import type {
   ExerciseCatalogWire,
   ExerciseContextWire,
+  ExerciseMediaWire,
   ExerciseWorkoutItemWire,
   ExerciseWorkoutWire,
 } from "@/lib/api/exercise";
@@ -736,6 +737,53 @@ describe("ExerciseScreen advanced session mode", () => {
     expect(within(stage).getByText("Instrucciones")).toBeInTheDocument();
     expect(await within(stage).findByText("Separá la banda")).toBeInTheDocument();
     expect(within(stage).queryByText("Pull the band apart")).toBeNull();
+  });
+
+  it("renders ExerciseMedia cascade and visible attribution for the current exercise when media[] is present", async () => {
+    const base = makeContext();
+    base.planned_workouts[0].items = [
+      item({
+        id: "i1",
+        position: 1,
+        phase: "warmup",
+        exercise_id: "ex-band",
+        exercise_name: "Band Pull Apart",
+        name_es: null,
+        equipment: ["bands"],
+        sets: 2,
+        reps: 12,
+        rest_seconds: 15,
+      }),
+    ];
+    contextFixture = base;
+    const media: ExerciseMediaWire[] = [
+      {
+        id: "repdb-1",
+        exercise_id: "ex-band",
+        type: "image",
+        url: "https://cdn.jsdelivr.net/gh/repdb/pose.webp",
+        position: 0,
+        source: "repdb",
+        license: "RepDB Free Tier License v1.0",
+        attribution_text: "Exercise data by RepDB (repdb.co)",
+        match_confidence: "high",
+      },
+    ];
+    catalogDetails["ex-band"] = catalogDetail("ex-band", {
+      images: ["https://cdn.example.test/legacy.jpg"],
+      media,
+    });
+    renderScreen();
+    await findTodayTitle();
+    const stage = screen.getByRole("region", { name: "Sesión de hoy · vista previa" });
+    const img = await within(stage).findByRole("img", { name: "Imagen de Band Pull Apart" });
+    expect(img).toHaveAttribute("src", media[0].url);
+    expect(within(stage).getByText("Exercise data by RepDB (repdb.co)")).toBeInTheDocument();
+    expect(within(stage).getByText("Fuente: repdb")).toBeInTheDocument();
+    expect(
+      within(stage).getByText("Licencia: RepDB Free Tier License v1.0"),
+    ).toBeInTheDocument();
+    expect(within(stage).queryByRole("img", { name: /legacy/ })).toBeNull();
   });
 
   it("falls back to English instructions and works without an image", async () => {
