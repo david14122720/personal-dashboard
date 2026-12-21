@@ -98,13 +98,12 @@ export default function DashboardWorkspace() {
   const rawPathname = useDashboardPathname();
   const pathname = normalizePathname(rawPathname);
   const [visited, setVisited] = useState<string[]>(() => [pathname]);
+  if (!visited.includes(pathname)) {
+    // Adjust derived state during render so a newly visited pane is recorded
+    // before commit without an effect-triggered cascading render.
+    setVisited([...visited, pathname]);
+  }
   const previousPathnameRef = useRef(pathname);
-
-  useEffect(() => {
-    setVisited((previous) =>
-      previous.includes(pathname) ? previous : [...previous, pathname],
-    );
-  }, [pathname]);
 
   // If keyboard focus was inside the pane that just became hidden, move it to
   // the main landmark instead of leaving it on an inaccessible subtree.
