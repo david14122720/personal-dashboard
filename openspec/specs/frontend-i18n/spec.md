@@ -8,7 +8,7 @@ Single-locale Spanish layer: typed ES dictionary, `t()`, Intl formatters, Spanis
 
 ### Requirement: Typed ES Dictionary and Coverage
 
-All user-visible strings — labels, aria-labels, placeholders, errors, page titles — MUST live in one type-checked ES dictionary consumed via `t(key)`; unknown keys MUST fail the build and hardcoded English UI literals MUST NOT remain. No other locale mechanism SHALL exist.
+All user-visible strings — labels, aria-labels, placeholders, errors, page titles — MUST live in one type-checked ES dictionary consumed via `t(key)`; unknown keys MUST fail the build and hardcoded English UI literals MUST NOT remain. No other locale mechanism SHALL exist. Per-route browser tab titles MUST be composed from typed keys: `dashboard.panelTitle` (`Panel Personal`) for the dashboard root and `compare.tabTitle` (`Comparar`) for the Finance compare view, together with the existing section and exercise sub-nav keys; no route MAY hardcode its document title.
 
 #### Scenario: Unknown key fails at build
 
@@ -21,6 +21,12 @@ All user-visible strings — labels, aria-labels, placeholders, errors, page tit
 - GIVEN the login, overview, finance, and productivity pages
 - WHEN rendered
 - THEN only Spanish copy is visible
+
+#### Scenario: Per-route document titles are typed
+
+- GIVEN the dashboard root, the Finance compare route and any section route
+- WHEN the browser tab title is resolved
+- THEN `Panel Personal` comes from `dashboard.panelTitle`, the compare label from `compare.tabTitle`, and no route hardcodes its document title
 
 ### Requirement: ES Date and Money Formatting
 

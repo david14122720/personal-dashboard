@@ -289,3 +289,157 @@ No UI in the app MAY render a category kind selector, kind badge, kind filter or
 - GIVEN the database after the change
 - WHEN `categories` is inspected
 - THEN the `kind` column, the enum and the unique constraint still exist unchanged
+
+### Requirement: Persistent Dashboard Shell
+
+Every dashboard route MUST render inside one persistent layout (`app/dashboard/layout.tsx`) that mounts `SessionGate`, `DashboardNavigation`, `AppShell` and a keep-alive `DashboardWorkspace` once; route `page.tsx` files MUST NOT mount their own shell or session gate. Navigating between dashboard sections MUST be client-side: capture-phase interception of same-origin dashboard anchors MUST update the URL via `history.pushState` (or `replaceState`) and switch the active pane in the same event, without fetching a Next route payload or reloading the document. The active navigation item (`aria-current="page"`) MUST update instantly, and the sidebar, top bar and mobile chrome MUST keep their DOM identity and state (collapsed/expanded, menu scroll).
+
+#### Scenario: Persistent shell across section navigation
+
+- GIVEN an authenticated dashboard session
+- WHEN the user clicks between the six sidebar sections
+- THEN no document request is issued, the `aside` and `header` DOM nodes remain identical, and the URL changes without a reload
+
+#### Scenario: Shell state preserved
+
+- GIVEN a collapsed or expanded sidebar and a scrolled menu
+- WHEN the user changes sections
+- THEN the shell keeps that state
+
+#### Scenario: Instant active state
+
+- GIVEN the user clicks a dashboard section
+- WHEN the click is handled
+- THEN that nav item is marked active in the same event before section data resolves
+
+### Requirement: Instant First Visit And Skeleton
+
+Each dashboard section MUST be lazy-loaded; on a first visit the destination pane MUST render its structure with a discreet skeleton (`role="status"`, `aria-busy="true"`) while the chunk loads instead of a blank screen. The skeleton MUST use the existing theme tokens and MUST NOT contain placeholder data.
+
+#### Scenario: First visit shows structure immediately
+
+- GIVEN a section that has not been visited in this session
+- WHEN the user enters it
+- THEN the active nav item and pane appear immediately and the pane shows its skeleton until the lazy chunk mounts
+
+### Requirement: Keep-Alive Visited Panes And Background Revalidation
+
+Visited dashboard routes MUST stay mounted and hidden (`hidden` and `aria-hidden="true"`) while another route is active, so running timers, local component state and in-progress forms survive section switches and a revisit shows existing content immediately without a spinner. On revisiting a previously visited route, the navigation provider MUST revalidate only the SWR keys matched by that route's predicate (`DASHBOARD_REVALIDATION_FILTERS`) in the background; shell keys (`dashboard/me`) MUST NOT be revalidated by section switches, and a first visit MUST NOT trigger the revisit filter. Panels that use direct fetches instead of SWR (`/dashboard/ajustes/tokens`, `/dashboard/ajustes/sesiones` and the MFA panel) MUST expose no SWR keys to revalidate and MUST keep their mounted data without a background refresh.
+
+#### Scenario: Timer and form state survive
+
+- GIVEN an exercise session timer running or a form draft typed
+- WHEN the user switches to another section and returns
+- THEN the same pane node reappears with the timer still running or the draft intact and no spinner
+
+#### Scenario: Revisit revalidates only the route's SWR keys
+
+- GIVEN a previously visited Finance section
+- WHEN the user returns to it
+- THEN its cached content is shown immediately, its Finance SWR keys revalidate in the background without a spinner, and `dashboard/me` is not revalidated
+
+#### Scenario: First visit does not background-revalidate
+
+- GIVEN a route not yet visited
+- WHEN the user opens it
+- THEN its pane mounts and fetches normally with no revisit mutation
+
+#### Scenario: Direct-fetch panels stay mounted without SWR refresh
+
+- GIVEN the Tokens, Sesiones or MFA panel
+- WHEN the user revisits its section
+- THEN no SWR key is revalidated for that panel and its mounted data stays
+
+### Requirement: Dashboard URLs, History And Scroll Policy
+
+Each dashboard route MUST keep its own URL (`/dashboard/...`). Browser back/forward, F5 reload and direct links MUST resolve to the correct route, active nav item, title and pane; unknown `/dashboard/*` routes MUST render a safe empty pane with the root title. Entry by click MUST start at the top of the page; back/forward MUST restore the scroll position saved for that history entry. The layout MUST set `history.scrollRestoration = "manual"` while mounted and maintain a per-history-entry scroll map.
+
+#### Scenario: Back and forward restore routes
+
+- GIVEN the user navigated Dashboard → Finance → Productivity
+- WHEN Back and then Forward are used
+- THEN each URL and pane is restored without a document reload
+
+#### Scenario: Reload and direct links
+
+- GIVEN any dashboard route
+- WHEN the user reloads with F5 or opens it directly
+- THEN the correct pane, active item and title render
+
+#### Scenario: Scroll top on click entry
+
+- GIVEN Finance scrolled to 450 px
+- WHEN the user enters Productivity by clicking
+- THEN the page starts at 0
+
+#### Scenario: Scroll restored on back and forward
+
+- GIVEN Finance at 450 px and then Productivity at 0
+- WHEN Back is pressed
+- THEN Finance restores 450
+
+#### Scenario: Forward restores the target entry scroll
+
+- GIVEN Finance at 450 px and then Productivity at 0
+- WHEN Forward is pressed after Back
+- THEN the page returns to 0
+
+#### Scenario: Unknown route
+
+- GIVEN `/dashboard/unknown`
+- WHEN it loads
+- THEN the shell renders with an empty pane and title `Panel Personal`
+
+### Requirement: Per-Route Document Titles
+
+The document title MUST be `Panel Personal` (from `dashboard.panelTitle`) on the dashboard root `/dashboard/`, `${label} · Panel Personal` on every known dashboard route where `label` comes from the route's typed title key (`nav.*`, `exercise.subnav.*`, `compare.tabTitle`, `tokens.title`, `settings.tabSessions`, `progress.title`, `reports.title`), and `Panel Personal` for unknown routes. The previously set title MUST be restored when the dashboard layout unmounts.
+
+#### Scenario: Titles follow the active route
+
+- GIVEN the user opens Finance, Compare, an Exercise subroute, Settings Tokens/Sessions, Progress or Reports
+- WHEN the pane switches
+- THEN `document.title` is `${label} · Panel Personal` and the root dashboard title is `Panel Personal`
+
+#### Scenario: Unknown route title
+
+- GIVEN an unmapped dashboard path
+- WHEN it renders
+- THEN the title is `Panel Personal`
+
+### Requirement: Session Gate And Auth Flows Unchanged
+
+`SessionGate` MUST mount once per dashboard layout mount and issue one session probe (`GET /me`), seeding `dashboard/me` before rendering children; section navigation MUST NOT remount the gate or re-probe the session. Login, logout, protected routes, 401 handling and session expiry MUST keep their existing full-redirect behavior to `/login/`: logout posts `/logout` then redirects, unauthenticated dashboard routes redirect to `/login/`, an expired session reload lands on `/login/`, and re-login lands on `/dashboard/`.
+
+#### Scenario: Section switches do not re-probe
+
+- GIVEN an authenticated dashboard
+- WHEN the user switches sections
+- THEN `SessionGate`'s probe does not run again and no revisit filter includes `dashboard/me`
+
+#### Scenario: Auth flows preserved
+
+- GIVEN logout, an unauthenticated dashboard load, an expired session reload or a re-login
+- WHEN the flow completes
+- THEN it ends on `/login/` or `/dashboard/` respectively, with the existing redirect behavior
+
+### Requirement: Navigation Keyboard, Mobile And Visual Continuity
+
+The persistent navigation MUST preserve keyboard usability, mobile behavior and visual design: navigation links MUST remain native focusable links with visible focus and `aria-current="page"` on the active destination; pressing Enter on a focused nav link MUST switch sections with the shell intact. When navigation hides the pane containing `document.activeElement`, focus MUST move to `#main-content` without scrolling. At 390×844 the mobile header and bottom tab bar MUST keep their DOM identity across tab switches with no horizontal overflow, and the existing responsive layout and visual styling MUST remain unchanged.
+
+#### Scenario: Keyboard focus handoff
+
+- GIVEN focus inside the pane being hidden
+- WHEN the user navigates away
+- THEN focus moves to `#main-content`
+
+#### Scenario: Keyboard activation
+
+- GIVEN a focused sidebar link
+- WHEN Enter is pressed
+- THEN the section opens with the shell intact
+
+#### Scenario: Mobile continuity
+
+- GIVEN a 390×844 viewport
+- WHEN the user taps between tabs
+- THEN the mobile header and tab bar keep their nodes, no document request is issued and no horizontal overflow appears
