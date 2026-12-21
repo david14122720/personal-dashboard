@@ -235,13 +235,18 @@ describe("productivity screens", () => {
     fireEvent.change(within(section).getByRole("searchbox", { name: "Buscar notas" }), {
       target: { value: "project" },
     });
-    expect(await within(section).findByText("Project plan")).toBeInTheDocument();
-    expect(within(section).getByText("fijada")).toBeInTheDocument();
-    expect(within(section).getByText("Actualizado 7 de septiembre de 2026")).toBeInTheDocument();
+    // The SWR key change briefly unmounts the notes section while loading, so
+    // wait against the current DOM for the debounced request, its response and
+    // the recorded query together; the old `section` node is detached.
     await waitFor(() => {
-      expect(within(section).queryByText("Shopping list")).not.toBeInTheDocument();
+      const current = screen.getByRole("region", { name: "Notas" });
+      expect(within(current).queryByText("Shopping list")).not.toBeInTheDocument();
+      expect(within(current).getByText("Project plan")).toBeInTheDocument();
+      expect(seenNotesQueries.some((q) => q.includes("project"))).toBe(true);
     });
-    expect(seenNotesQueries.some((q) => q.includes("project"))).toBe(true);
+    const refreshed = screen.getByRole("region", { name: "Notas" });
+    expect(within(refreshed).getByText("fijada")).toBeInTheDocument();
+    expect(within(refreshed).getByText("Actualizado 7 de septiembre de 2026")).toBeInTheDocument();
   });
 
   it("shows empty states when every productivity endpoint returns nothing", async () => {
