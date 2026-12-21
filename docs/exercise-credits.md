@@ -11,7 +11,7 @@ guide is [`exercise-coach.md`](exercise-coach.md).
 
 | Source | What is used | License / terms | How it is stored |
 | --- | --- | --- | --- |
-| [yuhonas/free-exercise-db](https://github.com/yuhonas/free-exercise-db) | 887-exercise English catalog, equipment/muscles/levels/forces, bundled 887-entry Spanish seed and remote pose images | Data: The Unlicense (public domain), adapted from `wrkout/exercises.json`. Images: upstream third-party rights are unclear; **personal use only, no redistribution** | Catalog JSON is vendored (`backend/data/free-exercise-db/exercises.json`); committed Spanish seed (`backend/data/free-exercise-db/exercises.es.json`); images are remote URLs only |
+| [yuhonas/free-exercise-db](https://github.com/yuhonas/free-exercise-db) | 887-exercise English catalog, equipment/muscles/levels/forces, bundled 887-entry / 3,788-step Spanish seed and remote pose images | Data: The Unlicense (public domain), adapted from `wrkout/exercises.json`. Images: upstream third-party rights are unclear; **personal use only, no redistribution** | Catalog JSON is vendored (`backend/data/free-exercise-db/exercises.json`); committed Spanish seed (`backend/data/free-exercise-db/exercises.es.json`); images are remote URLs only |
 | [RepDB free tier](https://github.com/sergei-argutin/exercise-dataset) (`repdb.co`) | Start/peak WebP illustrations (512 px), Spanish names/instructions, MET metadata | **RepDB Free Tier License v1.0**: in-app use with visible attribution required; **no dataset redistribution**; **no AI derivation/training use** | Remote pinned URLs and matched Spanish fields only; dataset is never vendored |
 | [exercemus/exercises](https://github.com/exercemus/exercises) (`minified` branch) | `minified-exercises.json`: embeddable YouTube videos, images and per-exercise license/author metadata (from wger and exercises.json) | Repository MIT plus **per-exercise licenses**, including **CC BY-SA** works that require attribution and author credit | Remote URLs only with stored `license` and `attribution_text`; dataset is never vendored |
 | Manual media | YouTube, image, GIF or video URLs attached by the owner through the UI or MCP | Must be the user's own or a free license; the user states license/attribution when applicable | URL strings only (`source='manual'`); files are never copied |
@@ -32,17 +32,25 @@ guide is [`exercise-coach.md`](exercise-coach.md).
   storing rows with `source = 'free-exercise-db'` and `user_id = NULL`.
 - **Bundled Spanish seed**:
   [`backend/data/free-exercise-db/exercises.es.json`](../backend/data/free-exercise-db/exercises.es.json)
-  (committed, not part of the pinned upstream file) contains **887 entries**
-  with es-AR `name_es` and step-for-step `instructions_es`. It is a generated
-  Spanish rendering of the Unlicense data (LLM-assisted, schema/step-parity
-  validated, **not upstream official**; no forbidden sources). `Iron_Cross`
-  and `Side_Jackknife` have 0 steps because the English dataset has 0 steps;
-  no steps are invented. The importer validates all 887 IDs, non-empty names,
-  no duplicates/unknown IDs and exact step parity (0 steps only where English
-  has 0); `--translations <path>` overrides the seed path (default
-  `exercises.es.json`). `import_exercise_catalog` fills only `NULL`
-  `name_es`/`instructions_es` via `COALESCE`, so existing owner/RepDB
-  translations always win and repeated imports stay idempotent.
+  (committed, not part of the pinned upstream file; 795,428 bytes,
+  SHA-256 `82cfde1aab27d152002c393f492f94b0c05c5f6a57ddd333c4c17d5fa56c6102`)
+  contains **887 names** and **3,788 Spanish instruction steps** with es-AR
+  `name_es` and `instructions_es`. It is a generated Spanish rendering of the
+  Unlicense data (LLM-assisted, schema/step-parity validated, **not upstream
+  official**; no forbidden sources). `Iron_Cross` and `Side_Jackknife` carry
+  **4 authored supplemental Spanish steps each** (original content, not
+  upstream-official) because the upstream English instructions are empty; only
+  those two explicit IDs bypass step-for-step parity, while every other
+  exercise keeps exact parity with the normalized English instructions. Blank
+  English steps are trimmed by catalog normalization. The importer validates
+  all 887 IDs, non-empty names, no duplicates/unknown IDs, exact step parity
+  outside the two explicit supplemental IDs and non-empty Spanish steps for
+  those two; `--translations <path>` overrides the seed path (default
+  `exercises.es.json`). `import_exercise_catalog` fills `name_es` only when
+  `NULL` (`COALESCE`) and `instructions_es` when `NULL` or an empty array
+  (`CASE WHEN instructions_es IS NULL OR cardinality(instructions_es) = 0`),
+  so non-empty owner/RepDB translations always win and repeated imports stay
+  idempotent.
 - **Data license**: the dataset data is released under **The Unlicense**
   (public domain dedication); the upstream license text is vendored verbatim at
   [`backend/data/free-exercise-db/LICENSE`](../backend/data/free-exercise-db/LICENSE).
@@ -66,10 +74,16 @@ guide is [`exercise-coach.md`](exercise-coach.md).
 - **Spanish fields and precedence**: a fresh catalog import applies the
   bundled Spanish seed so all 887 dataset rows display Spanish; the UI
   prefers `name_es`/`instructions_es` and falls back to English only when
-  Spanish is missing (for example a custom exercise without Spanish). Both
-  importers use `COALESCE` to fill only `NULL` values, so explicit owner or
-  RepDB translations win and re-imports never overwrite them. Per-user custom
-  exercises (`source = 'custom'`) are separate rows/edits and are preserved.
+  Spanish is missing (for example a custom exercise without Spanish). The
+  catalog importer fills `name_es` only when `NULL` and `instructions_es` when
+  `NULL` or empty, preserving non-empty owner/RepDB translations; the media
+  importer fills matched RepDB Spanish fields with `NULL`-only `COALESCE`.
+  Run the catalog import before the media import (catalog import is
+  idempotent) so empty instruction arrays receive the seed while non-empty
+  owner/RepDB/seed translations are preserved. Per-user custom catalog
+  exercises (`source = 'custom'`) support `name_es`/`instructions_es` and
+  caller-owned manual `exercise_media` rows and are preserved by dataset
+  imports.
 
 ## RepDB free tier (illustrations + Spanish instructions)
 
@@ -90,15 +104,26 @@ guide is [`exercise-coach.md`](exercise-coach.md).
   name and instruction steps, and MET metadata when matched.
 - **Matching rule**: only conservative `exact` or `high` matches are imported;
   ambiguous candidates are skipped rather than guessed.
-- **Observed coverage** (verification run on an ephemeral Postgres database
-  with 27 migrations and 887 catalog rows): 197 global RepDB media rows; for
+- **Observed enrichment output** (27 migrations and 887 catalog rows):
+  **1,960 global media rows** across
+  all sources — 1,746 free-exercise-db images, 200 RepDB images and 14
+  exercemus YouTube rows — with **878/887 exercises covered**, home-eligible
+  **327/328**, confidence `exact = 1,926` / `high = 34`. The two RepDB matches
+  recovered by conservative match-only aliases are exactly `Fan_Bike` → RepDB
+  `air-bike` (1 image) and `Kettlebell_Overhead_Triceps_Extension` → RepDB
+  `kettlebell-overhead-tricep-extension` (2 images), enabled by the **Fan
+  Bike/Air Bike** name alias, the token **tricep/triceps** alias and the
+  **air_bike → machine** equipment alias. Nine dataset exercises have no
+  allowed media: `Aqua_Jogging`, `Kettlebell_Halo_With_Overhead_Extension`,
+  `Kickboard_Swimming`, `Rowing_On_Water`, `Shadow_Boxing`,
+  `Swimming_Backstroke`, `Swimming_Breaststroke`, `Swimming_Butterfly` and
+  `Swimming_Freestyle`; they have no matching record in the pinned
+  RepDB/exercemus sources and are not filled from forbidden sources. For
   example `Jumping_Jacks` (which has no free-exercise-db images) matched RepDB
   as `high` and received `name_es = "Saltos de Tijera"`, 5 Spanish instruction
-  steps and 2 RepDB WebP media rows (start/peak). Before the bundled Spanish
-  seed, only these matched RepDB rows (101 of 887 in the production state,
-  including `Jumping_Jacks`) had Spanish; the seed now fills the remaining
-  dataset rows on catalog import while `COALESCE` preserves those prior RepDB
-  values. RepDB rows are never vendored.
+  steps and 2 RepDB WebP media rows (start/peak); the seed now fills all 887
+  dataset rows on catalog import while `COALESCE` and empty-array fill preserve
+  prior non-empty RepDB/owner values. RepDB rows are never vendored.
 
 ## exercemus/exercises (videos and per-exercise licenses)
 
@@ -179,8 +204,9 @@ Use these lines when crediting the sources in the app or documentation:
 > and
 > `attribution_text = "Imágenes de yuhonas/free-exercise-db @ d050df22ecb2f202e73363c6d0059d8a478de055; derechos de imagen del upstream poco claros — solo uso personal, sin redistribución"`.
 > The committed Spanish seed is a generated Spanish rendering of the same
-> Unlicense data (LLM-assisted and step-parity validated, not upstream
-> official).
+> Unlicense data (887 names and 3,788 steps; LLM-assisted and step-parity
+> validated outside the explicit `Iron_Cross`/`Side_Jackknife` supplemental
+> sets, each 4 authored original steps; not upstream official).
 
 > **RepDB:** Exercise data by RepDB (repdb.co) — RepDB Free Tier License v1.0.
 > Remote illustrations and Spanish instructions only; no dataset redistribution
