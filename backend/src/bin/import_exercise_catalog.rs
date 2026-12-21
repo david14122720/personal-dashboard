@@ -12,10 +12,12 @@
 //! `user_id = NULL`. Re-running the import never duplicates rows and preserves
 //! the optional Spanish translation columns (`name_es`, `instructions_es`) and
 //! the `active` flag once set. A bundled Spanish seed at
-//! `backend/data/free-exercise-db/exercises.es.json` fills only NULL
-//! translation columns via `COALESCE`, so explicit owner/RepDB translations
-//! always win. Custom rows (`source = 'custom'`) are never touched; an id
-//! collision with a non-dataset row aborts the transaction.
+//! `backend/data/free-exercise-db/exercises.es.json` fills only NULL `name_es`
+//! and NULL/empty `instructions_es`, so explicit owner/RepDB translations
+//! always win. The two explicitly allowlisted upstream-empty exercises
+//! (`Iron_Cross`, `Side_Jackknife`) may carry authored non-empty Spanish steps.
+//! Custom rows (`source = 'custom'`) are never touched; an id collision with a
+//! non-dataset row aborts the transaction.
 //!
 //! Usage:
 //!   DATABASE_URL=postgres://... \
@@ -145,18 +147,23 @@ WHERE exercise_catalog.source = 'free-exercise-db'
 RETURNING id
 "#;
 
-/// Fill only NULL Spanish translation columns for a dataset row. Existing
-/// owner/RepDB translations always win (`COALESCE`), and neither `active` nor
-/// any other field is touched. Rows not imported as free-exercise-db cannot
-/// match.
+/// Fill NULL Spanish names and NULL/empty Spanish instruction arrays for a
+/// dataset row. Existing owner/RepDB translations always win (`name_es` uses
+/// `COALESCE`; a non-empty `instructions_es` array is preserved), and neither
+/// `active` nor any other field is touched. Rows not imported as
+/// free-exercise-db cannot match.
 pub const APPLY_TRANSLATION_SQL: &str = r#"
 UPDATE exercise_catalog
 SET name_es = COALESCE(name_es, $2),
-    instructions_es = COALESCE(instructions_es, $3),
+    instructions_es = CASE WHEN instructions_es IS NULL OR cardinality(instructions_es) = 0 THEN $3 ELSE instructions_es END,
     updated_at = now()
 WHERE id = $1 AND source = 'free-exercise-db'
 RETURNING id
 "#;
+
+/// Upstream exercises with empty English instructions that carry authored
+/// supplemental Spanish steps in the bundled seed.
+pub const SUPPLEMENTAL_TRANSLATION_IDS: [&str; 2] = ["Iron_Cross", "Side_Jackknife"];
 
 fn normalize_name(raw: &str) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -385,8 +392,9 @@ pub fn normalize_translations(
 }
 
 /// Enforce one Spanish name per bundled exercise and step-for-step parity with
-/// the normalized English instructions (including the two exercises whose
-/// upstream instructions are legitimately empty).
+/// the normalized English instructions, except the two explicitly allowlisted
+/// supplemental ids whose upstream English instructions are empty and which
+/// must provide non-empty Spanish steps.
 pub fn validate_translations_against_catalog(
     exercises: &[NormalizedExercise],
     translations: &HashMap<String, NormalizedTranslation>,
@@ -399,7 +407,16 @@ pub fn validate_translations_against_catalog(
                 exercise.id
             ));
         };
-        if translation.instructions_es.len() != exercise.instructions.len() {
+        let is_supplemental = exercise.instructions.is_empty()
+            && SUPPLEMENTAL_TRANSLATION_IDS.contains(&exercise.id.as_str());
+        if is_supplemental {
+            if translation.instructions_es.is_empty() {
+                return Err(format!(
+                    "supplemental translation {:?} must provide non-empty Spanish instructions",
+                    exercise.id
+                ));
+            }
+        } else if translation.instructions_es.len() != exercise.instructions.len() {
             return Err(format!(
                 "translation {:?} has {} instruction steps, expected {}",
                 exercise.id,
@@ -619,12 +636,108 @@ mod tests {
     }
 
     #[test]
-    fn translation_seed_fills_only_null_columns_for_dataset_rows() {
+    fn translation_seed_fills_only_null_or_empty_columns_for_dataset_rows() {
         assert!(APPLY_TRANSLATION_SQL.contains("name_es = COALESCE(name_es, $2)"));
-        assert!(APPLY_TRANSLATION_SQL.contains("instructions_es = COALESCE(instructions_es, $3)"));
+        assert!(APPLY_TRANSLATION_SQL.contains(
+            "instructions_es = CASE WHEN instructions_es IS NULL OR cardinality(instructions_es) = 0 THEN $3 ELSE instructions_es END"
+        ));
+        assert!(!APPLY_TRANSLATION_SQL.contains("instructions_es = COALESCE"));
         assert!(APPLY_TRANSLATION_SQL.contains("WHERE id = $1 AND source = 'free-exercise-db'"));
         assert!(!APPLY_TRANSLATION_SQL.contains("active"));
         assert!(!APPLY_TRANSLATION_SQL.contains("user_id"));
+    }
+
+    fn normalized_exercise(id: &str, instructions: &[&str]) -> NormalizedExercise {
+        NormalizedExercise {
+            id: id.to_string(),
+            name: id.replace('_', " "),
+            force: None,
+            level: None,
+            mechanic: None,
+            equipment: Vec::new(),
+            primary_muscles: Vec::new(),
+            secondary_muscles: Vec::new(),
+            instructions: instructions.iter().map(|step| step.to_string()).collect(),
+            category: None,
+            images: Vec::new(),
+        }
+    }
+
+    fn normalized_translation(id: &str, steps: &[&str]) -> NormalizedTranslation {
+        NormalizedTranslation {
+            id: id.to_string(),
+            name_es: format!("{id} es"),
+            instructions_es: steps.iter().map(|step| step.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn validation_allows_supplemental_steps_only_for_explicit_upstream_empty_ids() {
+        let exercises = vec![
+            normalized_exercise("Iron_Cross", &[]),
+            normalized_exercise("Side_Jackknife", &[]),
+            normalized_exercise("Parity_Exercise", &["One.", "Two."]),
+            normalized_exercise("Other_Empty", &[]),
+        ];
+        let mut translations = HashMap::new();
+        translations.insert(
+            "Iron_Cross".to_string(),
+            normalized_translation("Iron_Cross", &["Paso 1.", "Paso 2.", "Paso 3.", "Paso 4."]),
+        );
+        translations.insert(
+            "Side_Jackknife".to_string(),
+            normalized_translation("Side_Jackknife", &["Paso 1.", "Paso 2.", "Paso 3.", "Paso 4."]),
+        );
+        translations.insert(
+            "Parity_Exercise".to_string(),
+            normalized_translation("Parity_Exercise", &["Paso 1.", "Paso 2."]),
+        );
+        translations.insert(
+            "Other_Empty".to_string(),
+            normalized_translation("Other_Empty", &[]),
+        );
+        validate_translations_against_catalog(&exercises, &translations)
+            .expect("supplemental ids and exact parity must validate");
+
+        let mut bad_parity = translations.clone();
+        bad_parity.insert(
+            "Parity_Exercise".to_string(),
+            normalized_translation("Parity_Exercise", &["Solo un paso."]),
+        );
+        let err = validate_translations_against_catalog(&exercises, &bad_parity)
+            .expect_err("parity must still be enforced for ordinary exercises");
+        assert!(err.contains("Parity_Exercise"), "got: {err}");
+        assert!(err.contains("expected 2"), "got: {err}");
+
+        let mut bad_other = translations.clone();
+        bad_other.insert(
+            "Other_Empty".to_string(),
+            normalized_translation("Other_Empty", &["Paso inventado."]),
+        );
+        let err = validate_translations_against_catalog(&exercises, &bad_other)
+            .expect_err("non-allowlisted English-empty rows must reject Spanish steps");
+        assert!(err.contains("Other_Empty"), "got: {err}");
+        assert!(err.contains("expected 0"), "got: {err}");
+
+        let mut bad_supplement = translations.clone();
+        bad_supplement.insert(
+            "Iron_Cross".to_string(),
+            normalized_translation("Iron_Cross", &[]),
+        );
+        let err = validate_translations_against_catalog(&exercises, &bad_supplement)
+            .expect_err("allowlisted supplement must provide non-empty Spanish steps");
+        assert!(err.contains("Iron_Cross"), "got: {err}");
+
+        let english_present = vec![normalized_exercise("Iron_Cross", &["One."])];
+        let mut existing_translations = HashMap::new();
+        existing_translations.insert(
+            "Iron_Cross".to_string(),
+            normalized_translation("Iron_Cross", &["Paso 1.", "Paso 2.", "Paso 3.", "Paso 4."]),
+        );
+        let err = validate_translations_against_catalog(&english_present, &existing_translations)
+            .expect_err("allowlist must not relax parity when English instructions exist");
+        assert!(err.contains("Iron_Cross"), "got: {err}");
+        assert!(err.contains("expected 1"), "got: {err}");
     }
 
     #[test]
@@ -649,7 +762,7 @@ mod tests {
     }
 
     #[test]
-    fn vendored_translations_cover_all_887_exercises_step_for_step() {
+    fn vendored_translations_cover_all_887_exercises_with_supplements() {
         let raw_json = std::fs::read_to_string(default_data_path())
             .expect("read vendored exercises.json");
         let raw: Vec<RawExercise> = serde_json::from_str(&raw_json).expect("valid exercises.json");
@@ -660,12 +773,19 @@ mod tests {
             .expect("vendored translations normalize");
         assert_eq!(translations.len(), 887, "every pinned exercise needs Spanish");
         validate_translations_against_catalog(&normalized, &translations)
-            .expect("translations cover exact ids and step counts");
+            .expect("translations cover exact ids and step counts (plus explicit supplements)");
         for (id, translation) in &translations {
             assert!(!translation.name_es.trim().is_empty(), "{id} name");
             assert!(
                 translation.instructions_es.iter().all(|step| !step.trim().is_empty()),
                 "{id} has blank translated step"
+            );
+        }
+        for id in SUPPLEMENTAL_TRANSLATION_IDS {
+            assert_eq!(
+                translations[id].instructions_es.len(),
+                4,
+                "{id} supplemental Spanish steps"
             );
         }
         assert!(translations["Jumping_Jacks"].name_es.to_lowercase().contains("tijera"));

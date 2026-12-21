@@ -9,17 +9,21 @@
 - **Data license**: [The Unlicense](http://unlicense.org/) — public domain. The upstream
   `LICENSE` text is vendored beside this note as `LICENSE`.
   Data adapted from <https://github.com/wrkout/exercises.json>.
-- **Spanish translation seed**: `exercises.es.json` (793,912 bytes, SHA-256
-  `819efaf2a86ba7e2a6f4914f51342ffe3867b5e5e307ae4645a440a5fa8088b2`)
+- **Spanish translation seed**: `exercises.es.json` (795,428 bytes, SHA-256
+  `82cfde1aab27d152002c393f492f94b0c05c5f6a57ddd333c4c17d5fa56c6102`)
   contains Spanish (es-AR, voseo) renderings of all 887 catalog names and
-  3,780 instruction steps. It is an LLM-assisted translation of the Unlicense
+  3,788 instruction steps. It is an LLM-assisted translation of the Unlicense
   English data, validated for schema, exact exercise ids and step-for-step
   parity, and is **not** upstream-official. `Iron_Cross` and `Side_Jackknife`
-  have zero steps because the English source has zero; blank source steps were
-  dropped by normal catalog normalization (`Barbell_Squat_To_A_Bench` 7 steps,
-  `Clean` 5 steps). Import applies translations only where `name_es` or
-  `instructions_es` is NULL (`COALESCE`), so owner/RepDB translations always
-  win. See `docs/exercise-credits.md`.
+  have two authored supplemental Spanish instruction sets (4 steps each)
+  replacing their upstream-empty arrays; the importer explicitly allowlists
+  only those two ids to have non-empty Spanish steps when normalized English
+  instructions are empty. Blank source steps were dropped by normal catalog
+  normalization (`Barbell_Squat_To_A_Bench` 7 steps, `Clean` 5 steps). Import
+  fills `name_es` only when NULL (`COALESCE`) and `instructions_es` only when
+  NULL or an empty array (`CASE WHEN instructions_es IS NULL OR
+  cardinality(instructions_es) = 0`), so non-empty owner/RepDB translations
+  always win. See `docs/exercise-credits.md`.
 - **Images**: NOT vendored and NOT relicensed here. Upstream warns the images
   come from another project and must not be assumed public domain. The importer
   stores only remote URLs pinned to the commit above under
@@ -74,12 +78,15 @@ with `source = 'free-exercise-db'` and `user_id = NULL`:
 - `images` relative paths are converted to the pinned remote raw GitHub URLs
   above. No image bytes are stored in this repository.
 - Re-running the import updates dataset fields by id without duplicating rows
-  and preserves existing `name_es`, `instructions_es` and `active` values set by
-  the owner/agent. The bundled `exercises.es.json` seed (or `--translations
-  <path>`) fills only NULL `name_es`/`instructions_es` via `COALESCE`, so an
-  explicit translation/RepDB value is never overwritten. It never touches
-  `custom` rows; an id collision with a non-dataset row fails the transaction
-  instead of overwriting it.
+  and preserves existing non-empty `name_es`, `instructions_es` and `active`
+  values set by the owner/agent. The bundled `exercises.es.json` seed (or
+  `--translations <path>`) fills only NULL `name_es` and NULL/empty
+  `instructions_es` arrays (`COALESCE` / `CASE ... cardinality(...) = 0`), so
+  non-empty owner/RepDB translations are never overwritten. Validation enforces
+  exact step-count parity for every exercise except the explicitly allowlisted
+  upstream-empty `Iron_Cross` and `Side_Jackknife`, which must provide
+  non-empty Spanish steps. It never touches `custom` rows; an id collision with
+  a non-dataset row fails the transaction instead of overwriting it.
 
 Credit: exercise data from **yuhonas/free-exercise-db** (The Unlicense),
 adapted from **wrkout/exercises.json**.

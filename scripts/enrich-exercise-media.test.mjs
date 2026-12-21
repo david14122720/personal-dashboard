@@ -20,6 +20,7 @@ import {
   isHomeEligible,
   normalizeFreeImageUrl,
   normalizeFreeImages,
+  normalizeMatchName,
   normalizeName,
   normalizeRepdbImagePath,
   normalizeYouTubeUrl,
@@ -82,6 +83,23 @@ test("normalizeName strips accents/symbols and token similarity is deterministic
   assert.ok(tokenSimilarity("Close-Grip EZ-Bar Press", "Close-Grip EZ-Bar Bench Press") >= 0.9);
 });
 
+test("match aliases equate Fan Bike/Air Bike and Triceps/Tricep without changing normalizeName", () => {
+  assert.equal(normalizeName("Fan Bike"), "fan bike");
+  assert.equal(normalizeName("Air Bike"), "air bike");
+  assert.equal(normalizeMatchName("Fan Bike"), "air bike");
+  assert.equal(normalizeMatchName("Fan Bike"), normalizeMatchName("Air Bike"));
+
+  assert.equal(normalizeName("Kettlebell Overhead Tricep Extension"), "kettlebell overhead tricep extension");
+  assert.equal(
+    normalizeMatchName("Kettlebell Overhead Tricep Extension"),
+    normalizeMatchName("Kettlebell Overhead Triceps Extension"),
+  );
+  assert.equal(
+    normalizeMatchName("Kettlebell Overhead Tricep Extension"),
+    "kettlebell overhead triceps extension",
+  );
+});
+
 test("equipment compatibility canonicalizes bodyweight and exact synonyms only", () => {
   assert.deepEqual(canonicalEquipmentTokens(["body only"]), []);
   assert.deepEqual(canonicalEquipmentTokens(["none"]), []);
@@ -91,8 +109,10 @@ test("equipment compatibility canonicalizes bodyweight and exact synonyms only",
   assert.deepEqual(canonicalEquipmentTokens(["e-z curl bar"]), ["ez bar"]);
   assert.deepEqual(canonicalEquipmentTokens(["stability_ball"]), ["exercise ball"]);
   assert.deepEqual(canonicalEquipmentTokens(["leg_press"]), ["machine"]);
+  assert.deepEqual(canonicalEquipmentTokens(["air_bike"]), ["machine"]);
 
   assert.equal(equipmentCompatible(["body only"], ["none"]), true);
+  assert.equal(equipmentCompatible(["air_bike"], ["machine"]), true);
   assert.equal(equipmentCompatible(["e-z curl bar"], ["ez curl bar"]), true);
   assert.equal(equipmentCompatible(["dumbbell"], ["barbell"]), false);
   assert.equal(equipmentCompatible(["body only"], ["dumbbell"]), false);
@@ -214,6 +234,115 @@ test("exact match: name equal + equipment compatible + primary muscle overlap", 
     assert.equal(row.attribution_text, REPDB_ATTRIBUTION);
     assert.equal(row.match_confidence, "exact");
   }
+});
+
+test("explicit aliases match Fan Bike and Kettlebell Overhead Triceps Extension to RepDB images", () => {
+  const { payload, summary } = buildEnrichment({
+    freeExercises: [
+      freeExercise({
+        id: "Fan_Bike",
+        name: "Fan Bike",
+        equipment: "machine",
+        primaryMuscles: ["quadriceps"],
+        images: [],
+      }),
+      freeExercise({
+        id: "Kettlebell_Overhead_Triceps_Extension",
+        name: "Kettlebell Overhead Triceps Extension",
+        equipment: "kettlebells",
+        primaryMuscles: ["triceps"],
+        images: [],
+      }),
+      freeExercise({
+        id: "Unrelated_Exercise",
+        name: "Unrelated Exercise",
+        equipment: "machine",
+        primaryMuscles: ["quadriceps"],
+        images: ["Unrelated_Exercise/0.jpg"],
+      }),
+    ],
+    repdbExercises: [
+      repdbExercise({
+        id: "air-bike",
+        name_en: "Air Bike",
+        name_es: "Bicicleta de Aire",
+        instructions_es: ["Paso uno.", "Paso dos."],
+        is_bodyweight: false,
+        equipment: "air_bike",
+        primary_muscles: ["hamstrings", "quadriceps"],
+        images: { flat: { main: "images/flat/air-bike-main.webp" } },
+      }),
+      repdbExercise({
+        id: "kettlebell-overhead-tricep-extension",
+        name_en: "Kettlebell Overhead Tricep Extension",
+        name_es: "Extensión de tríceps por encima de la cabeza con pesa rusa",
+        instructions_es: ["Paso uno.", "Paso dos."],
+        is_bodyweight: false,
+        equipment: "kettlebell",
+        primary_muscles: ["triceps_brachii"],
+        images: {
+          flat: {
+            start: "images/flat/kettlebell-overhead-tricep-extension-start.webp",
+            peak: "images/flat/kettlebell-overhead-tricep-extension-peak.webp",
+          },
+        },
+      }),
+      repdbExercise({
+        id: "unrelated-machine",
+        name_en: "Completely Different Movement",
+        name_es: "Movimiento distinto",
+        instructions_es: ["No debería coincidir."],
+        is_bodyweight: false,
+        equipment: "machine",
+        primary_muscles: ["quadriceps"],
+        images: { flat: { main: "images/flat/unrelated-machine-main.webp" } },
+      }),
+    ],
+    exercemusExercises: [],
+  });
+
+  assert.equal(summary.repdb_matches.total, 2);
+  assert.equal(summary.repdb_matches.exact, 2);
+  assert.equal(summary.repdb_matches.high, 0);
+
+  const fanBike = payload.exercises.find((item) => item.exercise_id === "Fan_Bike");
+  assert.ok(fanBike);
+  assert.equal(fanBike.matches.repdb.id, "air-bike");
+  assert.equal(fanBike.matches.repdb.confidence, "exact");
+  assert.deepEqual(
+    fanBike.media.map((row) => [row.source, row.url, row.position]),
+    [
+      [
+        "repdb",
+        `https://raw.githubusercontent.com/RepDB/exercise-dataset/${REPDB_COMMIT}/images/flat/air-bike-main.webp`,
+        0,
+      ],
+    ],
+  );
+
+  const kettlebell = payload.exercises.find(
+    (item) => item.exercise_id === "Kettlebell_Overhead_Triceps_Extension",
+  );
+  assert.ok(kettlebell);
+  assert.equal(kettlebell.matches.repdb.id, "kettlebell-overhead-tricep-extension");
+  assert.equal(kettlebell.matches.repdb.confidence, "exact");
+  assert.deepEqual(
+    kettlebell.media.map((row) => row.url),
+    [
+      `https://raw.githubusercontent.com/RepDB/exercise-dataset/${REPDB_COMMIT}/images/flat/kettlebell-overhead-tricep-extension-start.webp`,
+      `https://raw.githubusercontent.com/RepDB/exercise-dataset/${REPDB_COMMIT}/images/flat/kettlebell-overhead-tricep-extension-peak.webp`,
+    ],
+  );
+  assert.equal(
+    kettlebell.translations.name_es,
+    "Extensión de tríceps por encima de la cabeza con pesa rusa",
+  );
+
+  const unrelated = payload.exercises.find((item) => item.exercise_id === "Unrelated_Exercise");
+  assert.ok(unrelated);
+  assert.equal(unrelated.matches.repdb, undefined);
+  assert.equal(unrelated.translations, null);
+  assert.deepEqual(unrelated.media.map((row) => row.source), ["free-exercise-db"]);
 });
 
 test("Jumping Jacks special case: RepDB high match with Spanish translation and pinned images", () => {

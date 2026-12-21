@@ -3357,7 +3357,12 @@
     },
     "Iron_Cross": {
       "name_es": "Cruz de hierro",
-      "instructions_es": []
+      "instructions_es": [
+        "Parate con los pies al ancho de los hombros y sostené una mancuerna en cada mano a la altura de los hombros, con las palmas mirando hacia adentro o ligeramente hacia adelante. Esta será tu posición inicial.",
+        "Flexioná las rodillas y la cadera para bajar en una sentadilla profunda, manteniendo el pecho erguido, la espalda neutra y las mancuernas estables junto a los hombros.",
+        "Empujá el piso con los talones para volver a ponerte de pie y, al mismo tiempo, extendé los brazos hacia adelante a la altura de los hombros, acercando las mancuernas frente al pecho sin bloquear los codos ni arquear la espalda.",
+        "Volvé a la posición inicial llevando las mancuernas de forma controlada a los hombros y repetí la cantidad de repeticiones indicada."
+      ]
     },
     "Iron_Crosses_stretch": {
       "name_es": "Cruces de hierro (estiramiento)",
@@ -6248,7 +6253,12 @@
     },
     "Side_Jackknife": {
       "name_es": "Navaja lateral",
-      "instructions_es": []
+      "instructions_es": [
+        "Acostate de costado sobre una colchoneta con las piernas extendidas y una encima de la otra. Flexioná el brazo de abajo y apoyá la mano sobre el pecho, y llevá la mano de arriba detrás de la cabeza con el codo apuntando hacia afuera.",
+        "Contraé el abdomen y elevá la pierna de arriba extendida mientras acercás el codo de arriba hacia la rodilla o la pierna, formando una navaja lateral sin tirar del cuello.",
+        "Hacé una pausa breve arriba, sintiendo la contracción de los oblicuos, y bajá la pierna y el torso de forma controlada hasta la posición inicial.",
+        "Completá la cantidad de repeticiones indicada de un lado y después repetí la misma serie del otro lado."
+      ]
     },
     "Side_Lateral_Raise": {
       "name_es": "Elevación lateral con mancuernas",

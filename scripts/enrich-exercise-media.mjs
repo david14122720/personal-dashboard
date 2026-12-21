@@ -22,14 +22,15 @@
 //
 // Matching is deliberately conservative:
 //   * names are normalized: NFKD -> strip accents -> lowercase -> non
-//     alphanumeric becomes a space -> collapse whitespace.
+//     alphanumeric becomes a space -> collapse whitespace. Match-only aliases
+//     are explicit: fan bike -> air bike and token tricep -> triceps.
 //   * equipment must be compatible after token normalization; upstream
 //     `body only` / `none` / RepDB bodyweight (missing equipment with
 //     is_bodyweight=true) all mean "no equipment". A few exact synonyms are
 //     mapped (kettlebells -> kettlebell, resistance/loop band -> bands,
 //     e-z curl bar/ez_bar -> ez bar, stability_ball -> exercise ball,
-//     machine-specific names -> machine, ...). Unknown/missing equipment is
-//     never treated as compatible.
+//     air_bike -> machine, machine-specific names -> machine, ...).
+//     Unknown/missing equipment is never treated as compatible.
 //   * primary muscles are mapped to free-exercise-db's 17-muscle vocabulary
 //     (for example abs/rectus_abdominis/obliques -> abdominals,
 //     quads -> quadriceps, gluteus_maximus -> glutes, lateral_deltoid ->
@@ -143,6 +144,21 @@ const EQUIPMENT_ALIASES = new Map(
     rollers: "foam roll",
     cable: "cable",
     machine: "machine",
+    "air bike": "machine",
+  }),
+);
+
+// Explicit, conservative match-only aliases on top of normalizeName. Public
+// normalizeName output stays unchanged.
+const MATCH_NAME_ALIASES = new Map(
+  Object.entries({
+    "fan bike": "air bike",
+  }),
+);
+
+const MATCH_NAME_TOKEN_ALIASES = new Map(
+  Object.entries({
+    tricep: "triceps",
   }),
 );
 
@@ -260,6 +276,19 @@ export function normalizeName(raw) {
     .replace(/[^a-z0-9]+/g, " ")
     .trim()
     .replace(/\s+/g, " ");
+}
+
+/// Normalize a name for cross-source matching: applies explicit token and
+/// full-name aliases (tricep -> triceps, fan bike -> air bike) without
+/// changing the public normalizeName behavior.
+export function normalizeMatchName(raw) {
+  const normalized = normalizeName(raw);
+  if (!normalized) return "";
+  const tokenNormalized = normalized
+    .split(" ")
+    .map((token) => MATCH_NAME_TOKEN_ALIASES.get(token) || token)
+    .join(" ");
+  return MATCH_NAME_ALIASES.get(tokenNormalized) || tokenNormalized;
 }
 
 export function tokenizeName(raw) {
@@ -608,7 +637,7 @@ export function normalizeFreeExercise(raw) {
     kind: "free",
     id,
     name,
-    normalizedName: normalizeName(name),
+    normalizedName: normalizeMatchName(name),
     equipmentTokens: equipment,
     primaryMuscles,
     homeEligible: isHomeEligible(equipment),
@@ -628,7 +657,7 @@ export function normalizeRepdbExercise(raw) {
     kind: "repdb",
     id: id || null,
     name,
-    normalizedName: normalizeName(name),
+    normalizedName: normalizeMatchName(name),
     nameEs,
     instructionsEs,
     equipmentTokens: equipment,
@@ -646,7 +675,7 @@ export function normalizeExercemusExercise(raw) {
   return {
     kind: "exercemus",
     name,
-    normalizedName: normalizeName(name),
+    normalizedName: normalizeMatchName(name),
     videoUrl,
     equipmentTokens: equipment,
     primaryMuscles,
