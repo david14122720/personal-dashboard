@@ -217,7 +217,9 @@ export function DashboardNavigation({ children }: { children: ReactNode }) {
   const [pathname, setPathname] = useState(initialPathname);
   const [scrollTick, setScrollTick] = useState(0);
   const pathnameRef = useRef(pathname);
-  pathnameRef.current = pathname;
+  useEffect(() => {
+    pathnameRef.current = pathname;
+  }, [pathname]);
 
   const currentEntryKeyRef = useRef(`${HISTORY_PATH_PREFIX}${initialPathname}`);
   const scrollByEntryRef = useRef(new Map<string, number>());
