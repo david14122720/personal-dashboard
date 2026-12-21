@@ -3,7 +3,6 @@
 import Link from "next/link";
 import { memo, useEffect, useState } from "react";
 import { useSWRConfig } from "swr";
-import AppShell from "@/components/layout/AppShell";
 import WidgetToggle from "@/components/ui/WidgetToggle";
 import DashboardKpis from "@/components/dashboard/DashboardKpis";
 import DeckCard from "@/components/dashboard/DeckCard";
@@ -379,9 +378,5 @@ export default function DashboardHome() {
 }
 
 export function DashboardHomeShell() {
-  return (
-    <AppShell>
-      <DashboardHome />
-    </AppShell>
-  );
+  return <DashboardHome />;
 }

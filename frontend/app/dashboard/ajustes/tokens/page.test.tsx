@@ -14,7 +14,7 @@ vi.mock("next/link", () => ({
     h("a", { href, ...rest }, children),
 }));
 
-import TokensPage from "./page";
+import DashboardLayout from "../../layout";
 
 process.env.NEXT_PUBLIC_API_URL = "http://test.local/api";
 
@@ -117,10 +117,7 @@ afterAll(() => server.close());
 
 describe("tokens page", () => {
   it("lists tokens with name, prefix and status", async () => {
-    render(h(TokensPage, null));
-    // S3(f): the route paints the neutral session placeholder first, and only
-    // then mounts the settings shell with the token panel.
-    expect(screen.getByRole("status")).toHaveTextContent("Cargando…");
+    render(h(DashboardLayout, null));
     expect(await screen.findByText("cli")).toBeInTheDocument();
     expect(screen.getByText("pd_Ab12Cd")).toBeInTheDocument();
     expect(screen.getByText("Activo")).toBeInTheDocument();
@@ -128,7 +125,7 @@ describe("tokens page", () => {
   });
 
   it("renders inside the unified settings interface with the tokens tab current", async () => {
-    render(h(TokensPage, null));
+    render(h(DashboardLayout, null));
     expect(await screen.findByText("cli")).toBeInTheDocument();
 
     const tabs = screen.getByRole("navigation", { name: "Secciones de ajustes" });
@@ -150,21 +147,21 @@ describe("tokens page", () => {
 
   it("shows the empty state when there are no tokens", async () => {
     getMode = "empty";
-    render(h(TokensPage, null));
+    render(h(DashboardLayout, null));
     expect(await screen.findByText("Sin tokens aún")).toBeInTheDocument();
     expect(screen.getByText("Crea tu primer token para automatizar accesos.")).toBeInTheDocument();
   });
 
   it("shows the error state with retry", async () => {
     getMode = "fail-once";
-    render(h(TokensPage, null));
+    render(h(DashboardLayout, null));
     expect(await screen.findByText("No se pudieron cargar los tokens")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Reintentar" }));
     expect(await screen.findByText("cli")).toBeInTheDocument();
   });
 
   it("rejects an empty name without calling the api", async () => {
-    render(h(TokensPage, null));
+    render(h(DashboardLayout, null));
     expect(await screen.findByText("cli")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Crear token", hidden: false }));
     // The submit button inside the form (exact accessible name disambiguates
@@ -176,7 +173,7 @@ describe("tokens page", () => {
   it("creates a token and shows the raw secret once with copy", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.assign(navigator, { clipboard: { writeText } });
-    render(h(TokensPage, null));
+    render(h(DashboardLayout, null));
     expect(await screen.findByText("cli")).toBeInTheDocument();
 
     fireEvent.change(screen.getByPlaceholderText("Ej. CLI personal"), {
@@ -202,7 +199,7 @@ describe("tokens page", () => {
   });
 
   it("creates a token with only the selected scope and lists it", async () => {
-    render(h(TokensPage, null));
+    render(h(DashboardLayout, null));
     expect(await screen.findByText("cli")).toBeInTheDocument();
 
     fireEvent.change(screen.getByPlaceholderText("Ej. CLI personal"), {
@@ -222,7 +219,7 @@ describe("tokens page", () => {
 
   it("asks for confirmation before revoking and refreshes the list", async () => {
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
-    render(h(TokensPage, null));
+    render(h(DashboardLayout, null));
     expect(await screen.findByText("cli")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Eliminar: cli" }));
@@ -235,7 +232,7 @@ describe("tokens page", () => {
 
   it("skips the revoke when the confirmation is dismissed", async () => {
     vi.spyOn(window, "confirm").mockReturnValue(false);
-    render(h(TokensPage, null));
+    render(h(DashboardLayout, null));
     expect(await screen.findByText("cli")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Eliminar: cli" }));

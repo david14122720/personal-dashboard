@@ -2,7 +2,6 @@
 
 import { useState, type ReactNode } from "react";
 import { useSWRConfig } from "swr";
-import AppShell from "@/components/layout/AppShell";
 import { t } from "@/lib/i18n";
 import PeriodSelector from "@/components/finance/PeriodSelector";
 import DeckCard, { DeckEmptyState } from "@/components/dashboard/DeckCard";
@@ -320,9 +319,5 @@ export default function ReportsScreens({ now }: { now?: Date }) {
 }
 
 export function ReportsScreensShell() {
-  return (
-    <AppShell>
-      <ReportsScreens />
-    </AppShell>
-  );
+  return <ReportsScreens />;
 }

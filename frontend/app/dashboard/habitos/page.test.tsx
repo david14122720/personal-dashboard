@@ -32,7 +32,8 @@ vi.mock("@/lib/productivity/productivity", async (importOriginal) => {
   return { ...actual, todayYmdLocal: () => "2026-09-15" };
 });
 
-import HabitosPage from "./page";
+import HabitsDashboard from "@/components/habits/HabitsDashboard";
+import DashboardLayout from "../layout";
 
 process.env.NEXT_PUBLIC_API_URL = "http://test.local/api";
 
@@ -213,7 +214,7 @@ afterAll(() => server.close());
 
 function renderPage() {
   return render(
-    h(SWRConfig, { value: { provider: () => new Map(), dedupingInterval: 0 } }, h(HabitosPage, null)),
+    h(SWRConfig, { value: { provider: () => new Map(), dedupingInterval: 0 } }, h(HabitsDashboard, null)),
   );
 }
 
@@ -461,7 +462,13 @@ describe("habitos dashboard page", () => {
       ),
     );
 
-    renderPage();
+    render(
+      h(
+        SWRConfig,
+        { value: { provider: () => new Map(), dedupingInterval: 0 } },
+        h(DashboardLayout, null),
+      ),
+    );
 
     await waitFor(() => expect(assign).toHaveBeenCalledWith("/login/"));
   });
@@ -692,7 +699,7 @@ describe("habitos dashboard page", () => {
       h(
         SWRConfig,
         { value: { provider: () => new Map(), dedupingInterval: 0 } },
-        h("div", null, h(TodayProbe, null), h(HabitosPage, null)),
+        h("div", null, h(TodayProbe, null), h(HabitsDashboard, null)),
       ),
     );
     const grid = await findGrid();

@@ -3,7 +3,6 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useSWRConfig } from "swr";
-import AppShell from "@/components/layout/AppShell";
 import DeckCard, { DeckEmptyState } from "@/components/dashboard/DeckCard";
 import FinanceKpis from "@/components/finance/FinanceKpis";
 import {
@@ -873,9 +872,5 @@ export function toAssetEditInitial(a: AssetWireWithDetails): {
 }
 
 export function FinanceScreensShell() {
-  return (
-    <AppShell>
-      <FinanceScreens />
-    </AppShell>
-  );
+  return <FinanceScreens />;
 }

@@ -15,7 +15,7 @@ vi.mock("next/link", () => ({
     h("a", { href, ...rest }, children),
 }));
 
-import ComparePage from "./page";
+import CompareScreen from "@/components/finance/CompareScreen";
 import { trendBuckets, trendRange } from "@/lib/finance/finance";
 import type { MovementWire } from "@/lib/api/finance";
 
@@ -82,15 +82,14 @@ afterAll(() => server.close());
 function renderPage() {
   return render(
     <SWRConfig value={{ provider: () => new Map(), dedupingInterval: 0 }}>
-      <ComparePage />
+      <CompareScreen />
     </SWRConfig>,
   );
 }
 
 async function pickCategories() {
   const selectA = await screen.findByLabelText("Categoría A");
-  // The reads now mount under the gate, so the options arrive after the probe
-  // answers; pick only once the picker has them (S2).
+  // Pick only once the picker has the category options (S2).
   await within(selectA).findByRole("option", { name: "Comida" });
   fireEvent.change(selectA, { target: { value: "c1" } });
   fireEvent.change(screen.getByLabelText("Categoría B"), { target: { value: "c2" } });

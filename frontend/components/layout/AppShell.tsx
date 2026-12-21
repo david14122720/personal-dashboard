@@ -1,8 +1,8 @@
 "use client";
 
 import Link from "next/link";
-import { usePathname } from "next/navigation";
 import { useEffect, useState } from "react";
+import { useDashboardPathname } from "@/components/layout/DashboardNavigation";
 import NotificationBell from "@/components/notifications/NotificationBell";
 import { logout } from "@/lib/api/client";
 import { useHabitsToday, usePreferences } from "@/lib/api/dashboard";
@@ -356,7 +356,7 @@ function RailLink({
 }
 
 function RailNav({ collapsed }: { collapsed: boolean }) {
-  const pathname = usePathname() ?? "";
+  const pathname = useDashboardPathname();
   const habits = useHabitsToday();
   const habitsData = habits.data;
   const activeHabits = habits.error || !habitsData ? null : habitsData.length;
@@ -457,7 +457,7 @@ function SessionCard({ collapsed }: { collapsed: boolean }) {
 }
 
 function MobileTabBar() {
-  const pathname = usePathname() ?? "";
+  const pathname = useDashboardPathname();
   return (
     <nav
       aria-label={t("nav.primary")}
@@ -536,7 +536,7 @@ function MobileChrome() {
 }
 
 function TopBar() {
-  const pathname = usePathname() ?? "";
+  const pathname = useDashboardPathname();
   // Render the date after mount so the statically exported HTML never disagrees with the client clock.
   const [today, setToday] = useState("");
   useEffect(() => {

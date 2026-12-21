@@ -16,7 +16,7 @@ vi.mock("next/link", () => ({
     h("a", { href, ...rest }, children),
 }));
 
-import AjustesPage from "./page";
+import SettingsScreen from "@/components/settings/SettingsScreen";
 
 process.env.NEXT_PUBLIC_API_URL = "http://test.local/api";
 
@@ -80,7 +80,7 @@ afterAll(() => server.close());
 function renderPage() {
   return render(
     <SWRConfig value={{ provider: () => new Map(), dedupingInterval: 0 }}>
-      <AjustesPage />
+      <SettingsScreen active="general" />
     </SWRConfig>,
   );
 }
@@ -123,7 +123,7 @@ describe("ajustes page", () => {
     server.use(http.get("http://test.local/api/accounts", () => HttpResponse.error()));
     render(
       <SWRConfig value={{ provider: () => new Map(), dedupingInterval: 0, shouldRetryOnError: false }}>
-        <AjustesPage />
+        <SettingsScreen active="general" />
       </SWRConfig>,
     );
     const section = await screen.findByRole("region", { name: "Cuentas" });

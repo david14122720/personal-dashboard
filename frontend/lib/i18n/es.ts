@@ -65,6 +65,7 @@ export const es = {
   },
   dashboard: {
     panel: "Panel",
+    panelTitle: "Panel Personal",
     breadcrumbNav: "Migas de pan",
     loadFailed: "No se pudo cargar el panel",
     loadFailedDetail: "{failed} de {total} secciones fallaron. Revisa tu conexión e inténtalo de nuevo.",
@@ -2130,6 +2131,7 @@ export const es = {
   },
   compare: {
     title: "Comparar categorías",
+    tabTitle: "Comparar",
     hint: "Gastos e ingresos de dos categorías, lado a lado.",
     selectA: "Categoría A",
     selectB: "Categoría B",

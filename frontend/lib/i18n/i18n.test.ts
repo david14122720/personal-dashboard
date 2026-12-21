@@ -372,3 +372,10 @@ describe("exercise media and credits copy (T14/S2/S3)", () => {
     expect(t("exercise.credit.fullCredits")).toBe("Ver créditos completos");
   });
 });
+
+describe("dashboard tab title copy", () => {
+  it("resolves the root title and compare tab label", () => {
+    expect(t("dashboard.panelTitle")).toBe("Panel Personal");
+    expect(t("compare.tabTitle")).toBe("Comparar");
+  });
+});

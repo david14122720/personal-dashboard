@@ -1,12 +1,16 @@
-import { createElement as h } from "react";
+import { createElement as h, type ReactNode } from "react";
 import { act, render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("next/navigation", () => ({
+  usePathname: () => "/dashboard/ejercicio/",
+}));
 
 const probeSession = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/api/client", () => ({ probeSession }));
 
 vi.mock("@/components/layout/AppShell", () => ({
-  default: ({ children }: { children: React.ReactNode }) =>
+  default: ({ children }: { children: ReactNode }) =>
     h("div", { "data-testid": "exercise-shell" }, children),
 }));
 
@@ -14,7 +18,7 @@ vi.mock("@/components/exercise/ExerciseScreen", () => ({
   default: () => h("div", { "data-testid": "exercise-screen" }, "Ejercicio"),
 }));
 
-import ExercisePage from "./page";
+import DashboardLayout from "../layout";
 
 function deferred(): { promise: Promise<unknown>; resolve: (value: unknown) => void } {
   let resolve!: (value: unknown) => void;
@@ -33,7 +37,7 @@ describe("exercise route session gate", () => {
     const probe = deferred();
     probeSession.mockReturnValue(probe.promise);
 
-    render(h(ExercisePage, null));
+    render(h(DashboardLayout));
 
     expect(screen.getByRole("main")).toHaveTextContent("Cargando…");
     expect(screen.queryByTestId("exercise-shell")).not.toBeInTheDocument();
@@ -44,14 +48,14 @@ describe("exercise route session gate", () => {
       await probe.promise;
     });
 
-    expect(screen.getByTestId("exercise-shell")).toBeInTheDocument();
-    expect(screen.getByTestId("exercise-screen")).toBeInTheDocument();
+    expect(await screen.findByTestId("exercise-shell")).toBeInTheDocument();
+    expect(await screen.findByTestId("exercise-screen")).toBeInTheDocument();
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
   });
 
   it("does not mount the exercise screen when the probe never answers", () => {
     probeSession.mockReturnValue(new Promise(() => {}));
-    render(h(ExercisePage, null));
+    render(h(DashboardLayout));
     expect(screen.queryByTestId("exercise-screen")).not.toBeInTheDocument();
     expect(screen.queryByTestId("exercise-shell")).not.toBeInTheDocument();
   });

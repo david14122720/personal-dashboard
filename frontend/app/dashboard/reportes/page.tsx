@@ -1,14 +1,3 @@
-"use client";
-
-import { ReportsScreensShell } from "@/components/containers/ReportsScreens";
-import SessionGate from "../SessionGate";
-
-export default function ReportesPage() {
-  // S9: same `pd_session` gate as /dashboard/ — the deck mounts only after
-  // `GET /me` answers, so an anonymous visit never flashes the shell.
-  return (
-    <SessionGate>
-      <ReportsScreensShell />
-    </SessionGate>
-  );
+export default function Page() {
+  return null;
 }

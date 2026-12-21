@@ -14,7 +14,7 @@ vi.mock("next/link", () => ({
     h("a", { href, ...rest }, children),
 }));
 
-import SessionsPage from "./page";
+import DashboardLayout from "../../layout";
 
 process.env.NEXT_PUBLIC_API_URL = "http://test.local/api";
 
@@ -89,7 +89,7 @@ afterAll(() => server.close());
 
 describe("sessions page", () => {
   it("lists every session, marks exactly one as current and never shows a hash", async () => {
-    render(h(SessionsPage, null));
+    render(h(DashboardLayout, null));
     expect(await screen.findByText("Mozilla/5.0 (X11; Linux x86_64)")).toBeInTheDocument();
     expect(screen.getByText("Safari/605")).toBeInTheDocument();
     expect(screen.getAllByText("Actual")).toHaveLength(1);
@@ -100,7 +100,7 @@ describe("sessions page", () => {
   });
 
   it("renders inside the unified settings interface with the sessions tab current", async () => {
-    render(h(SessionsPage, null));
+    render(h(DashboardLayout, null));
     expect(await screen.findByText("Safari/605")).toBeInTheDocument();
 
     const tabs = screen.getByRole("navigation", { name: "Secciones de ajustes" });
@@ -121,7 +121,7 @@ describe("sessions page", () => {
 
   it("asks for confirmation and closes every other session", async () => {
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
-    render(h(SessionsPage, null));
+    render(h(DashboardLayout, null));
     expect(await screen.findByText("Safari/605")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Cerrar otras sesiones" }));
@@ -137,7 +137,7 @@ describe("sessions page", () => {
 
   it("skips the revoke when the confirmation is dismissed", async () => {
     vi.spyOn(window, "confirm").mockReturnValue(false);
-    render(h(SessionsPage, null));
+    render(h(DashboardLayout, null));
     expect(await screen.findByText("Safari/605")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Cerrar otras sesiones" }));
@@ -150,13 +150,13 @@ describe("sessions page", () => {
 
   it("shows the empty state when there are no sessions", async () => {
     getMode = "empty";
-    render(h(SessionsPage, null));
+    render(h(DashboardLayout, null));
     expect(await screen.findByText("Sin sesiones registradas")).toBeInTheDocument();
   });
 
   it("shows the error state with retry", async () => {
     getMode = "fail-once";
-    render(h(SessionsPage, null));
+    render(h(DashboardLayout, null));
     expect(await screen.findByText("No se pudieron cargar las sesiones")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Reintentar" }));
     expect(await screen.findByText("Safari/605")).toBeInTheDocument();
@@ -169,7 +169,7 @@ describe("sessions page", () => {
         HttpResponse.json({ code: "INTERNAL", message: "boom" }, { status: 500 }),
       ),
     );
-    render(h(SessionsPage, null));
+    render(h(DashboardLayout, null));
     expect(await screen.findByText("Safari/605")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Cerrar otras sesiones" }));

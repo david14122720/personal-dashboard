@@ -2,7 +2,6 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useSWRConfig } from "swr";
-import AppShell from "@/components/layout/AppShell";
 import ProductivityCalendar from "@/components/productivity/ProductivityCalendar";
 import KpiTile from "@/components/ui/KpiTile";
 import { deck } from "@/components/ui/deckStyles";
@@ -1011,9 +1010,5 @@ export default function ProductivityScreens() {
 }
 
 export function ProductivityScreensShell() {
-  return (
-    <AppShell>
-      <ProductivityScreens />
-    </AppShell>
-  );
+  return <ProductivityScreens />;
 }

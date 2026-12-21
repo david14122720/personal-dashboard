@@ -2,7 +2,6 @@
 
 import type { ReactNode } from "react";
 import { useSWRConfig } from "swr";
-import AppShell from "@/components/layout/AppShell";
 import { t } from "@/lib/i18n";
 import DeckCard, { DeckEmptyState } from "@/components/dashboard/DeckCard";
 import { BalanceIcon } from "@/components/dashboard/icons";
@@ -294,9 +293,5 @@ export default function ProgressScreens({ now }: { now?: Date }) {
 }
 
 export function ProgressScreensShell() {
-  return (
-    <AppShell>
-      <ProgressScreens />
-    </AppShell>
-  );
+  return <ProgressScreens />;
 }

@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { useDashboardPathname } from "@/components/layout/DashboardNavigation";
 import { t, type EsKey } from "@/lib/i18n";
 
 interface SubNavItem {
@@ -37,7 +37,7 @@ export function isExerciseSubNavActive(pathname: string | null, href: string): b
  * carries `aria-current="page"`.
  */
 export function ExerciseSubNav() {
-  const pathname = usePathname();
+  const pathname = useDashboardPathname();
   return (
     <nav
       aria-label={t("exercise.subnav.ariaLabel")}
