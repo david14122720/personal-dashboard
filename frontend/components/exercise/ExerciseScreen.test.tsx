@@ -205,9 +205,11 @@ let contextFixture: ExerciseContextWire = makeContext();
 let failContext = false;
 let contextGate: Promise<void> | null = null;
 let serverErrorOnComplete: { code: string; message: string } | null = null;
+let serverErrorOnUnlog: { code: string; message: string } | null = null;
 const contextRequests: string[] = [];
 const sessionPosts: Array<{ workout_id: string }> = [];
 const setPuts: Array<{ id: string; body: Record<string, unknown> }> = [];
+const setDeletes: Array<{ id: string; itemId: string; setNumber: string }> = [];
 const completePosts: Array<{ id: string; body: Record<string, unknown> }> = [];
 const skipPosts: Array<{ id: string }> = [];
 const finishPosts: Array<{ id: string; body: Record<string, unknown> }> = [];
@@ -275,6 +277,25 @@ const server = setupServer(
     setPuts.push({ id: params.id as string, body });
     return HttpResponse.json({ id: "log1", session_id: params.id, ...body });
   }),
+  http.delete(
+    "http://test.local/api/exercise/sessions/:id/sets/:itemId/:setNumber",
+    ({ params }) => {
+      const id = params.id as string;
+      const itemId = params.itemId as string;
+      const setNumber = params.setNumber as string;
+      setDeletes.push({ id, itemId, setNumber });
+      if (serverErrorOnUnlog) {
+        return HttpResponse.json(serverErrorOnUnlog, { status: 422 });
+      }
+      const session = contextFixture.planned_workouts[0]?.active_session;
+      if (session?.set_logs) {
+        session.set_logs = session.set_logs.filter(
+          (log) => !(log.workout_item_id === itemId && log.set_number === Number(setNumber)),
+        );
+      }
+      return new HttpResponse(null, { status: 204 });
+    },
+  ),
   http.post("http://test.local/api/exercise/workouts/:id/complete", async ({ params, request }) => {
     const body = (await request.json()) as Record<string, unknown>;
     if (serverErrorOnComplete) {
@@ -306,9 +327,11 @@ beforeEach(() => {
   failContext = false;
   contextGate = null;
   serverErrorOnComplete = null;
+  serverErrorOnUnlog = null;
   contextRequests.length = 0;
   sessionPosts.length = 0;
   setPuts.length = 0;
+  setDeletes.length = 0;
   completePosts.length = 0;
   skipPosts.length = 0;
   finishPosts.length = 0;
@@ -879,7 +902,7 @@ describe("ExerciseScreen advanced session mode", () => {
     expect(within(stage).getByRole("heading", { name: "Band Pull Apart" })).toBeInTheDocument();
   });
 
-  it("toggles a logged set off locally and marks it again without restarting the active session", async () => {
+  it("unmarks a logged set via DELETE, persists after reload, and marks it again without restarting the active session", async () => {
     const base = makeContext();
     base.planned_workouts[0].status = "in_progress";
     base.planned_workouts[0].active_session = {
@@ -889,7 +912,7 @@ describe("ExerciseScreen advanced session mode", () => {
       set_logs: [{ id: "log1", workout_item_id: "i1", set_number: 1, reps: 12 }],
     };
     contextFixture = base;
-    renderScreen();
+    const { unmount } = renderScreen();
     await findTodayTitle();
     const marked = screen.getByRole("button", {
       name: /Apertura con banda, serie 1: Hecho/,
@@ -897,11 +920,25 @@ describe("ExerciseScreen advanced session mode", () => {
     expect(marked).toHaveAttribute("aria-pressed", "true");
 
     fireEvent.click(marked);
+    await waitFor(() =>
+      expect(setDeletes).toEqual([{ id: "s-active", itemId: "i1", setNumber: "1" }]),
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: /Apertura con banda, serie 1: Pendiente/ }),
+      ).toHaveAttribute("aria-pressed", "false"),
+    );
+    expect(setPuts).toHaveLength(0);
+    expect(sessionPosts).toHaveLength(0);
+
+    // Reload: the server no longer has the log, so the set stays unmarked.
+    unmount();
+    renderScreen();
+    await findTodayTitle();
     expect(
       screen.getByRole("button", { name: /Apertura con banda, serie 1: Pendiente/ }),
     ).toHaveAttribute("aria-pressed", "false");
-    expect(setPuts).toHaveLength(0);
-    expect(sessionPosts).toHaveLength(0);
+    expect(setDeletes).toHaveLength(1);
 
     fireEvent.click(
       screen.getByRole("button", { name: /Apertura con banda, serie 1: Pendiente/ }),
@@ -912,6 +949,34 @@ describe("ExerciseScreen advanced session mode", () => {
       body: { workout_item_id: "i1", set_number: 1, reps: 12 },
     });
     expect(sessionPosts).toHaveLength(0);
+  });
+
+  it("surfaces a DELETE failure without falsely unmarking the set", async () => {
+    const base = makeContext();
+    base.planned_workouts[0].status = "in_progress";
+    base.planned_workouts[0].active_session = {
+      id: "s-active",
+      workout_id: TODAY_ID,
+      started_at: "2026-12-19T15:00:00Z",
+      set_logs: [{ id: "log1", workout_item_id: "i1", set_number: 1, reps: 12 }],
+    };
+    contextFixture = base;
+    serverErrorOnUnlog = {
+      code: "VALIDATION_ERROR",
+      message: "La sesión ya fue cerrada.",
+    };
+    renderScreen();
+    await findTodayTitle();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: /Apertura con banda, serie 1: Hecho/ }),
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent("La sesión ya fue cerrada.");
+    expect(setDeletes).toEqual([{ id: "s-active", itemId: "i1", setNumber: "1" }]);
+    expect(
+      screen.getByRole("button", { name: /Apertura con banda, serie 1: Hecho/ }),
+    ).toHaveAttribute("aria-pressed", "true");
+    expect(setPuts).toHaveLength(0);
   });
 
   it("offers optional feedback that can be submitted or skipped and calls session_finish when active", async () => {

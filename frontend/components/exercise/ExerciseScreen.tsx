@@ -12,6 +12,7 @@ import {
   logSessionSet,
   skipWorkout,
   startSession,
+  unlogSessionSet,
   useExerciseContext,
   type ExerciseSetLogWire,
   type ExerciseWorkoutItemWire,
@@ -325,9 +326,21 @@ export default function ExerciseScreen() {
     clearFeedback();
     const key = setLogKey(item.id, setNumber);
     if (done) {
-      // The set-log endpoint has no delete verb; unmarking is a local view
-      // toggle (the backend keeps the immutable log until a session PATCH).
-      setSetOverrides((current) => ({ ...current, [key]: false }));
+      const sessionId = activeSession?.id ?? null;
+      if (!sessionId) {
+        setErrorMessage(t("exercise.setFailed"));
+        return;
+      }
+      setPending(`set:${item.id}:${setNumber}`);
+      try {
+        await unlogSessionSet(sessionId, item.id, setNumber);
+        setSetOverrides((current) => ({ ...current, [key]: false }));
+        await mutate(isExerciseKey);
+      } catch (err) {
+        setErrorMessage(serverMessage(err, t("exercise.setFailed")));
+      } finally {
+        setPending(null);
+      }
       return;
     }
     setPending(`set:${item.id}:${setNumber}`);

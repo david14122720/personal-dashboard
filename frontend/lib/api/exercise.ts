@@ -922,6 +922,18 @@ export function logSessionSet(
   );
 }
 
+/** `DELETE /api/exercise/sessions/{session_id}/sets/{workout_item_id}/{set_number}`.
+ * Idempotent upstream (204) for an owned open session; closed sessions reject. */
+export function unlogSessionSet(
+  sessionId: string,
+  workoutItemId: string,
+  setNumber: number,
+): Promise<void> {
+  return apiDelete(
+    `/exercise/sessions/${encodeURIComponent(sessionId)}/sets/${encodeURIComponent(workoutItemId)}/${encodeURIComponent(String(setNumber))}`,
+  );
+}
+
 export function finishSession(
   sessionId: string,
   body: WorkoutFeedbackBody = {},

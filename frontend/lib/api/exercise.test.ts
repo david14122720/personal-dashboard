@@ -34,6 +34,7 @@ import {
   replaceExerciseWorkoutItems,
   saveExerciseWorkoutAsTemplate,
   setExerciseMedia,
+  unlogSessionSet,
   updateExerciseProfile,
   type BodySummary,
   type ExerciseCatalogWire,
@@ -248,6 +249,25 @@ describe("exercise catalog API functions", () => {
       {
         method: "DELETE",
         path: "/api/exercise/catalog/ex-1/media/media%2F1",
+        body: null,
+      },
+    ]);
+  });
+});
+
+describe("exercise session set API", () => {
+  it("unlogs a set via DELETE /sessions/:id/sets/:item/:set with encoded path", async () => {
+    const calls = captureServer(
+      "DELETE",
+      "/api/exercise/sessions/s%2F1/sets/i%2F1/2",
+      null,
+      204,
+    );
+    await expect(unlogSessionSet("s/1", "i/1", 2)).resolves.toBeUndefined();
+    expect(calls).toEqual([
+      {
+        method: "DELETE",
+        path: "/api/exercise/sessions/s%2F1/sets/i%2F1/2",
         body: null,
       },
     ]);
