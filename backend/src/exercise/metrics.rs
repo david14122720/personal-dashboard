@@ -129,32 +129,44 @@ pub struct MetricsData {
 /// dataset sizes are small; loading once per request keeps the SQL simple and
 /// all derived math in one testable pure layer.
 pub async fn load_metrics_data(pool: &PgPool, user_id: Uuid) -> Result<MetricsData, AppError> {
-    let workouts = sqlx::query_as::<_, RawWorkout>(METRICS_WORKOUTS_SQL)
-        .bind(user_id)
-        .fetch_all(pool)
-        .await
-        .map_err(|_| AppError::Internal)?;
-    let sessions = sqlx::query_as::<_, RawSession>(METRICS_SESSIONS_SQL)
-        .bind(user_id)
-        .fetch_all(pool)
-        .await
-        .map_err(|_| AppError::Internal)?;
-    let set_logs = sqlx::query_as::<_, RawSetLog>(METRICS_SET_LOGS_SQL)
-        .bind(user_id)
-        .fetch_all(pool)
-        .await
-        .map_err(|_| AppError::Internal)?;
-    let force_rows = sqlx::query_as::<_, (String, String)>(METRICS_FORCE_SQL)
-        .bind(user_id)
-        .fetch_all(pool)
-        .await
-        .map_err(|_| AppError::Internal)?;
+    let (workouts, sessions, set_logs, force_rows, known_muscles) = tokio::try_join!(
+        async {
+            sqlx::query_as::<_, RawWorkout>(METRICS_WORKOUTS_SQL)
+                .bind(user_id)
+                .fetch_all(pool)
+                .await
+                .map_err(|_| AppError::Internal)
+        },
+        async {
+            sqlx::query_as::<_, RawSession>(METRICS_SESSIONS_SQL)
+                .bind(user_id)
+                .fetch_all(pool)
+                .await
+                .map_err(|_| AppError::Internal)
+        },
+        async {
+            sqlx::query_as::<_, RawSetLog>(METRICS_SET_LOGS_SQL)
+                .bind(user_id)
+                .fetch_all(pool)
+                .await
+                .map_err(|_| AppError::Internal)
+        },
+        async {
+            sqlx::query_as::<_, (String, String)>(METRICS_FORCE_SQL)
+                .bind(user_id)
+                .fetch_all(pool)
+                .await
+                .map_err(|_| AppError::Internal)
+        },
+        async {
+            sqlx::query_scalar::<_, String>(METRICS_KNOWN_MUSCLES_SQL)
+                .bind(user_id)
+                .fetch_all(pool)
+                .await
+                .map_err(|_| AppError::Internal)
+        },
+    )?;
     let exercise_force = force_rows.into_iter().collect();
-    let known_muscles = sqlx::query_scalar::<_, String>(METRICS_KNOWN_MUSCLES_SQL)
-        .bind(user_id)
-        .fetch_all(pool)
-        .await
-        .map_err(|_| AppError::Internal)?;
     Ok(MetricsData {
         workouts,
         sessions,
@@ -1616,4 +1628,120 @@ mod tests {
         assert_eq!(stats["adherence"]["days_7"]["planned"], 0);
         assert_eq!(stats["adherence"]["week_percent"], 0);
     }
+    #[tokio::test]
+    async fn load_metrics_data_preserves_sql_order_and_catalog_metadata() {
+        let Some(url) = std::env::var("DATABASE_URL").ok() else {
+            eprintln!("SKIP load_metrics_data_preserves_sql_order_and_catalog_metadata: no DATABASE_URL");
+            return;
+        };
+        let pool = PgPool::connect_lazy(&url).expect("lazy pool from DATABASE_URL");
+        let user_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO users (email, password_hash, display_name) VALUES ($1,$2,$3) RETURNING id",
+        )
+        .bind(format!("metrics-batch-{}@example.com", Uuid::new_v4()))
+        .bind("not-a-real-hash")
+        .bind("metrics batch test")
+        .fetch_one(&pool)
+        .await
+        .expect("seed user");
+        let today = crate::exercise::dates::today_bogota();
+        let exercise_id = format!("metrics-ex-{}", Uuid::new_v4());
+        sqlx::query(
+            "INSERT INTO exercise_catalog (id, name, force, equipment, primary_muscles, secondary_muscles, instructions, source, user_id, active) VALUES ($1,'Press','push',ARRAY[]::text[],ARRAY['Chest'],ARRAY['Triceps'],ARRAY[]::text[],'custom',$2,true)",
+        )
+        .bind(&exercise_id)
+        .bind(user_id)
+        .execute(&pool)
+        .await
+        .expect("seed exercise");
+
+        let newer_workout = Uuid::new_v4();
+        let older_workout = Uuid::new_v4();
+        let newer_session = Uuid::new_v4();
+        let older_session = Uuid::new_v4();
+        let older_start = add_days(today, -2)
+            .and_hms_opt(12, 0, 0)
+            .expect("valid time")
+            .and_utc();
+        let newer_start = add_days(today, -1)
+            .and_hms_opt(12, 0, 0)
+            .expect("valid time")
+            .and_utc();
+
+        for (id, date, title) in [
+            (newer_workout, add_days(today, -1), "Newer"),
+            (older_workout, add_days(today, -2), "Older"),
+        ] {
+            sqlx::query(
+                "INSERT INTO workouts (id, user_id, date, title, status, source) VALUES ($1,$2,$3,$4,'planned','manual')",
+            )
+            .bind(id)
+            .bind(user_id)
+            .bind(date)
+            .bind(title)
+            .execute(&pool)
+            .await
+            .expect("seed metrics workout");
+        }
+        for (id, workout_id, started) in [
+            (newer_session, newer_workout, newer_start),
+            (older_session, older_workout, older_start),
+        ] {
+            sqlx::query(
+                "INSERT INTO workout_sessions (id, user_id, workout_id, started_at, ended_at, duration_seconds, quick_complete) VALUES ($1,$2,$3,$4,$5,3600,false)",
+            )
+            .bind(id)
+            .bind(user_id)
+            .bind(workout_id)
+            .bind(started)
+            .bind(started + chrono::Duration::hours(1))
+            .execute(&pool)
+            .await
+            .expect("seed metrics session");
+        }
+        for (session_id, set_number, weight, created_at) in [
+            (newer_session, 2i16, Decimal::new(2150, 2), newer_start + chrono::Duration::minutes(2)),
+            (older_session, 1i16, Decimal::new(2050, 2), older_start + chrono::Duration::minutes(1)),
+        ] {
+            sqlx::query(
+                "INSERT INTO set_logs (session_id, exercise_id, exercise_name, primary_muscles, secondary_muscles, phase, set_number, reps, weight, created_at) VALUES ($1,$2,'Press',ARRAY['Chest'],ARRAY['Triceps'],'main',$3,8,$4,$5)",
+            )
+            .bind(session_id)
+            .bind(&exercise_id)
+            .bind(set_number)
+            .bind(weight)
+            .bind(created_at)
+            .execute(&pool)
+            .await
+            .expect("seed metrics set log");
+        }
+
+        let data = load_metrics_data(&pool, user_id)
+            .await
+            .expect("load metrics data");
+        assert_eq!(
+            data.workouts.iter().map(|workout| workout.id).collect::<Vec<_>>(),
+            vec![older_workout, newer_workout]
+        );
+        assert_eq!(data.workouts[0].date, Some(add_days(today, -2)));
+        assert_eq!(
+            data.sessions.iter().map(|session| session.id).collect::<Vec<_>>(),
+            vec![older_session, newer_session]
+        );
+        assert_eq!(
+            data.set_logs.iter().map(|log| log.session_id).collect::<Vec<_>>(),
+            vec![older_session, newer_session]
+        );
+        assert_eq!(data.set_logs[0].weight, Some(Decimal::new(2050, 2)));
+        assert_eq!(data.set_logs[1].weight, Some(Decimal::new(2150, 2)));
+        assert_eq!(data.exercise_force.get(&exercise_id).map(String::as_str), Some("push"));
+        assert!(data.known_muscles.iter().any(|muscle| muscle == "Chest"));
+        assert!(data.known_muscles.iter().any(|muscle| muscle == "Triceps"));
+
+        let _ = sqlx::query("DELETE FROM users WHERE id=$1")
+            .bind(user_id)
+            .execute(&pool)
+            .await;
+    }
+
 }
