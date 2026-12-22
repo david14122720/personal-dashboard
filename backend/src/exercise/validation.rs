@@ -205,7 +205,8 @@ pub fn normalize_instructions(values: &[String]) -> Result<Vec<String>, AppError
     Ok(out)
 }
 
-/// Images are remote URLs only (never local/vendored paths).
+/// Images are remote URLs only (never local/vendored paths): exact `https://`
+/// URLs on the shared image-host allowlist from `exercise::media`.
 pub fn normalize_images(values: &[String]) -> Result<Vec<String>, AppError> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
@@ -214,17 +215,14 @@ pub fn normalize_images(values: &[String]) -> Result<Vec<String>, AppError> {
         if url.is_empty() {
             continue;
         }
-        if url.len() > MAX_IMAGE_URL_LEN
-            || url.contains('\0')
-            || url.chars().any(char::is_whitespace)
-            || !(url.starts_with("https://") || url.starts_with("http://"))
-        {
-            return Err(AppError::Validation(
-                "images solo acepta URLs remotas http(s)".into(),
-            ));
+        if url.len() > MAX_IMAGE_URL_LEN {
+            return Err(AppError::Validation(format!(
+                "images solo acepta URLs https:// de hasta {MAX_IMAGE_URL_LEN} caracteres"
+            )));
         }
-        if seen.insert(url.to_string()) {
-            out.push(url.to_string());
+        let url = crate::exercise::media::normalize_image_url(url)?;
+        if seen.insert(url.clone()) {
+            out.push(url);
         }
         if out.len() > MAX_IMAGES {
             return Err(AppError::Validation(format!(
@@ -1213,5 +1211,84 @@ mod tests {
         assert_eq!(null.v, Some(None));
         let value: Probe = serde_json::from_value(json!({"v": 5})).unwrap();
         assert_eq!(value.v, Some(Some(5)));
+    }
+
+    #[test]
+    fn normalize_images_accepts_exact_image_hosts_trims_and_dedupes() {
+        let got = normalize_images(&[
+            "  https://cdn.jsdelivr.net/gh/a/b@main/x.jpg  ".into(),
+            "https://raw.githubusercontent.com/yuhonas/free-exercise-db/d050/exercises/3_4_Sit-Up/0.jpg"
+                .into(),
+            "https://upload.wikimedia.org/wikipedia/commons/x/demo.png".into(),
+            "   ".into(),
+            "".into(),
+            "https://cdn.jsdelivr.net/gh/a/b@main/x.jpg".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            got,
+            vec![
+                "https://cdn.jsdelivr.net/gh/a/b@main/x.jpg",
+                "https://raw.githubusercontent.com/yuhonas/free-exercise-db/d050/exercises/3_4_Sit-Up/0.jpg",
+                "https://upload.wikimedia.org/wikipedia/commons/x/demo.png",
+            ]
+        );
+    }
+
+    #[test]
+    fn normalize_images_rejects_non_https_foreign_hosts_youtube_and_url_tricks() {
+        let bad = [
+            "http://cdn.jsdelivr.net/a.jpg",
+            "http://raw.githubusercontent.com/a.jpg",
+            "https://example.com/a.jpg",
+            "https://evil.cdn.jsdelivr.net/a.jpg",
+            "https://cdn.jsdelivr.net.evil.com/a.jpg",
+            "https://raw.githubusercontent.com@evil.com/a.jpg",
+            "https://user@cdn.jsdelivr.net/a.jpg",
+            "https://cdn.jsdelivr.net:443/a.jpg",
+            "https://upload.wikimedia.org:8443/a.jpg",
+            "https://[2001:db8::1]/a.jpg",
+            "https://cdn.jsdelivr.net\\@evil.com/a.jpg",
+            "https://cdn.jsdelivr.net/a b.jpg",
+            "https://cdn.jsdelivr.net/a\tb.jpg",
+            "https://cdn.jsdelivr.net/a\u{7}b.jpg",
+            "https://cdn.jsdelivr.net/a\0b.jpg",
+            "javascript:alert(1)",
+            "data:image/png;base64,AAAA",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://youtu.be/dQw4w9WgXcQ",
+            "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ",
+            "https://raw.githubusercontent.com\nevil.com/a.jpg",
+        ];
+        for url in bad {
+            let err = normalize_images(&[url.to_string()]).unwrap_err();
+            assert!(
+                matches!(&err, AppError::Validation(_)),
+                "{url} must be a Validation error, got {err:?}"
+            );
+            assert_422(err);
+        }
+        let too_long = format!(
+            "https://cdn.jsdelivr.net/{}",
+            "a".repeat(MAX_IMAGE_URL_LEN)
+        );
+        let err = normalize_images(&[too_long]).unwrap_err();
+        assert!(matches!(&err, AppError::Validation(_)));
+        assert_422(err);
+    }
+
+    #[test]
+    fn normalize_images_enforces_max_images_after_dedupe() {
+        let ok: Vec<String> = (0..MAX_IMAGES)
+            .map(|index| format!("https://cdn.jsdelivr.net/{index}.jpg"))
+            .collect();
+        assert_eq!(normalize_images(&ok).unwrap().len(), MAX_IMAGES);
+
+        let too_many: Vec<String> = (0..=MAX_IMAGES)
+            .map(|index| format!("https://cdn.jsdelivr.net/{index}.jpg"))
+            .collect();
+        let err = normalize_images(&too_many).unwrap_err();
+        assert!(matches!(&err, AppError::Validation(_)));
+        assert_422(err);
     }
 }

@@ -29,20 +29,39 @@ use crate::exercise::validation::normalize_optional_text;
 pub const MAX_MEDIA_URL_LEN: usize = 1000;
 pub const MAX_MEDIA_PER_EXERCISE: usize = 20;
 
-/// Exact host allowlist (no subdomain wildcards). `youtube.com`,
+/// Exact image host allowlist (no subdomain wildcards), shared with the
+/// custom-exercise `images[]` validator. YouTube hosts are intentionally not
+/// part of this list: plain image arrays must not reference video pages.
+pub(crate) const ALLOWED_IMAGE_HOSTS: &[&str] = &[
+    "cdn.jsdelivr.net",
+    "raw.githubusercontent.com",
+    "upload.wikimedia.org",
+];
+
+/// Exact YouTube host allowlist (no subdomain wildcards): `youtube.com`,
 /// `youtube-nocookie.com` and their explicit www/m variants are listed
 /// individually so a lookalike such as `evil.youtube.com` is rejected.
-const ALLOWED_MEDIA_HOSTS: &[&str] = &[
+const ALLOWED_YOUTUBE_HOSTS: &[&str] = &[
     "youtube.com",
     "www.youtube.com",
     "m.youtube.com",
     "youtu.be",
     "youtube-nocookie.com",
     "www.youtube-nocookie.com",
-    "cdn.jsdelivr.net",
-    "raw.githubusercontent.com",
-    "upload.wikimedia.org",
 ];
+
+/// Whether `host` is on the exact image-host allowlist.
+pub(crate) fn is_allowed_image_host(host: &str) -> bool {
+    ALLOWED_IMAGE_HOSTS.contains(&host)
+}
+
+fn is_allowed_youtube_host(host: &str) -> bool {
+    ALLOWED_YOUTUBE_HOSTS.contains(&host)
+}
+
+fn is_allowed_media_host(host: &str) -> bool {
+    is_allowed_image_host(host) || is_allowed_youtube_host(host)
+}
 
 const FETCH_VISIBLE_MEDIA_SQL: &str = "SELECT m.id, m.exercise_id, m.type AS media_type, m.url, m.position, m.source, m.license, m.attribution_text, m.match_confidence FROM exercise_media m JOIN exercise_catalog c ON c.id = m.exercise_id WHERE m.exercise_id = ANY($1::text[]) AND (m.user_id IS NULL OR m.user_id = $2) AND ((c.source = 'free-exercise-db' AND c.user_id IS NULL) OR (c.source = 'custom' AND c.user_id = $2)) ORDER BY m.exercise_id ASC, m.position ASC, m.id ASC";
 const LOCK_VISIBLE_CATALOG_SQL: &str = "SELECT 1 FROM exercise_catalog WHERE id=$1 AND ((source='free-exercise-db' AND user_id IS NULL) OR (source='custom' AND user_id=$2)) FOR SHARE";
@@ -176,7 +195,7 @@ pub fn normalize_media_url(
     if !host
         .chars()
         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-')
-        || !ALLOWED_MEDIA_HOSTS.contains(&host.as_str())
+        || !is_allowed_media_host(&host)
     {
         return Err(AppError::Validation(format!(
             "host de medio no permitido: {host}; usa uno de los hosts permitidos"
@@ -185,15 +204,7 @@ pub fn normalize_media_url(
     let after_authority = &rest[authority_end..];
     let claimed = validate_claimed_type(claimed_type)?;
 
-    let is_youtube = matches!(
-        host.as_str(),
-        "youtube.com"
-            | "www.youtube.com"
-            | "m.youtube.com"
-            | "youtu.be"
-            | "youtube-nocookie.com"
-            | "www.youtube-nocookie.com"
-    );
+    let is_youtube = is_allowed_youtube_host(&host);
 
     if is_youtube {
         if let Some(claimed) = claimed.as_deref() {
@@ -247,6 +258,17 @@ pub fn normalize_media_url(
         }
     };
     Ok((media_type, format!("https://{host}{after_authority}")))
+}
+
+/// Validate and normalize one plain image URL using the same `https://`,
+/// parser-trick and exact-host policy as media, restricted to
+/// [`ALLOWED_IMAGE_HOSTS`] (so YouTube hosts are rejected). Shared by custom
+/// exercise `images[]` so both surfaces cannot drift.
+pub(crate) fn normalize_image_url(raw: &str) -> Result<String, AppError> {
+    match normalize_media_url(raw, Some("image"))? {
+        (media_type, url) if media_type == "image" => Ok(url),
+        _ => Err(invalid_url("solo se permiten URLs de imagen https://")),
+    }
 }
 
 fn normalize_media_source(raw: Option<&str>) -> Result<String, AppError> {
