@@ -1009,15 +1009,30 @@ pub async fn movement_summary_handler(
     let (from, to) = parse_summary_window(query.from.as_deref(), query.to.as_deref())?;
     // F-11: cap the window before the bucket expansion allocates anything.
     validate_summary_window(group, from, to)?;
-    let currency: String = sqlx::query_scalar(USER_CURRENCY_SQL)
-        .bind(user_id)
-        .fetch_one(&state.pool)
-        .await
-        .map_err(|e| {
-            tracing::error!("movement summary currency failed: {e:?}");
-            AppError::Internal
-        })?;
-    let (expense, income, count, recent_total) =
+    let currency_fut = async {
+        sqlx::query_scalar::<_, String>(USER_CURRENCY_SQL)
+            .bind(user_id)
+            .fetch_one(&state.pool)
+            .await
+            .map_err(|e| {
+                tracing::error!("movement summary currency failed: {e:?}");
+                AppError::Internal
+            })
+    };
+    let recent_fut = async {
+        sqlx::query_as::<_, MovementBriefRow>(SUMMARY_RECENT_SQL)
+            .bind(user_id)
+            .bind(from)
+            .bind(to)
+            .fetch_all(&state.pool)
+            .await
+            .map_err(|e| {
+                tracing::error!("movement summary recent failed: {e:?}");
+                AppError::Internal
+            })
+    };
+    let (currency, recent_rows) = tokio::try_join!(currency_fut, recent_fut)?;
+    let totals_fut = async {
         sqlx::query_as::<_, (Decimal, Decimal, i64, i64)>(SUMMARY_TOTALS_SQL)
             .bind(user_id)
             .bind(&currency)
@@ -1028,46 +1043,35 @@ pub async fn movement_summary_handler(
             .map_err(|e| {
                 tracing::error!("movement summary totals failed: {e:?}");
                 AppError::Internal
-            })?;
-    let by_account = sqlx::query_as::<_, (Uuid, Decimal, Decimal)>(SUMMARY_BY_ACCOUNT_SQL)
-        .bind(user_id)
-        .bind(from)
-        .bind(to)
-        .bind(&currency)
-        .fetch_all(&state.pool)
-        .await
-        .map_err(|e| {
-            tracing::error!("movement summary by_account failed: {e:?}");
-            AppError::Internal
-        })?
-        .into_iter()
-        .map(|(account_id, expense, income)| MovementSummaryAccount {
-            account_id,
-            expense,
-            income,
-        })
-        .collect();
-    let by_category = sqlx::query_as::<_, (Uuid, Decimal, Decimal)>(SUMMARY_BY_CATEGORY_SQL)
-        .bind(user_id)
-        .bind(from)
-        .bind(to)
-        .bind(&currency)
-        .fetch_all(&state.pool)
-        .await
-        .map_err(|e| {
-            tracing::error!("movement summary by_category failed: {e:?}");
-            AppError::Internal
-        })?
-        .into_iter()
-        .map(|(category_id, expense, income)| MovementSummaryCategory {
-            category_id,
-            expense,
-            income,
-        })
-        .collect();
-    // One grouped SQL scan; the empty units are filled from the pure window
-    // expansion so the response always carries every bucket in order.
-    let mut bucket_totals: HashMap<NaiveDate, (Decimal, Decimal)> =
+            })
+    };
+    let by_account_fut = async {
+        sqlx::query_as::<_, (Uuid, Decimal, Decimal)>(SUMMARY_BY_ACCOUNT_SQL)
+            .bind(user_id)
+            .bind(from)
+            .bind(to)
+            .bind(&currency)
+            .fetch_all(&state.pool)
+            .await
+            .map_err(|e| {
+                tracing::error!("movement summary by_account failed: {e:?}");
+                AppError::Internal
+            })
+    };
+    let by_category_fut = async {
+        sqlx::query_as::<_, (Uuid, Decimal, Decimal)>(SUMMARY_BY_CATEGORY_SQL)
+            .bind(user_id)
+            .bind(from)
+            .bind(to)
+            .bind(&currency)
+            .fetch_all(&state.pool)
+            .await
+            .map_err(|e| {
+                tracing::error!("movement summary by_category failed: {e:?}");
+                AppError::Internal
+            })
+    };
+    let buckets_fut = async {
         sqlx::query_as::<_, (NaiveDate, Decimal, Decimal)>(SUMMARY_BUCKETS_SQL)
             .bind(user_id)
             .bind(from)
@@ -1079,10 +1083,33 @@ pub async fn movement_summary_handler(
             .map_err(|e| {
                 tracing::error!("movement summary buckets failed: {e:?}");
                 AppError::Internal
-            })?
-            .into_iter()
-            .map(|(start, expense, income)| (start, (expense, income)))
-            .collect();
+            })
+    };
+    let (totals, by_account_rows, by_category_rows, bucket_rows) =
+        tokio::try_join!(totals_fut, by_account_fut, by_category_fut, buckets_fut)?;
+    let (expense, income, count, recent_total) = totals;
+    let by_account = by_account_rows
+        .into_iter()
+        .map(|(account_id, expense, income)| MovementSummaryAccount {
+            account_id,
+            expense,
+            income,
+        })
+        .collect();
+    let by_category = by_category_rows
+        .into_iter()
+        .map(|(category_id, expense, income)| MovementSummaryCategory {
+            category_id,
+            expense,
+            income,
+        })
+        .collect();
+    // One grouped SQL scan; the empty units are filled from the pure window
+    // expansion so the response always carries every bucket in order.
+    let mut bucket_totals: HashMap<NaiveDate, (Decimal, Decimal)> = bucket_rows
+        .into_iter()
+        .map(|(start, expense, income)| (start, (expense, income)))
+        .collect();
     let mut buckets = summary_bucket_windows(group, from, to);
     for bucket in &mut buckets {
         if let Some((expense, income)) = bucket_totals.remove(&bucket.from) {
@@ -1090,16 +1117,7 @@ pub async fn movement_summary_handler(
             bucket.income = income;
         }
     }
-    let recent = sqlx::query_as::<_, MovementBriefRow>(SUMMARY_RECENT_SQL)
-        .bind(user_id)
-        .bind(from)
-        .bind(to)
-        .fetch_all(&state.pool)
-        .await
-        .map_err(|e| {
-            tracing::error!("movement summary recent failed: {e:?}");
-            AppError::Internal
-        })?
+    let recent = recent_rows
         .into_iter()
         .map(MovementBriefResponse::from)
         .collect();
