@@ -8,6 +8,15 @@ import { ME_KEY, usePreferences } from "@/lib/api/dashboard";
 import { useMovementsSummary } from "@/lib/api/finance";
 import { formatMoney } from "@/lib/api/money";
 import { currentPeriodRange, toSummaryTrend, type TrendPeriod } from "@/lib/finance/finance";
+import {
+  addDaysYmd,
+  bogotaDateAtNoon,
+  dowYmd,
+  endOfMonthYmd,
+  formatYmd,
+  parseYmd,
+  todayInBogota,
+} from "@/lib/time/bogota";
 import { usePrefersReducedMotion } from "@/lib/dashboard/useReducedMotion";
 import DashboardDisclosure from "@/components/dashboard/DashboardDisclosure";
 import DeckPeriodPills from "@/components/dashboard/DeckPeriodPills";
@@ -22,26 +31,36 @@ const CategoryTrendChart = dynamic(() => import("@/components/finance/CategoryTr
   ),
 });
 
-/** The query covers the selected current calendar period. Week and month
- * are grouped by day; year is grouped by month. All dates are local. */
+/** The query covers the selected current calendar period in America/Bogota.
+ * Week and month are grouped by day; year is grouped by month. */
 function TotalTrendPanel({ period }: { period: TrendPeriod }) {
   const window = useMemo(() => {
     const now = new Date();
+    const today = todayInBogota(now);
     const range = currentPeriodRange(period, now);
+    const anchorFor = (ymd: string) => bogotaDateAtNoon(ymd) ?? now;
     switch (period) {
       case "day":
-        return { range, group: "day" as const, anchor: now, count: 1 };
+        return { range, group: "day" as const, anchor: anchorFor(today), count: 1 };
       case "week": {
-        const daysUntilSunday = (7 - now.getDay()) % 7;
-        const anchor = new Date(now.getFullYear(), now.getMonth(), now.getDate() + daysUntilSunday);
-        return { range, group: "day" as const, anchor, count: 7 };
+        const daysUntilSunday = (7 - (dowYmd(today) ?? 0)) % 7;
+        const anchorDay = addDaysYmd(today, daysUntilSunday);
+        return { range, group: "day" as const, anchor: anchorFor(anchorDay), count: 7 };
       }
       case "month": {
-        const anchor = new Date(now.getFullYear(), now.getMonth() + 1, 0);
-        return { range, group: "day" as const, anchor, count: anchor.getDate() };
+        const lastDay = endOfMonthYmd(today);
+        const count = parseYmd(lastDay)?.day ?? 30;
+        return { range, group: "day" as const, anchor: anchorFor(lastDay), count };
       }
-      case "year":
-        return { range, group: "month" as const, anchor: new Date(now.getFullYear(), 11, 1), count: 12 };
+      case "year": {
+        const year = parseYmd(today)?.year ?? Number(today.slice(0, 4));
+        return {
+          range,
+          group: "month" as const,
+          anchor: anchorFor(formatYmd(year, 12, 1)),
+          count: 12,
+        };
+      }
     }
   }, [period]);
   const summary = useMovementsSummary({ ...window.range, group: window.group });

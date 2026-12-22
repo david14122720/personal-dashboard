@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MovementSummaryWire } from "@/lib/api/finance";
 import { chartDeckFrameClass } from "@/components/ui/chartTheme";
 import { currentPeriodRange, trendBuckets } from "@/lib/finance/finance";
+import { bogotaDateAtNoon, parseYmd } from "@/lib/time/bogota";
 import TotalTrendSection from "./TotalTrendSection";
 
 const mock = vi.hoisted(() => ({
@@ -329,10 +330,25 @@ describe("TotalTrendSection", () => {
     expect(mock.summary).toHaveBeenCalledWith({ ...currentPeriodRange("year"), group: "month" });
   });
 
+  it("deriva la ventana del mes desde el día Bogotá cuando UTC ya cambió de mes", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-10-01T02:30:00Z")); // 2026-09-30 21:30 Bogotá
+    renderOpen();
+    expect(mock.summary).toHaveBeenCalledWith({
+      from: "2026-09-01",
+      to: "2026-09-30",
+      group: "day",
+    });
+    const rows = mock.chart.current?.data as { bucket: string }[];
+    expect(rows).toHaveLength(30);
+    expect(rows[0].bucket).toBe("2026-09-01");
+    expect(rows.at(-1)?.bucket).toBe("2026-09-30");
+  });
+
   it("mapea los buckets del servidor por key y rellena con 0/0 los que faltan (S1)", () => {
-    const today = new Date();
-    const lastDay = new Date(today.getFullYear(), today.getMonth() + 1, 0);
-    const windows = trendBuckets("day", lastDay, lastDay.getDate());
+    const monthRange = currentPeriodRange("month");
+    const dayCount = parseYmd(monthRange.to)?.day ?? 30;
+    const windows = trendBuckets("day", bogotaDateAtNoon(monthRange.to)!, dayCount);
     const first = windows[0];
     const last = windows[windows.length - 1];
     mock.summary.mockReturnValue({
@@ -348,7 +364,7 @@ describe("TotalTrendSection", () => {
     });
     renderOpen();
     const rows = mock.chart.current?.data as { bucket: string; expense: number; income: number }[];
-    expect(rows).toHaveLength(lastDay.getDate());
+    expect(rows).toHaveLength(dayCount);
     expect(rows[0]).toMatchObject({ bucket: first.key, expense: 30, income: 10 });
     expect(rows[rows.length - 1]).toMatchObject({ bucket: last.key, expense: 70, income: 30 });
     // Las ventanas que el servidor omitió quedan en cero, nunca se descartan.

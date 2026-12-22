@@ -5,7 +5,18 @@
  * helpers are the only place (besides `lib/api/money.ts`) that coerce
  * them to numbers for Recharts and metric rendering. UI components
  * receive numbers only — they never parse strings themselves.
+ *
+ * Calendar boundaries derive from America/Bogota through `lib/time/bogota`,
+ * never from device-local getters/constructors.
  */
+
+import {
+  addDaysYmd,
+  addMonthsYmd,
+  bogotaDayStart,
+  startOfMonthYmd,
+  todayInBogota,
+} from "@/lib/time/bogota";
 
 /**
  * Telemetry LED status values accepted by the shared mapper:
@@ -28,25 +39,19 @@ export function ledDotClass(status: string | null | undefined): string {
   }
 }
 
-/** Current month key (`YYYY-MM`) in local time. */
+/** Current month key (`YYYY-MM`) in America/Bogota. */
 export function currentMonthKey(now: Date = new Date()): string {
-  const month = `${now.getMonth() + 1}`.padStart(2, "0");
-  return `${now.getFullYear()}-${month}`;
+  return todayInBogota(now).slice(0, 7);
 }
 
-/** First day (`YYYY-MM-DD`) N months before the given date, for range params. */
+/** First day (`YYYY-MM-DD`) N months before the Bogotá date, for range params. */
 export function monthsAgoStart(now: Date = new Date(), monthsBack: number = 11): string {
-  const start = new Date(now.getFullYear(), now.getMonth() - monthsBack, 1);
-  const month = `${start.getMonth() + 1}`.padStart(2, "0");
-  const day = `${start.getDate()}`.padStart(2, "0");
-  return `${start.getFullYear()}-${month}-${day}`;
+  return addMonthsYmd(startOfMonthYmd(todayInBogota(now)), -monthsBack);
 }
 
-/** ISO day (`YYYY-MM-DD`) in local time, for range params. */
+/** ISO day (`YYYY-MM-DD`) in America/Bogota, for range params. */
 export function toISODate(date: Date = new Date()): string {
-  const month = `${date.getMonth() + 1}`.padStart(2, "0");
-  const day = `${date.getDate()}`.padStart(2, "0");
-  return `${date.getFullYear()}-${month}-${day}`;
+  return todayInBogota(date);
 }
 
 /* -- S3b: finance snapshot transforms (surviving sources only) -- */
@@ -70,7 +75,7 @@ export function toFinanceScore(input: FinanceScoreInput): number | null {
 
 /* -- p8-home-pagos PR1: upcoming 7d + overdue (S3/S4) -- */
 
-/** Inclusive natural-day windows (local `es-CO`): bell/payments 7d, events widget 14d. */
+/** Inclusive natural-day windows (America/Bogota): bell/payments 7d, events widget 14d. */
 export const UPCOMING_PAYMENTS_WINDOW_DAYS = 7;
 export const UPCOMING_EVENTS_WINDOW_DAYS = 14;
 
@@ -106,30 +111,30 @@ export interface OverdueItem {
   source: string;
 }
 
-function startOfDayLocal(date: Date): Date {
-  return new Date(date.getFullYear(), date.getMonth(), date.getDate(), 0, 0, 0, 0);
+/** Inclusive Bogotá day window `[today 00:00, today+days 23:59:59.999]`. */
+function bogotaWindow(now: Date, days: number): { start: Date; end: Date } {
+  const today = todayInBogota(now);
+  const start = bogotaDayStart(today);
+  const endExclusive = bogotaDayStart(addDaysYmd(today, days + 1));
+  if (start === null || endExclusive === null) {
+    return { start: now, end: now };
+  }
+  return { start: new Date(start), end: new Date(endExclusive - 1) };
 }
 
-function endOfWindowLocal(start: Date, days: number): Date {
-  const end = new Date(start);
-  end.setDate(start.getDate() + days);
-  end.setHours(23, 59, 59, 999);
-  return end;
+function startOfBogotaDay(now: Date): Date {
+  const start = bogotaDayStart(todayInBogota(now));
+  return start === null ? now : new Date(start);
 }
 
-/** Parse `YYYY-MM-DD` as local midnight, otherwise RFC3339/ISO instant. Null when invalid. */
+/** Parse `YYYY-MM-DD` as Bogotá midnight, otherwise RFC3339/ISO instant. Null when invalid. */
 function parseDueDate(raw: string | null | undefined): Date | null {
   if (!raw) return null;
   const trimmed = raw.trim();
   if (!trimmed) return null;
-  const dayMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
-  if (dayMatch) {
-    const y = Number(dayMatch[1]);
-    const m = Number(dayMatch[2]);
-    const d = Number(dayMatch[3]);
-    if (!Number.isFinite(y) || m < 1 || m > 12 || d < 1 || d > 31) return null;
-    const parsed = new Date(y, m - 1, d, 0, 0, 0, 0);
-    return Number.isNaN(parsed.getTime()) ? null : parsed;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    const start = bogotaDayStart(trimmed);
+    return start === null ? null : new Date(start);
   }
   const parsed = new Date(trimmed);
   return Number.isNaN(parsed.getTime()) ? null : parsed;
@@ -141,15 +146,14 @@ function upcomingRank(kind: UpcomingPaymentItem["kind"] | OverdueItem["kind"]): 
 }
 
 /**
- * Próximos pagos 7d `[hoy00:00, hoy+7 23:59]` local `es-CO`: `payment_due`
- * events, orden asc.
+ * Próximos pagos 7d `[hoy00:00, hoy+7 23:59]` en America/Bogota:
+ * `payment_due` events, orden asc.
  */
 export function toUpcomingPayments(
   events: UpcomingEventLike[] | null | undefined,
   now: Date = new Date(),
 ): UpcomingPaymentItem[] {
-  const start = startOfDayLocal(now);
-  const end = endOfWindowLocal(start, UPCOMING_PAYMENTS_WINDOW_DAYS);
+  const { start, end } = bogotaWindow(now, UPCOMING_PAYMENTS_WINDOW_DAYS);
   const out: Array<UpcomingPaymentItem & { dueTime: number }> = [];
 
   for (const event of events ?? []) {
@@ -181,7 +185,7 @@ export function toOverdueItems(
   events: UpcomingEventLike[] | null | undefined,
   now: Date = new Date(),
 ): OverdueItem[] {
-  const start = startOfDayLocal(now);
+  const start = startOfBogotaDay(now);
   const out: Array<OverdueItem & { dueTime: number }> = [];
 
   for (const task of tasks ?? []) {
@@ -292,8 +296,7 @@ export function toUpcomingEvents(
   now: Date = new Date(),
   windowDays = UPCOMING_EVENTS_WINDOW_DAYS,
 ): UpcomingEventItem[] {
-  const start = startOfDayLocal(now);
-  const end = endOfWindowLocal(start, windowDays);
+  const { start, end } = bogotaWindow(now, windowDays);
   const out: Array<UpcomingEventItem & { dueTime: number }> = [];
   for (const event of events ?? []) {
     const at = parseDueDate(event.starts_at);

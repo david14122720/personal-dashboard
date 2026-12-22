@@ -154,6 +154,59 @@ describe("normalizeManualAmount (formatos COP/US)", () => {
   });
 });
 
+// -- E7: Bogotá calendar boundaries independent of host timezone --
+describe("Bogotá calendar boundaries", () => {
+  const lateBogota = new Date("2026-10-01T02:30:00Z"); // 2026-09-30 21:30 Bogotá
+
+  it("derives period ranges from the Bogotá calendar day", () => {
+    expect(toPeriodRange({ kind: "month" }, lateBogota)).toEqual({
+      from: "2026-09-01",
+      to: "2026-09-30",
+    });
+    expect(toPeriodRange({ kind: "week" }, lateBogota)).toEqual({
+      from: "2026-09-24",
+      to: "2026-09-30",
+    });
+    expect(toPeriodRange({ kind: "quarter" }, lateBogota)).toEqual({
+      from: "2026-07-01",
+      to: "2026-09-30",
+    });
+    expect(toPeriodRange({ kind: "year" }, lateBogota)).toEqual({
+      from: "2026-01-01",
+      to: "2026-12-31",
+    });
+  });
+
+  it("derives currentPeriodRange and trend buckets from the Bogotá calendar day", () => {
+    expect(currentPeriodRange("day", lateBogota)).toEqual({
+      from: "2026-09-30",
+      to: "2026-09-30",
+    });
+    expect(currentPeriodRange("week", lateBogota)).toEqual({
+      from: "2026-09-28",
+      to: "2026-10-04",
+    });
+    expect(currentPeriodRange("month", lateBogota)).toEqual({
+      from: "2026-09-01",
+      to: "2026-09-30",
+    });
+    expect(currentPeriodRange("year", lateBogota)).toEqual({
+      from: "2026-01-01",
+      to: "2026-12-31",
+    });
+    expect(trendBuckets("day", lateBogota).at(-1)).toMatchObject({
+      key: "2026-09-30",
+      from: "2026-09-30",
+      to: "2026-09-30",
+    });
+    expect(trendBuckets("month", lateBogota).at(-1)).toMatchObject({
+      key: "2026-09",
+      from: "2026-09-01",
+      to: "2026-09-30",
+    });
+  });
+});
+
 // -- todayInBogota: exact UTC midnight boundary (probe f7 fold) --
 describe("todayInBogota (borde UTC medianoche)", () => {
   it("permanece en la fecha local de Bogotá alrededor de la medianoche UTC", () => {
@@ -536,16 +589,21 @@ describe("currentPeriodRange", () => {
   });
 
   it("no desplaza el día por UTC (semana que cruza de mes y febrero bisiesto)", () => {
-    const firstOfMarch = new Date(2026, 2, 2, 0, 30, 0); // lunes 2 de marzo de 2026
+    const firstOfMarch = new Date("2026-03-02T05:30:00Z"); // lunes 2 de marzo, 00:30 Bogotá
     expect(currentPeriodRange("week", firstOfMarch)).toEqual({
       from: "2026-03-02",
       to: "2026-03-08",
     });
-    expect(currentPeriodRange("month", new Date(2024, 1, 15, 23, 59, 0))).toEqual({
+    // A las 21:00 del domingo 1 en Bogotá UTC ya es lunes 2: manda Bogotá.
+    expect(currentPeriodRange("week", new Date("2026-03-02T02:00:00Z"))).toEqual({
+      from: "2026-02-23",
+      to: "2026-03-01",
+    });
+    expect(currentPeriodRange("month", new Date("2024-02-16T04:59:00Z"))).toEqual({
       from: "2024-02-01",
       to: "2024-02-29",
     });
-    expect(currentPeriodRange("week", new Date(2026, 0, 2, 12, 0, 0))).toEqual({
+    expect(currentPeriodRange("week", new Date("2026-01-02T17:00:00Z"))).toEqual({
       from: "2025-12-29",
       to: "2026-01-04",
     });

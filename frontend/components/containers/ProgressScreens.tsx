@@ -19,7 +19,7 @@ import { aggregateEvolution, habitStats } from "@/lib/productivity/habitStats";
 import { scoreByArea, type AreaKey } from "@/lib/productivity/scoreByArea";
 import { formatMoney, toNumber } from "@/lib/api/money";
 import { toFinanceScore, toUpcomingEvents } from "@/lib/dashboard/transforms";
-import { todayYmdLocal } from "@/lib/productivity/productivity";
+import { addDaysYmd } from "@/lib/time/bogota";
 
 /**
  * S4 progreso: combinado FE-only, ventana fija 30 días. Patrimonio = número de
@@ -40,15 +40,14 @@ import { todayYmdLocal } from "@/lib/productivity/productivity";
  */
 
 function range30(now: Date): { from: string; to: string } {
-  return { from: todayYmdLocal(new Date(now.getTime() - 29 * 86_400_000)), to: todayYmdLocal(now) };
+  const to = todayInBogota(now);
+  return { from: addDaysYmd(to, -29), to };
 }
 
 /** Ventana propia de la agenda: los `starts_at` de los próximos 14 días (`toUpcomingEvents`). */
 function upcomingWindow(now: Date): { from: string; to: string } {
-  return {
-    from: todayYmdLocal(now),
-    to: todayYmdLocal(new Date(now.getFullYear(), now.getMonth(), now.getDate() + 14)),
-  };
+  const from = todayInBogota(now);
+  return { from, to: addDaysYmd(from, 14) };
 }
 
 /** loading → error → empty → contenido, retry revalida solo sus keys. */

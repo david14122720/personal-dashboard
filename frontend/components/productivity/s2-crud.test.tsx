@@ -124,6 +124,7 @@ const server = setupServer(
 beforeAll(() => server.listen());
 afterEach(() => {
   server.resetHandlers();
+  vi.useRealTimers();
   seenPosts.length = 0;
   seenPatches.length = 0;
   seenDeletes.length = 0;
@@ -248,8 +249,9 @@ describe("S2 vistas de tareas por fecha (Hoy / Vencidas)", () => {
     expect(onView).toHaveBeenCalledWith("overdue");
   });
 
-  it("todayYmdLocal respeta el calendario local", () => {
-    expect(todayYmdLocal(new Date(2026, 8, 9, 12, 0, 0))).toBe("2026-09-09");
+  it("todayYmdLocal usa el día calendario de Bogotá", () => {
+    expect(todayYmdLocal(new Date("2026-09-15T02:00:00Z"))).toBe("2026-09-14");
+    expect(todayYmdLocal(new Date("2026-09-15T05:00:00Z"))).toBe("2026-09-15");
   });
 });
 
@@ -352,6 +354,37 @@ describe("S2 metas: crear con categoría por selector y progreso visible", () =>
         expect.stringContaining("/notes"),
       ]),
     );
+  });
+
+  it("envía un start_date explícito de Bogotá al crear una meta por API", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-09-15T02:00:00Z")); // 2026-09-14 21:00 en Bogotá
+    await createGoal({ name: "Meta API", area: "trabajo" });
+    expect(seenPosts[0].url).toContain("/goals");
+    expect(seenPosts[0].body).toMatchObject({
+      name: "Meta API",
+      area: "trabajo",
+      start_date: "2026-09-14",
+    });
+  });
+
+  it("el formulario de meta envía el start_date por defecto de Bogotá", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-09-15T02:00:00Z")); // 2026-09-14 21:00 en Bogotá
+    renderWithSWR(<GoalForm />);
+    const form = await screen.findByRole("form", { name: "Nueva meta" });
+    fireEvent.change(within(form).getByLabelText("Nombre"), {
+      target: { value: "Meta formulario" },
+    });
+    fireEvent.change(within(form).getByLabelText("Categoría"), { target: { value: "salud" } });
+    fireEvent.click(within(form).getByRole("button", { name: "Crear" }));
+    expect(await within(form).findByText("Guardado.")).toBeInTheDocument();
+    expect(seenPosts[0].url).toContain("/goals");
+    expect(seenPosts[0].body).toMatchObject({
+      name: "Meta formulario",
+      area: "salud",
+      start_date: "2026-09-14",
+    });
   });
 });
 

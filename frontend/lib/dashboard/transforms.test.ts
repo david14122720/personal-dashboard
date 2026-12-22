@@ -28,11 +28,18 @@ describe("dashboard transforms", () => {
     expect(ledDotClass(null)).toBe("bg-instrument/30");
   });
 
-  it("formats date helpers as local calendar strings", () => {
-    const now = new Date(2026, 8, 7); // September 7, 2026 (local)
+  it("formats date helpers as Bogotá calendar strings", () => {
+    const now = new Date("2026-09-07T15:00:00Z");
     expect(currentMonthKey(now)).toBe("2026-09");
     expect(monthsAgoStart(now, 11)).toBe("2025-10-01");
     expect(toISODate(now)).toBe("2026-09-07");
+  });
+
+  it("rolls the day/month in Bogotá, not in UTC", () => {
+    const lateBogota = new Date("2026-10-01T02:30:00Z"); // 2026-09-30 21:30 Bogotá
+    expect(toISODate(lateBogota)).toBe("2026-09-30");
+    expect(currentMonthKey(lateBogota)).toBe("2026-09");
+    expect(monthsAgoStart(lateBogota, 11)).toBe("2025-10-01");
   });
 });
 
@@ -85,6 +92,20 @@ describe("upcoming payments 7d (events only)", () => {
   it("excludes dateless events", () => {
     const events = [{ id: "nodate", title: "Sin fecha", kind: "payment_due", starts_at: null }];
     expect(toUpcomingPayments(events, now)).toEqual([]);
+  });
+
+  it("keeps a same-day Bogotá payment in upcoming and out of overdue after UTC rollover", () => {
+    const lateBogota = new Date("2026-10-01T02:30:00Z"); // 2026-09-30 21:30 Bogotá
+    const event = {
+      id: "same-bogota-day",
+      title: "Hoy",
+      kind: "payment_due",
+      starts_at: "2026-09-30T23:00:00Z",
+    };
+    expect(toOverdueItems([], [event], lateBogota)).toEqual([]);
+    expect(toUpcomingPayments([event], lateBogota).map((item) => item.id)).toEqual([
+      "same-bogota-day",
+    ]);
   });
 
   it("ignores non-payment_due events and invalid dates", () => {

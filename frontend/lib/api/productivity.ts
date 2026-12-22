@@ -14,6 +14,7 @@
 import useSWR, { type SWRConfiguration } from "swr";
 import { apiDelete, apiFetch, apiGet, apiPost, toApiError } from "@/lib/api/client";
 import { GOALS_KEY, HABITS_TODAY_KEY, eventsKey } from "@/lib/api/keys";
+import { todayInBogota } from "@/lib/time/bogota";
 
 /** Canonical keys shared with `lib/api/dashboard.ts` (one cache entry per read). */
 export { GOALS_KEY, HABITS_TODAY_KEY, eventsKey };
@@ -34,6 +35,7 @@ export interface GoalWire {
   name: string;
   description: string | null;
   area: string;
+  start_date?: string;
   due_date: string | null;
   progress: number;
   status: string;
@@ -325,6 +327,7 @@ export interface CreateGoalInput {
   name: string;
   description?: string | null;
   area: string;
+  start_date?: string;
   due_date?: string | null;
   status?: string;
   color?: string | null;
@@ -332,9 +335,11 @@ export interface CreateGoalInput {
 
 export type UpdateGoalInput = Partial<CreateGoalInput>;
 
-/** Create a goal (`POST /goals`). `area` picks the category by name. */
+/** Create a goal (`POST /goals`). `area` picks the category by name; an
+ * omitted `start_date` defaults to the Bogotá business day. */
 export function createGoal(input: CreateGoalInput): Promise<GoalWire> {
-  return apiPost<GoalWire>("/goals", stripEmptyStrings({ ...input }));
+  const startDate = input.start_date?.trim() || todayInBogota();
+  return apiPost<GoalWire>("/goals", stripEmptyStrings({ ...input, start_date: startDate }));
 }
 
 /** Patch a goal (`PATCH /goals/{id}`). Never sends trigger-owned `progress`. */

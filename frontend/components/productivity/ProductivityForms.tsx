@@ -22,6 +22,7 @@ import {
   GOAL_AREA_OPTIONS,
   TASK_PRIORITY_OPTIONS,
 } from "@/lib/productivity/productivity";
+import { todayInBogota } from "@/lib/time/bogota";
 
 /**
  * S2 manual capture in Spanish, no visible UUIDs. Mirrors the S1
@@ -266,6 +267,7 @@ export function GoalForm({
       const payload = {
         name: name.trim(),
         area,
+        ...(editing ? {} : { start_date: todayInBogota() }),
         ...(dueDate ? { due_date: dueDate } : {}),
         ...(description.trim() ? { description: description.trim() } : {}),
       };

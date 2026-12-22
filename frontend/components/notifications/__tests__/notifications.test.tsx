@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { MUTED_KEY, useNotifications } from "../useNotifications";
 import NotificationBell from "../NotificationBell";
 import NotificationList from "../NotificationList";
+import { addDaysYmd, todayInBogota } from "@/lib/time/bogota";
 
 process.env.NEXT_PUBLIC_API_URL = "http://test.local/api";
 
@@ -20,10 +21,7 @@ vi.mock("@/lib/api/dashboard", async (importOriginal) => {
   return { ...mod, useTasks: () => q(tasks ?? []), useEvents: (_from?: string | null, _to?: string | null, v?: boolean) => { eventsVisibleArg = v; return q(events ?? []); },
     usePreferences: () => q({ preferences: { currency_code: "COP", locale: "es-CO", dashboard_layout: layout } }) };
 });
-const day = (off: number) => {
-  const d = new Date(); d.setDate(d.getDate() + off);
-  return `${d.getFullYear()}-${`${d.getMonth() + 1}`.padStart(2, "0")}-${`${d.getDate()}`.padStart(2, "0")}`;
-};
+const day = (off: number) => addDaysYmd(todayInBogota(), off);
 function Probe() {
   const n = useNotifications();
   return (<div><output data-testid="p8-count">{`${n.count}|${n.overdue.length}|${n.upcoming.length}`}</output>

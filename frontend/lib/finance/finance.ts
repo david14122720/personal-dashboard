@@ -9,7 +9,18 @@
  */
 
 import { toNumber } from "@/lib/api/money";
-import { BOGOTA_TZ } from "@/lib/time/bogota";
+import {
+  addDaysYmd,
+  addMonthsYmd,
+  dowYmd,
+  endOfMonthYmd,
+  formatYmd,
+  isValidYmd,
+  parseYmd,
+  startOfMonthYmd,
+  startOfWeekYmd,
+  todayInBogota,
+} from "@/lib/time/bogota";
 import type {
   CategoryWire,
   MovementDirection,
@@ -122,70 +133,37 @@ function pad2(n: number): string {
   return `${n}`.padStart(2, "0");
 }
 
-function toISODateLocal(d: Date): string {
-  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
-}
-
-function isValidDayStr(s: string): boolean {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
-  const [y, m, d] = s.split("-").map(Number);
-  if (m < 1 || m > 12 || d < 1 || d > 31) return false;
-  const dt = new Date(y, m - 1, d);
-  return dt.getFullYear() === y && dt.getMonth() === m - 1 && dt.getDate() === d;
-}
-
 /** Periodo selector → rango from/to YYYY-MM-DD. custom valida from<=to y formato. */
 export function toPeriodRange(sel: PeriodSel, now: Date = new Date()): { from: string; to: string } {
-  const today = toISODateLocal(now);
+  const today = todayInBogota(now);
+  const parts = parseYmd(today);
+  if (!parts) throw new Error(`Invalid Bogotá day: ${today}`);
   switch (sel.kind) {
-    case "week": {
-      const end = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-      const start = new Date(end);
-      start.setDate(end.getDate() - 6);
-      return { from: toISODateLocal(start), to: toISODateLocal(end) };
-    }
-    case "month": {
-      const y = now.getFullYear();
-      const m = now.getMonth();
-      const last = new Date(y, m + 1, 0).getDate();
-      return { from: `${y}-${pad2(m + 1)}-01`, to: `${y}-${pad2(m + 1)}-${pad2(last)}` };
-    }
+    case "week":
+      return { from: addDaysYmd(today, -6), to: today };
+    case "month":
+      return { from: startOfMonthYmd(today), to: endOfMonthYmd(today) };
     case "quarter": {
-      const y = now.getFullYear();
-      const qStart = Math.floor(now.getMonth() / 3) * 3;
-      const last = new Date(y, qStart + 3, 0).getDate();
-      const endMonth = qStart + 2;
+      const qStart = Math.floor((parts.month - 1) / 3) * 3 + 1;
+      const qEnd = qStart + 2;
       return {
-        from: `${y}-${pad2(qStart + 1)}-01`,
-        to: `${y}-${pad2(endMonth + 1)}-${pad2(last)}`,
+        from: formatYmd(parts.year, qStart, 1),
+        to: endOfMonthYmd(formatYmd(parts.year, qEnd, 1)),
       };
     }
-    case "year": {
-      const y = now.getFullYear();
-      return { from: `${y}-01-01`, to: `${y}-12-31` };
-    }
+    case "year":
+      return { from: formatYmd(parts.year, 1, 1), to: formatYmd(parts.year, 12, 31) };
     case "custom": {
       const from = (sel.from ?? "").trim();
       const to = (sel.to ?? "").trim();
-      if (!isValidDayStr(from) || !isValidDayStr(to) || from > to) {
+      if (!isValidYmd(from) || !isValidYmd(to) || from > to) {
         throw new Error(`Invalid custom range: ${from}..${to}`);
       }
       return { from, to };
     }
     default:
-      void today;
       throw new Error(`Unknown period kind: ${(sel as PeriodSel).kind}`);
   }
-}
-
-/** Shift a `YYYY-MM-DD` by whole UTC days; invalid input passes through. */
-function shiftDay(date: string, days: number): string {
-  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date);
-  if (!match) return date;
-  const shifted = new Date(
-    Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]) + days),
-  );
-  return shifted.toISOString().slice(0, 10);
 }
 
 /**
@@ -202,8 +180,8 @@ export function toEventRange(
   range: { from: string; to: string },
   marginDays = 0,
 ): { from: string; to: string } {
-  const from = marginDays > 0 ? shiftDay(range.from, -marginDays) : range.from;
-  const to = marginDays > 0 ? shiftDay(range.to, marginDays) : range.to;
+  const from = marginDays > 0 ? addDaysYmd(range.from, -marginDays) : range.from;
+  const to = marginDays > 0 ? addDaysYmd(range.to, marginDays) : range.to;
   return { from: `${from}T00:00:00.000Z`, to: `${to}T23:59:59.999Z` };
 }
 
@@ -274,9 +252,9 @@ const movementDateFormatters = memoizeFormatter<Intl.DateTimeFormat>(
  * is never re-derived from a device-zone instant, so `formatMovementDate`
  * cannot shift it. */
 function calendarDate(day: string): Date | null {
-  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(day.trim());
-  if (!match) return null;
-  return new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]), 12));
+  const parts = parseYmd(day.trim());
+  if (!parts) return null;
+  return new Date(Date.UTC(parts.year, parts.month - 1, parts.day, 12));
 }
 
 /** `YYYY-MM-DD` → Spanish date (e.g. `24 de sept de 2026`). The input is a
@@ -419,21 +397,8 @@ export function toAvailableBalance(
   return total;
 }
 
-/** Today in America/Bogota as `YYYY-MM-DD` (`Intl` `en-CA` yields the ISO
- * shape directly). Colombia has no DST, but the zone-aware formatter keeps
- * the boundary exact without a date library. The formatter is fixed (one
- * locale, one zone) so it is built once and reused. */
-let bogotaTodayFormatter: Intl.DateTimeFormat | null = null;
-
-export function todayInBogota(now: Date = new Date()): string {
-  bogotaTodayFormatter ??= new Intl.DateTimeFormat("en-CA", {
-    timeZone: BOGOTA_TZ,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  });
-  return bogotaTodayFormatter.format(now);
-}
+/** Re-exported from the single timezone module (`lib/time/bogota.ts`). */
+export { todayInBogota };
 
 // -- W3: categoría en el tiempo (buckets puros, sin JSX, sin fetch) --
 
@@ -469,89 +434,105 @@ function monthShort(year: number, monthIndex: number): string {
   return SHORT_MONTH_ES.format(new Date(Date.UTC(year, monthIndex, 1))).replace(/\.$/, "");
 }
 
-function dayMonthLabel(d: Date): string {
-  return `${d.getDate()} ${monthShort(d.getFullYear(), d.getMonth())}`;
+function dayMonthLabel(ymd: string): string {
+  const parts = parseYmd(ymd);
+  if (!parts) return ymd;
+  return `${parts.day} ${monthShort(parts.year, parts.month - 1)}`;
 }
 
-function addLocalDays(d: Date, days: number): Date {
-  return new Date(d.getFullYear(), d.getMonth(), d.getDate() + days);
-}
-
-/** First local calendar day of the unit containing `now` (Monday-first week). */
-function trendUnitStart(period: TrendPeriod, now: Date): Date {
-  const day = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+/** First Bogotá calendar day of the unit containing `now` (Monday-first week). */
+function trendUnitStart(period: TrendPeriod, now: Date): string {
+  const today = todayInBogota(now);
   switch (period) {
     case "day":
-      return day;
+      return today;
     case "week":
-      return addLocalDays(day, -((day.getDay() + 6) % 7));
+      return startOfWeekYmd(today);
     case "month":
-      return new Date(day.getFullYear(), day.getMonth(), 1);
-    case "year":
-      return new Date(day.getFullYear(), 0, 1);
+      return startOfMonthYmd(today);
+    case "year": {
+      const parts = parseYmd(today);
+      return parts ? formatYmd(parts.year, 1, 1) : today;
+    }
   }
 }
 
-function shiftUnits(period: TrendPeriod, unitStart: Date, steps: number): Date {
+function shiftUnits(period: TrendPeriod, unitStart: string, steps: number): string {
   switch (period) {
     case "day":
-      return addLocalDays(unitStart, -steps);
+      return addDaysYmd(unitStart, -steps);
     case "week":
-      return addLocalDays(unitStart, -steps * 7);
+      return addDaysYmd(unitStart, -steps * 7);
     case "month":
-      return new Date(unitStart.getFullYear(), unitStart.getMonth() - steps, 1);
-    case "year":
-      return new Date(unitStart.getFullYear() - steps, 0, 1);
+      return addMonthsYmd(unitStart, -steps);
+    case "year": {
+      const parts = parseYmd(unitStart);
+      return parts ? formatYmd(parts.year - steps, 1, 1) : unitStart;
+    }
   }
 }
 
 /** ISO week key `YYYY-Www` for the Monday `unitStart` (week of its Thursday). */
-function isoWeekKey(unitStart: Date): string {
-  const thursday = addLocalDays(unitStart, 3);
-  const isoYear = thursday.getFullYear();
-  const jan4 = new Date(isoYear, 0, 4);
-  const firstMonday = addLocalDays(jan4, -((jan4.getDay() + 6) % 7));
-  const week = 1 + Math.round((thursday.getTime() - firstMonday.getTime()) / (7 * 24 * 60 * 60 * 1000));
+function isoWeekKey(unitStart: string): string {
+  const thursday = addDaysYmd(unitStart, 3);
+  const thursdayParts = parseYmd(thursday);
+  const isoYear = thursdayParts?.year ?? Number(unitStart.slice(0, 4));
+  const jan4 = formatYmd(isoYear, 1, 4);
+  const jan4Dow = dowYmd(jan4) ?? 0;
+  const firstMonday = addDaysYmd(jan4, -((jan4Dow + 6) % 7));
+  const dayNumber = (ymd: string): number => {
+    const parts = parseYmd(ymd);
+    return parts
+      ? Math.floor(Date.UTC(parts.year, parts.month - 1, parts.day) / 86_400_000)
+      : 0;
+  };
+  const week = 1 + Math.round((dayNumber(thursday) - dayNumber(firstMonday)) / 7);
   return `${isoYear}-W${pad2(week)}`;
 }
 
 function trendWindow(
   period: TrendPeriod,
-  unitStart: Date,
+  unitStart: string,
 ): { key: string; label: string; from: string; to: string } {
   switch (period) {
-    case "day": {
-      const day = toISODateLocal(unitStart);
-      return { key: day, label: dayMonthLabel(unitStart), from: day, to: day };
-    }
+    case "day":
+      return {
+        key: unitStart,
+        label: dayMonthLabel(unitStart),
+        from: unitStart,
+        to: unitStart,
+      };
     case "week":
       return {
         key: isoWeekKey(unitStart),
         label: `sem ${dayMonthLabel(unitStart)}`,
-        from: toISODateLocal(unitStart),
-        to: toISODateLocal(addLocalDays(unitStart, 6)),
+        from: unitStart,
+        to: addDaysYmd(unitStart, 6),
       };
     case "month": {
-      const year = unitStart.getFullYear();
-      const month = unitStart.getMonth();
+      const parts = parseYmd(unitStart);
+      const year = parts?.year ?? Number(unitStart.slice(0, 4));
+      const month = parts?.month ?? 1;
       return {
-        key: `${year}-${pad2(month + 1)}`,
-        label: `${monthShort(year, month)} ${String(year).slice(-2)}`,
-        from: `${year}-${pad2(month + 1)}-01`,
-        to: toISODateLocal(new Date(year, month + 1, 0)),
+        key: `${year}-${pad2(month)}`,
+        label: `${monthShort(year, month - 1)} ${String(year).slice(-2)}`,
+        from: formatYmd(year, month, 1),
+        to: endOfMonthYmd(unitStart),
       };
     }
     case "year": {
-      const year = unitStart.getFullYear();
+      const parts = parseYmd(unitStart);
+      const year = parts?.year ?? Number(unitStart.slice(0, 4));
       return { key: `${year}`, label: `${year}`, from: `${year}-01-01`, to: `${year}-12-31` };
     }
   }
 }
 
 /** N consecutive trend windows for `period`, oldest → newest; the last one is
- * the unit in progress at `now`. Boundaries are local `YYYY-MM-DD` strings, so
- * plain string comparison against `occurred_on` is exact (never `new
- * Date(wire)`: that parses as UTC midnight and shifts the day). */
+ * the unit in progress at `now` in America/Bogota. Boundaries are Bogotá
+ * `YYYY-MM-DD` strings, so plain string comparison against `occurred_on` is
+ * exact (never `new Date(wire)`: that parses as UTC midnight and shifts the
+ * day). */
 export function trendBuckets(
   period: TrendPeriod,
   now: Date = new Date(),
@@ -568,9 +549,9 @@ export function trendBuckets(
 
 /** Ventana que cubre exactamente los buckets que `trendBuckets(period, now,
  * buckets)` dibuja: desde el `from` del primer bucket hasta el `to` del último.
- * Pura, sin fetch, sin JSX; reutiliza `trendBuckets` (y con él los helpers
- * locales de fecha del archivo), así que las cotas son strings `YYYY-MM-DD`
- * locales y nunca se parsea una fecha del wire (`new Date(wire)`). */
+ * Pura, sin fetch, sin JSX; reutiliza `trendBuckets` (y con él los helpers de
+ * fecha Bogotá), así que las cotas son strings `YYYY-MM-DD` y nunca se parsea
+ * una fecha del wire (`new Date(wire)`). */
 export function trendRange(
   period: TrendPeriod,
   now: Date = new Date(),
@@ -722,24 +703,18 @@ export function currentPeriodRange(
   period: TrendPeriod,
   now: Date = new Date(),
 ): { from: string; to: string } {
-  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const today = todayInBogota(now);
   switch (period) {
     case "day":
-      return { from: toISODateLocal(today), to: toISODateLocal(today) };
+      return { from: today, to: today };
     case "week": {
-      const from = addLocalDays(today, -((today.getDay() + 6) % 7));
-      return { from: toISODateLocal(from), to: toISODateLocal(addLocalDays(from, 6)) };
+      const from = startOfWeekYmd(today);
+      return { from, to: addDaysYmd(from, 6) };
     }
-    case "month": {
-      const year = today.getFullYear();
-      const month = today.getMonth();
-      return {
-        from: `${year}-${pad2(month + 1)}-01`,
-        to: toISODateLocal(new Date(year, month + 1, 0)),
-      };
-    }
+    case "month":
+      return { from: startOfMonthYmd(today), to: endOfMonthYmd(today) };
     case "year": {
-      const year = today.getFullYear();
+      const year = parseYmd(today)?.year ?? Number(today.slice(0, 4));
       return { from: `${year}-01-01`, to: `${year}-12-31` };
     }
   }

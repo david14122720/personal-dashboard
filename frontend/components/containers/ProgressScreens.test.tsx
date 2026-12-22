@@ -155,6 +155,36 @@ describe("ProgressScreens JD-1 fixes", () => {
     }
   });
 
+  it("deriva las ventanas de 30 días y 14 días del día calendario Bogotá", async () => {
+    const habitUrls: string[] = [];
+    const eventUrls: string[] = [];
+    server.use(
+      http.get("http://test.local/api/habits/logs", ({ request }) => {
+        habitUrls.push(decodeURIComponent(request.url));
+        return HttpResponse.json([]);
+      }),
+      http.get("http://test.local/api/events", ({ request }) => {
+        eventUrls.push(decodeURIComponent(request.url));
+        return HttpResponse.json([]);
+      }),
+    );
+    render(
+      <SWRConfig value={{ provider: () => new Map(), dedupingInterval: 0 }}>
+        <ProgressScreens now={new Date("2026-10-01T02:30:00Z")} />
+      </SWRConfig>,
+    );
+    await waitFor(() => {
+      expect(habitUrls.some((url) => url.includes("from=2026-09-01&to=2026-09-30"))).toBe(true);
+      expect(
+        eventUrls.some(
+          (url) =>
+            url.includes("from=2026-09-30T00:00:00.000Z") &&
+            url.includes("to=2026-10-14T23:59:59.999Z"),
+        ),
+      ).toBe(true);
+    });
+  });
+
   it("C-02: lee los próximos 14 días en su propia ventana y los muestra", async () => {
     server.use(
       http.get("http://test.local/api/events", ({ request }) => {

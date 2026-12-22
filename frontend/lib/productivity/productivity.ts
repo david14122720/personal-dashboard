@@ -3,6 +3,8 @@
  * screens — containers own SWR reads, UI components receive these views.
  */
 
+import { BOGOTA_TZ, bogotaDayBounds, todayInBogota } from "@/lib/time/bogota";
+
 export type HeatCell = "done" | "missed" | "pending" | "empty";
 
 /**
@@ -113,11 +115,9 @@ export type TaskDateView = "all" | "today" | "upcoming" | "overdue" | "done";
 
 export const TASK_DATE_VIEWS: TaskDateView[] = ["all", "today", "upcoming", "overdue", "done"];
 
-/** Local `YYYY-MM-DD` for day comparisons (same wall-clock rule as `toISODate`). */
+/** Bogotá calendar day `YYYY-MM-DD` for day comparisons (name kept for callers). */
 export function todayYmdLocal(now: Date = new Date()): string {
-  const month = `${now.getMonth() + 1}`.padStart(2, "0");
-  const day = `${now.getDate()}`.padStart(2, "0");
-  return `${now.getFullYear()}-${month}-${day}`;
+  return todayInBogota(now);
 }
 
 export interface TaskDateViewInput {
@@ -189,10 +189,9 @@ export function eventTimeView(event: EventTimeViewInput, nowMs: number): Exclude
 /* -- W4: monthly calendar (42-cell Monday-first grid, tasks + events per day) -- */
 
 const MONTH_KEY_RE = /^(\d{4})-(\d{2})$/;
-const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const DAY_MS = 86_400_000;
 
-/** One cell of the month grid: local `YYYY-MM-DD`, month membership and today. */
+/** One cell of the month grid: Bogotá `YYYY-MM-DD`, month membership and today. */
 export interface CalendarDayCell {
   date: string;
   inMonth: boolean;
@@ -206,18 +205,6 @@ function yearMonth(monthKey: string): { year: number; month: number } | null {
   const month = Number(match[2]);
   if (month < 1 || month > 12) return null;
   return { year, month };
-}
-
-/** Local-day unix bounds `[start, end)` for a `YYYY-MM-DD`, or null when invalid. */
-function localDayBounds(date: string): { start: number; end: number } | null {
-  const match = DATE_RE.exec(date);
-  if (!match) return null;
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  const start = new Date(year, month - 1, day).getTime();
-  if (Number.isNaN(start)) return null;
-  return { start, end: new Date(year, month - 1, day + 1).getTime() };
 }
 
 function ymdFromMs(ms: number): string {
@@ -260,15 +247,15 @@ export function shiftMonth(monthKey: string, delta: number): string {
 }
 
 /**
- * True when an event occupies any instant of the local `date`. Missing or
- * inverted ends collapse to a point at `starts_at`; invalid starts never
- * match.
+ * True when an event occupies any instant of the Bogotá calendar `date`.
+ * Missing or inverted ends collapse to a point at `starts_at`; invalid starts
+ * never match.
  */
 export function eventOverlapsDate(
   event: { starts_at: string; ends_at: string | null },
   date: string,
 ): boolean {
-  const bounds = localDayBounds(date);
+  const bounds = bogotaDayBounds(date);
   if (!bounds) return false;
   const start = Date.parse(event.starts_at);
   if (Number.isNaN(start)) return false;
@@ -294,9 +281,13 @@ export function dayEntries<
   };
 }
 
-/** Long local date (`15 de octubre`) for calendar labels; invalid input passes through. */
+/** Long Bogotá date (`15 de octubre`) for calendar labels; invalid input passes through. */
 export function calendarDateLabel(date: string, locale: string = "es-CO"): string {
-  const bounds = localDayBounds(date);
+  const bounds = bogotaDayBounds(date);
   if (!bounds) return date;
-  return new Intl.DateTimeFormat(locale, { day: "numeric", month: "long" }).format(new Date(bounds.start));
+  return new Intl.DateTimeFormat(locale, {
+    day: "numeric",
+    month: "long",
+    timeZone: BOGOTA_TZ,
+  }).format(new Date(bounds.start));
 }

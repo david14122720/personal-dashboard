@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   calendarDateLabel,
   dayEntries,
+  eventOverlapsDate,
   eventWhenLabel,
   goalProgressFraction,
   groupTasksByStatus,
@@ -10,6 +11,7 @@ import {
   monthGridRange,
   noteExcerpt,
   shiftMonth,
+  todayYmdLocal,
 } from "@/lib/productivity/productivity";
 
 describe("productivity transforms", () => {
@@ -110,9 +112,9 @@ describe("productivity calendar helpers (W4)", () => {
   });
 
   it("buckets tasks by due_date and events by day overlap", () => {
-    // Local-time constructors so the expectations hold in any test timezone.
+    // Bogotá wall-clock instants (UTC-05:00) so the expectations hold in any test timezone.
     const at = (month: number, day: number, hour = 12, minute = 0) =>
-      new Date(2026, month - 1, day, hour, minute).toISOString();
+      new Date(Date.UTC(2026, month - 1, day, hour + 5, minute)).toISOString();
     const tasks = [
       { id: "t1", due_date: "2026-10-06" },
       { id: "t2", due_date: "2026-10-07" },
@@ -138,5 +140,19 @@ describe("productivity calendar helpers (W4)", () => {
     expect(calendarDateLabel("2026-10-15")).toContain("octubre");
     expect(calendarDateLabel("2026-10-15")).toContain("15");
     expect(calendarDateLabel("bogus")).toBe("bogus");
+  });
+
+  it("derives today and day overlaps from Bogotá calendar boundaries", () => {
+    const lateBogota = new Date("2026-10-01T02:30:00Z"); // 2026-09-30 21:30 Bogotá
+    expect(todayYmdLocal(lateBogota)).toBe("2026-09-30");
+    expect(
+      eventOverlapsDate({ starts_at: "2026-10-01T04:00:00Z", ends_at: null }, "2026-09-30"),
+    ).toBe(true);
+    expect(
+      eventOverlapsDate({ starts_at: "2026-10-01T04:00:00Z", ends_at: null }, "2026-10-01"),
+    ).toBe(false);
+    expect(
+      eventOverlapsDate({ starts_at: "2026-10-01T05:00:00Z", ends_at: null }, "2026-10-01"),
+    ).toBe(true);
   });
 });
