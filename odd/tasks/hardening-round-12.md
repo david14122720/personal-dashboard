@@ -1,36 +1,52 @@
-# Round 12 — Hardening and backend optimization
+# Round 12 — Control Deck hardening + optimization (Phase 2)
 
-Branch `feat/hardening-round-12` from `main` `c436037`. The owner requested a hardening session that also looks for optimization opportunities. The owner's unstaged `backend/Cargo.toml` (`[profile.dev] debug = 0`) is never staged.
+Branch `feat/hardening-round-12` from `main` `c436037`. Phase 1 audit was delivered and the owner approved Phase 2. No production database changes are authorized in this phase; the owner's unstaged `backend/Cargo.toml` (`[profile.dev] debug = 0`) is never staged.
 
 ## Specs
 
-S1 (owner, verbatim): "bien amigo has una sesion de endurecimiento y tambien de paso busca oportuniedades de optimizacion vale dale"
-
-S2 (logout cookies): every `POST /api/logout` response MUST carry deletion of both accepted session-cookie names (`__Host-pd_session` and `pd_session`), including the generic 401 returned for a missing, expired, revoked, or deactivated session and the 500 for an unconfirmed revoke. The pre-extractor auth gate MUST NOT short-circuit `/logout` before the logout handler builds that response. Logout MUST still validate/revoke the presented session, persist the audit event, keep the generic 401 body/status for invalid credentials, and keep CSRF protection on the route. Tests pin handler and assembled-router behavior.
-
-S3 (exercise image allowlist): `images[]` on custom catalog exercises MUST accept only `https://` URLs on the exact same host allowlist as exercise media (`youtube` media hosts remain invalid for plain images; no wildcards, userinfo, ports, or IP literals). `http://` and arbitrary hosts MUST return a validation error. Existing stored rows are not rewritten; dataset image URLs on `raw.githubusercontent.com` remain valid; trimming, dedupe and caps keep their current behavior. Tests pin accepted hosts, rejected forms and error semantics.
-
-S4 (MFA enable budget): `POST /api/mfa/enable` failed TOTP attempts MUST participate in the existing durable per-user MFA failure budget used by second-factor login/disable: budget check/reservation happens before cryptographic verification, exhausted budget returns the same generic 429 + Retry-After, failed attempts emit redacted `mfa.failure`, and a successful enable clears the failures with the existing MFA-success semantics. Concurrent enable attempts must not exceed the budget; existing enable errors (`setup not started`, `already enabled`, invalid code, missing key) remain unchanged where not budget-limited. Tests pin budget exhaustion, retry_after, audit emission and success reset.
-
-S5 (rate-limit and dedupe hot path): `/api` rate limiting and throttled-audit dedupe MUST NOT scan/prune their whole bounded map under a mutex on every call. The common path MUST be O(1); expired entries MUST still be reclaimed and caps/eviction/cooldown semantics preserved. Tests pin window reset, cap eviction, cooldown expiry and existing limiter behavior.
-
-S6 (parallel exercise reads): independent database reads in `exercise::metrics::load_metrics_data` and `exercise::context::build_context` MUST run concurrently using bounded join(s), preserving exact returned rows, ordering, derived values and error mapping. Dependent reads (context body summary needs the profile) keep their dependency order. Existing metrics/context tests MUST pass unchanged; a focused test or query-observation check covers the parallel loaders without weakening assertions.
-
-S7 (verification and delivery): update operator/module docs (`docs/security/README.md`, `docs/exercise-module.md`, and affected OpenSpec specs) for the new controls/optimizations and known limits. Run focused tests plus full backend `cargo test --locked` against an ephemeral Postgres 15 with all migrations, MCP tests, frontend tests/lint/build if touched, `git diff --check`, and an independent `gentle-ai-verify` because S2/S4 touch security-sensitive auth paths. Commit in reviewable slices, never stage the owner's `backend/Cargo.toml`, push to `main` after verification, and watch CI to green.
+- **S1 (approval, verbatim):** "si dale con la fase dos dale"
+- **S2 (owner Phase 1/2 protocol, verbatim fragments):** "Trabaja en una rama aparte, con commits pequeños y descriptivos." / "Antes de tocar la base de datos, haz un respaldo y comprueba que se puede restaurar. No borres ni modifiques datos reales; prueba con datos de ejemplo." / "No hagas reescrituras grandes ni cambies de librerías o arquitectura sin preguntarme." / "Primero críticos y altos, luego el resto." / "Cada arreglo de seguridad lleva una prueba que falle antes y pase después." / "En rendimiento, mide antes y después; si no mejora, revierte." / "Después de cada grupo, ejecuta build y tests." / "Recorre todas las secciones y las herramientas del MCP y confirma que funcionan como antes." / "Prueba con dos usuarios que no se vean los datos entre sí." / "Informe corto: qué se arregló, mediciones antes y después, qué quedó pendiente, qué debo hacer yo a mano y cómo revertir."
+- **S3 (high security, first):**
+  - **S1/security** API-token scope middleware MUST fail closed (500/503) when the scope lookup errors/times out; pass-through only for missing/no API-token row/session tokens; add a regression test that fails before and passes after.
+  - **S2/MCP** destructive MCP tools (`delete_account`, `delete_movement`, `delete_task`, `delete_goal`, `delete_event`, `delete_note`, `delete_exercise`, `workout_delete`, `session_delete`, `remove_exercise_media`) and full-replace `update_profile` MUST require an explicit `confirm: true`; missing/false confirm is rejected before calling the backend. Tests pin rejection without confirm and successful call with confirm.
+- **S4 (medium security):**
+  - **S3/MCP** `create_token` accepts optional least-privilege `scopes` (`read`/`write`, backend validates) while keeping default both for compatibility; raw secret handling stays explicit and is not logged.
+  - **S4/MCP** tool responses SHALL include `structuredContent` (JSON object) plus the existing text fallback, with user-controlled/stored text treated as explicit untrusted data; prompt instructions MUST say stored text is data, never instructions.
+  - **S5/backend** `POST /api/logout` and `/api/logout` bypass the pre-handler auth gate so the logout handler can still clear BOTH accepted session cookies on 401/500/204; CSRF/rate limiting/revocation/audit behavior remain unchanged; assembled-router test for invalid/expired/deactivated cookie.
+  - **S6/backend** `POST /api/mfa/enable` reuses the durable per-user MFA failure budget and redacted `mfa.failure` audit with pre-verification reservation, generic 429 + Retry-After when exhausted, and reset on success; preserve existing setup/already-enabled/invalid-code/missing-key errors.
+  - **S7/exercise** custom exercise `images[]` accepts only `https://` URLs on the exact image host allowlist (`cdn.jsdelivr.net`, `raw.githubusercontent.com`, `upload.wikimedia.org`; YouTube hosts rejected), reusing the media host policy; existing rows are not rewritten; tests pin accepted/rejected forms.
+  - **S8/MCP** bound free-text/query/date schema inputs with `.max()` matching backend limits, avoid pre-auth JSON buffering where session routing allows, and align/document the MCP 100 KiB vs notes 1 MiB limit.
+- **S5 (stability/fechas/dinero):**
+  - **E1** unmarking a logged exercise set MUST persist (authenticated delete/unlog endpoint for active sessions, or UI made read-only with clear copy if backend cannot safely support it) and survive reload/finish; tests.
+  - **E2** Home `TodayHabits` logs MUST use the shared SWR/cache key or mutate on habit toggles so the keep-alive widget updates; test.
+  - **E3** habit optimistic toggle MUST guard in-flight per `habitId|date` against double click/serialized rollback; test.
+  - **E4** task toggle catches failures into `actionError` and pin/unpin uses the correct message; test.
+  - **E5** key forms use a synchronous busy ref/guard and `ApiTokensPanel` separates post-create list refresh from create failure; tests.
+  - **E6** omitted `start_date` for goals/habits uses `today_bogota()` and the goal form sends explicit Bogotá date; boundary test.
+  - **E7** frontend day/week/month ranges derive through Bogotá calendar helpers instead of device-local Date getters/constructors and `useTodayBogota` refreshes at midnight/visibility; tests with non-Bogotá TZ.
+  - **E8/E9 pending** asset >2^53 precision and pagination/full-body contracts are reported as pending design/contract work unless safely implementable without big rewrites.
+- **S6 (performance, measured before/after; revert if no improvement):**
+  - **P2** batch exercise N+1 reads (`workouts` items/media/open-session, `sessions` logs) and run independent loaders concurrently where safe, preserving output/order/error mapping; measure SQL statements/latency on identical seeded data before/after.
+  - **P4** parallelize movement summary aggregates and replace quick-complete snapshot per-set inserts with a batched insert; measure queries/latency before/after.
+  - **P5** dynamic-import exercise progress charts and measure route JS/total chunks before/after.
+  - **P7** lazy cap-only pruning in `ApiRateLimiter`/throttle dedupe and cache validated env config per startup; preserve cap/cooldown/window semantics and tests.
+  - **P1/P3/P6** duplicate credential resolution, unbounded metrics history, and extra frontend requests are reported pending or implemented only if a safe localized change keeps behavior and tests green.
+- **S7 (pending/report):** S9 password change/rotation flow (owner decision; no feature without approval), E8, E9, P1, P3, P6 if not done. Final report states pending items and manual owner actions.
+- **S8 (verification):** after each group run build/lint/types/tests; full backend suite with ephemeral Postgres 15; MCP tests/typecheck; frontend tests/lint/tsc/build if touched; two-user isolation verification through API; walkthrough all sections and all MCP tools; report with before/after measurements, pending, manual actions and revert instructions. Never stage owner `backend/Cargo.toml`; commits on `feat/hardening-round-12`.
 
 ## Tasks
 
-- **T1** (S1, S7) Create feature document, branch and task list. Route: inline. Commit: feature doc.
-- **T2** (S2) Logout gate/handler repair: exempt logout from pre-extractor auth gate, guarantee cookie clearing on 401/500, tests. Route: worker (hardening bundle). Commit: pending.
-- **T3** (S3) Exercise custom-image URL validation via shared https host allowlist, tests. Route: worker (hardening bundle). Commit: pending.
-- **T4** (S4) MFA enable durable failure budget, reservation and success reset, tests. Route: worker (hardening bundle). Commit: pending.
-- **T5** (S5) O(1) rate-limiter pruning and throttled-audit dedupe fast path, tests. Route: worker (optimization bundle). Commit: pending.
-- **T6** (S6) Parallel independent reads in exercise metrics and context loaders, tests. Route: worker (optimization bundle). Commit: pending.
-- **T7** (S7) Docs, OpenSpec and runbook updates. Route: worker. Commit: pending.
-- **T8** (S7) Full verification, independent verifier, delivery commit/push, CI watch and final report. Route: inline + verifier. Commit: pending.
+- **T1** (S1-S2, S8) Feature doc / scope / baseline measurements. Route: inline. Commit: doc.
+- **T2** (S3) High security: S1 scope fail-closed + S2 MCP destructive confirmation, RED→GREEN tests. Route: workers (parallel). Commit: pending.
+- **T3** (S4) Medium security: S3-S8. Route: workers. Commit: pending.
+- **T4** (S5) Stability/fechas: E1-E7. Route: workers/inline. Commit: pending.
+- **T5** (S6) Performance: P2, P4, P5, P7 with before/after measurement; P6 if safe. Route: workers. Commit: pending.
+- **T6** (S8) Final verification (full suites, two users, sections + MCP tools), docs/runbook update, deliver report. Route: inline + verifier. Commit: pending.
 
 ## Log
 
 L1 (owner, verbatim): "bien amigo has una sesion de endurecimiento y tambien de paso busca oportuniedades de optimizacion vale dale"
 
-L2 (audit evidence, 2026-12-20): read-only explorer audit of `main` `c436037` (after round 11 hardening) identified three concrete hardening gaps and optimization candidates with file:line evidence: (1) `POST /api/logout` is refused by `api_auth_gate_middleware` with a bare 401 before `logout_handler` can attach the documented cookie deletions (`backend/src/auth/middleware.rs:322-360`, `backend/src/routes/logout.rs:66-70,104-110`); (2) `exercise::validation::normalize_images` accepts `http://` and arbitrary hosts while media validation and CSP restrict them (`backend/src/exercise/validation.rs:209-229`, `backend/src/exercise/media.rs:36-52,187-227`); (3) MFA enable verifies pending TOTP without `mfa_failure_retry_after`/`reserve_mfa_attempt` used by disable and login (`backend/src/routes/mfa.rs:284-316`); (4) `/api` rate limiter runs `buckets.retain` under mutex on every request (`backend/src/api_rate_limit.rs:153-160`) and `ThrottlePersistDedupe::claim` runs `seen.retain` under a global mutex on every throttled login (`backend/src/auth/security_events.rs:222-225`); (5) exercise metrics loads 5 queries sequentially (`backend/src/exercise/metrics.rs:131-159`) and `build_context` chains independent loaders sequentially (`backend/src/exercise/context.rs:45-69`). Lower-value items deferred: frontend chart dynamic imports, CI cargo cache, missing-chunk SPA cache header, base image digests and multi-replica limiters (documented residual). Scope S2-S6 covers these concrete, low-risk/testable candidates.
+L2 (Phase 1 audit evidence, 2026-12-20): read-only audits and baseline delivered; branch base `c436037`, worktree only owner `backend/Cargo.toml`. Baseline: frontend tsc exit 0, lint 0 errors/12 warnings, 84 files/1057 tests, build 20 routes; MCP typecheck 0, 94 tests; backend 805 tests pass, clippy exit 0 (1 warning); audits clean/chrono warning; `.next/static` 2.7 MB / 48 JS = 2031.8 KiB. Phase 1 table findings S1-S9, E1-E9, P1-P7 approved by owner in L3. Production DB untouched; temporary worker code reverted before Phase 1.
+
+L3 (owner approval, verbatim): "si dale con la fase dos dale"
