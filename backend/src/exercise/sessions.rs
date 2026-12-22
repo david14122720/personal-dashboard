@@ -55,8 +55,6 @@ const LOCK_SESSION_SQL: &str = "SELECT id, user_id, workout_id, started_at, ende
 const LOCK_SESSION_BY_WORKOUT_SQL: &str = "SELECT id, user_id, workout_id, started_at, ended_at, duration_seconds, rpe, energy, discomfort, notes, quick_complete FROM workout_sessions WHERE workout_id=$1 AND user_id=$2 FOR UPDATE";
 const EXISTING_SESSION_FOR_WORKOUT_SQL: &str =
     "SELECT id FROM workout_sessions WHERE workout_id=$1 LIMIT 1";
-const OPEN_SESSION_FOR_WORKOUT_SQL: &str =
-    "SELECT id FROM workout_sessions WHERE workout_id=$1 AND user_id=$2 AND ended_at IS NULL LIMIT 1";
 const LOCK_WORKOUT_FOR_START_SQL: &str =
     "SELECT id, status::text AS status, is_template FROM workouts WHERE id=$1 AND user_id=$2 FOR UPDATE";
 const CREATE_SESSION_SQL: &str = "INSERT INTO workout_sessions (user_id, workout_id, started_at, quick_complete) VALUES ($1,$2,now(),FALSE) RETURNING id";
@@ -66,6 +64,7 @@ const RESET_WORKOUT_PLANNED_SQL: &str =
     "UPDATE workouts SET status='planned', updated_at=now() WHERE id=$1 AND user_id=$2 AND status='in_progress'";
 const MARK_WORKOUT_DONE_SQL: &str = "UPDATE workouts SET status='done', completed_at=$3, completed_by=$4::workout_completed_by, updated_at=now() WHERE id=$1 AND user_id=$2";
 const LIST_SESSION_LOGS_SQL: &str = "SELECT id, session_id, workout_item_id, exercise_id, exercise_name, primary_muscles, secondary_muscles, phase::text AS phase, set_number, reps, duration_seconds, weight, notes, created_at, updated_at FROM set_logs WHERE session_id=$1 ORDER BY CASE phase WHEN 'warmup' THEN 0 WHEN 'main' THEN 1 ELSE 2 END, exercise_name ASC, set_number ASC, created_at ASC";
+const LIST_SESSION_LOGS_FOR_SESSIONS_SQL: &str = "SELECT id, session_id, workout_item_id, exercise_id, exercise_name, primary_muscles, secondary_muscles, phase::text AS phase, set_number, reps, duration_seconds, weight, notes, created_at, updated_at FROM set_logs WHERE session_id = ANY($1::uuid[]) ORDER BY session_id ASC, CASE phase WHEN 'warmup' THEN 0 WHEN 'main' THEN 1 ELSE 2 END, exercise_name ASC, set_number ASC, created_at ASC";
 const LOG_ITEM_SQL: &str = "SELECT wi.id, wi.exercise_id, wi.custom_name, wi.phase::text AS phase, c.name, c.name_es, c.primary_muscles, c.secondary_muscles FROM workout_items wi JOIN workouts w ON w.id=wi.workout_id AND w.user_id=$2 LEFT JOIN exercise_catalog c ON c.id=wi.exercise_id WHERE wi.id=$1 AND wi.workout_id=$3";
 const UPSERT_SET_LOG_SQL: &str = "INSERT INTO set_logs (session_id, workout_item_id, exercise_id, exercise_name, primary_muscles, secondary_muscles, phase, set_number, reps, duration_seconds, weight, notes) VALUES ($1,$2,$3,$4,$5,$6,$7::workout_phase,$8,$9,$10,$11,NULL) ON CONFLICT (session_id, workout_item_id, set_number) WHERE workout_item_id IS NOT NULL DO UPDATE SET reps=EXCLUDED.reps, duration_seconds=EXCLUDED.duration_seconds, weight=EXCLUDED.weight, updated_at=now() RETURNING id, session_id, workout_item_id, exercise_id, exercise_name, primary_muscles, secondary_muscles, phase::text AS phase, set_number, reps, duration_seconds, weight, notes, created_at, updated_at";
 const DELETE_SET_LOG_SQL: &str = "DELETE FROM set_logs WHERE session_id=$1 AND workout_item_id=$2 AND set_number=$3";
@@ -135,6 +134,31 @@ async fn fetch_logs(pool: &PgPool, session_id: Uuid) -> Result<Vec<SetLogWire>, 
     Ok(rows.into_iter().map(SetLogWire::from).collect())
 }
 
+/// Batch-load set logs for every session in one query, preserving each
+/// session's phase/exercise/set ordering. Missing sessions simply have no key.
+pub(crate) async fn fetch_logs_for_sessions(
+    pool: &PgPool,
+    session_ids: &[Uuid],
+) -> Result<HashMap<Uuid, Vec<SetLogWire>>, AppError> {
+    if session_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = sqlx::query_as::<_, SetLogRow>(LIST_SESSION_LOGS_FOR_SESSIONS_SQL)
+        .bind(session_ids)
+        .fetch_all(pool)
+        .await
+        .map_err(|_| AppError::Internal)?;
+    let mut grouped: HashMap<Uuid, Vec<SetLogWire>> = HashMap::new();
+    for row in rows {
+        let session_id = row.session_id;
+        grouped
+            .entry(session_id)
+            .or_default()
+            .push(SetLogWire::from(row));
+    }
+    Ok(grouped)
+}
+
 pub fn session_wire_from_row(row: SessionRow, set_logs: Vec<SetLogWire>) -> SessionWire {
     let total_sets = set_logs.len() as i64;
     SessionWire {
@@ -189,19 +213,6 @@ pub async fn lock_session_by_workout_tx(
         .map_err(|_| AppError::Internal)
 }
 
-pub async fn find_open_session_id_for_workout(
-    pool: &PgPool,
-    user_id: Uuid,
-    workout_id: Uuid,
-) -> Result<Option<Uuid>, AppError> {
-    sqlx::query_scalar::<_, Uuid>(OPEN_SESSION_FOR_WORKOUT_SQL)
-        .bind(workout_id)
-        .bind(user_id)
-        .fetch_optional(pool)
-        .await
-        .map_err(|_| AppError::Internal)
-}
-
 pub async fn recent_sessions(
     pool: &PgPool,
     user_id: Uuid,
@@ -213,9 +224,11 @@ pub async fn recent_sessions(
         .fetch_all(pool)
         .await
         .map_err(|_| AppError::Internal)?;
+    let session_ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
+    let mut logs_by_session = fetch_logs_for_sessions(pool, &session_ids).await?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
-        let logs = fetch_logs(pool, row.id).await?;
+        let logs = logs_by_session.remove(&row.id).unwrap_or_default();
         out.push(session_wire_from_row(row, logs));
     }
     Ok(out)
@@ -519,9 +532,11 @@ pub async fn list_sessions(
         .fetch_all(pool)
         .await
         .map_err(|_| AppError::Internal)?;
+    let session_ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
+    let mut logs_by_session = fetch_logs_for_sessions(pool, &session_ids).await?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
-        let logs = fetch_logs(pool, row.id).await?;
+        let logs = logs_by_session.remove(&row.id).unwrap_or_default();
         out.push(session_wire_from_row(row, logs));
     }
     Ok(out)
@@ -1404,4 +1419,229 @@ mod tests {
         cleanup_user(&pool, owner_id).await;
         cleanup_user(&pool, other_id).await;
     }
+    async fn insert_test_workout(
+        pool: &PgPool,
+        user_id: Uuid,
+        id: Uuid,
+        date: NaiveDate,
+        title: &str,
+        status: &str,
+    ) {
+        sqlx::query(
+            "INSERT INTO workouts (id, user_id, date, title, status, source) VALUES ($1,$2,$3,$4,$5::workout_status,'manual')",
+        )
+        .bind(id)
+        .bind(user_id)
+        .bind(date)
+        .bind(title)
+        .bind(status)
+        .execute(pool)
+        .await
+        .expect("insert session test workout");
+    }
+
+    async fn insert_test_session(
+        pool: &PgPool,
+        user_id: Uuid,
+        id: Uuid,
+        workout_id: Uuid,
+        started_at: DateTime<Utc>,
+        ended_at: Option<DateTime<Utc>>,
+    ) {
+        sqlx::query(
+            "INSERT INTO workout_sessions (id, user_id, workout_id, started_at, ended_at, duration_seconds, quick_complete) VALUES ($1,$2,$3,$4,$5,$6,false)",
+        )
+        .bind(id)
+        .bind(user_id)
+        .bind(workout_id)
+        .bind(started_at)
+        .bind(ended_at)
+        .bind(ended_at.map(|_| 3600))
+        .execute(pool)
+        .await
+        .expect("insert session test session");
+    }
+
+    async fn insert_test_log(
+        pool: &PgPool,
+        session_id: Uuid,
+        name: &str,
+        phase: &str,
+        set_number: i16,
+        notes: Option<&str>,
+    ) {
+        sqlx::query(
+            "INSERT INTO set_logs (session_id, exercise_name, primary_muscles, secondary_muscles, phase, set_number, reps, weight, notes) VALUES ($1,$2,ARRAY['Chest'],ARRAY['Triceps'],$3::workout_phase,$4,8,20.00,$5)",
+        )
+        .bind(session_id)
+        .bind(name)
+        .bind(phase)
+        .bind(set_number)
+        .bind(notes)
+        .execute(pool)
+        .await
+        .expect("insert session test set log");
+    }
+
+    #[tokio::test]
+    async fn batched_logs_preserve_session_and_set_order_for_recent_and_list() {
+        let Some(pool) = test_pool() else {
+            eprintln!("SKIP batched_logs_preserve_session_and_set_order_for_recent_and_list: no DATABASE_URL");
+            return;
+        };
+        let (user_id, _) = seed_user(&pool).await;
+        let (other_id, _) = seed_user(&pool).await;
+        let today = today_bogota();
+
+        let w1 = Uuid::new_v4();
+        let w2 = Uuid::new_v4();
+        let w3 = Uuid::new_v4();
+        let w_open = Uuid::new_v4();
+        insert_test_workout(&pool, user_id, w1, add_days(today, -1), "Workout 1", "planned").await;
+        insert_test_workout(&pool, user_id, w2, add_days(today, -2), "Workout 2", "planned").await;
+        insert_test_workout(&pool, user_id, w3, add_days(today, -3), "Workout 3", "planned").await;
+        insert_test_workout(&pool, user_id, w_open, today, "Open workout", "in_progress").await;
+
+        let s1 = Uuid::new_v4();
+        let s2 = Uuid::new_v4();
+        let s3 = Uuid::new_v4();
+        let s_open = Uuid::new_v4();
+        let mut started = Vec::new();
+        for (index, (date_offset, sid, wid)) in [
+            (-1, s1, w1),
+            (-2, s2, w2),
+            (-3, s3, w3),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let start = add_days(today, date_offset)
+                .and_hms_opt(12, 0, 0)
+                .expect("valid time")
+                .and_utc();
+            started.push(start);
+            insert_test_session(
+                &pool,
+                user_id,
+                sid,
+                wid,
+                start,
+                Some(start + chrono::Duration::hours(1)),
+            )
+            .await;
+            for (name, phase, set_number, note) in [
+                ("Zeta", "main", 2i16, Some(format!("z{index}"))),
+                ("Alpha", "warmup", 1i16, None),
+                ("Beta", "main", 1i16, Some(format!("b{index}"))),
+            ] {
+                let note_ref = note.as_deref();
+                insert_test_log(&pool, sid, name, phase, set_number, note_ref).await;
+            }
+        }
+        insert_test_session(&pool, user_id, s_open, w_open, started[0], None).await;
+        insert_test_log(&pool, s_open, "Open", "main", 1, Some("open")).await;
+
+        let w_other = Uuid::new_v4();
+        insert_test_workout(&pool, other_id, w_other, add_days(today, -1), "Other", "planned").await;
+        let s_other = Uuid::new_v4();
+        let other_start = add_days(today, -1)
+            .and_hms_opt(13, 0, 0)
+            .expect("valid time")
+            .and_utc();
+        insert_test_session(
+            &pool,
+            other_id,
+            s_other,
+            w_other,
+            other_start,
+            Some(other_start + chrono::Duration::hours(1)),
+        )
+        .await;
+        insert_test_log(&pool, s_other, "Foreign", "main", 1, Some("foreign")).await;
+
+        let from = add_days(today, -2);
+        let recent = recent_sessions(&pool, user_id, from)
+            .await
+            .expect("recent sessions");
+        assert_eq!(
+            recent.iter().map(|session| session.id).collect::<Vec<_>>(),
+            vec![s1, s2]
+        );
+        for session in &recent {
+            assert_eq!(
+                session
+                    .set_logs
+                    .iter()
+                    .map(|log| (log.phase.as_str(), log.exercise_name.as_str(), log.set_number))
+                    .collect::<Vec<_>>(),
+                vec![("warmup", "Alpha", 1), ("main", "Beta", 1), ("main", "Zeta", 2)]
+            );
+            assert_eq!(session.total_sets, 3);
+            let expected_title = if session.id == s1 { "Workout 1" } else { "Workout 2" };
+            assert_eq!(session.workout_title.as_deref(), Some(expected_title));
+            let single = get_session(&pool, user_id, session.id)
+                .await
+                .expect("get session");
+            assert_eq!(
+                serde_json::to_value(&single).unwrap(),
+                serde_json::to_value(session).unwrap()
+            );
+        }
+        assert_eq!(recent[0].set_logs[0].notes, None);
+        assert_eq!(recent[0].set_logs[1].notes.as_deref(), Some("b0"));
+        assert_eq!(recent[0].set_logs[2].notes.as_deref(), Some("z0"));
+
+        let all = list_sessions(&pool, user_id, &SessionListQuery::default())
+            .await
+            .expect("list sessions");
+        assert_eq!(
+            all.iter().map(|session| session.id).collect::<Vec<_>>(),
+            vec![s1, s2, s3]
+        );
+        assert!(all.iter().all(|session| session.id != s_open && session.id != s_other));
+        for session in &all {
+            let single = get_session(&pool, user_id, session.id)
+                .await
+                .expect("get listed session");
+            assert_eq!(
+                serde_json::to_value(&single).unwrap(),
+                serde_json::to_value(session).unwrap()
+            );
+        }
+
+        let filtered = list_sessions(
+            &pool,
+            user_id,
+            &SessionListQuery {
+                from: Some(from.to_string()),
+                to: Some(today.to_string()),
+            },
+        )
+        .await
+        .expect("filtered list sessions");
+        assert_eq!(
+            filtered.iter().map(|session| session.id).collect::<Vec<_>>(),
+            vec![s1, s2]
+        );
+
+        let empty_recent = recent_sessions(&pool, user_id, add_days(today, 1))
+            .await
+            .expect("empty recent sessions");
+        assert!(empty_recent.is_empty());
+        let empty_list = list_sessions(
+            &pool,
+            user_id,
+            &SessionListQuery {
+                from: Some(add_days(today, 1).to_string()),
+                to: Some(add_days(today, 2).to_string()),
+            },
+        )
+        .await
+        .expect("empty list sessions");
+        assert!(empty_list.is_empty());
+
+        cleanup_user(&pool, user_id).await;
+        cleanup_user(&pool, other_id).await;
+    }
+
 }

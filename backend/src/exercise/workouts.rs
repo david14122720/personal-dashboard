@@ -23,6 +23,8 @@
 //!   `create-from-template` copies items into a new routine with
 //!   `source='template'` and the requested date.
 
+use std::collections::{HashMap, HashSet};
+
 use chrono::{NaiveDate, Utc};
 use rust_decimal::Decimal;
 use sqlx::{PgPool, Postgres, Transaction};
@@ -35,12 +37,12 @@ use crate::exercise::media;
 use crate::exercise::models::{
     CreateWorkoutRequest, DuplicateWorkoutRequest, ExerciseUserNoteWire, PatchWorkoutItemRequest,
     PatchWorkoutRequest, ReorderItemsRequest, ReplaceItemsRequest, UpdateWorkoutStatusRequest,
-    WorkoutFeedbackRequest, WorkoutItemInput, WorkoutItemRow, WorkoutItemWire, WorkoutListQuery,
-    WorkoutRow, WorkoutWire, WorkoutWithWarnings,
+    SessionRow, WorkoutFeedbackRequest, WorkoutItemInput, WorkoutItemRow, WorkoutItemWire,
+    WorkoutListQuery, WorkoutRow, WorkoutWire, WorkoutWithWarnings,
 };
 use crate::exercise::sessions::{
-    fetch_session_wire, find_open_session_id_for_workout, finish_session_record,
-    lock_session_by_workout_tx,
+    fetch_logs_for_sessions, finish_session_record, lock_session_by_workout_tx,
+    session_wire_from_row,
 };
 use crate::exercise::snapshots::snapshot_planned_sets;
 use crate::exercise::validation::{
@@ -72,7 +74,8 @@ const SESSION_EXISTS_SQL: &str =
     "SELECT EXISTS(SELECT 1 FROM workout_sessions WHERE workout_id=$1)";
 const OPEN_SESSION_EXISTS_SQL: &str = "SELECT EXISTS(SELECT 1 FROM workout_sessions WHERE workout_id=$1 AND ended_at IS NULL)";
 
-const LIST_ITEMS_SQL: &str = "SELECT wi.id, wi.workout_id, wi.position, wi.phase::text AS phase, wi.exercise_id, wi.custom_name, wi.sets, wi.reps, wi.duration_seconds, wi.rest_seconds, wi.target_weight, wi.notes, COALESCE(c.name, wi.custom_name) AS exercise_name, c.name_es, c.equipment FROM workout_items wi LEFT JOIN exercise_catalog c ON c.id = wi.exercise_id WHERE wi.workout_id=$1 ORDER BY CASE wi.phase WHEN 'warmup' THEN 0 WHEN 'main' THEN 1 ELSE 2 END, wi.position ASC";
+const LIST_ITEMS_FOR_WORKOUTS_SQL: &str = "SELECT wi.workout_id, wi.id, wi.position, wi.phase::text AS phase, wi.exercise_id, wi.custom_name, wi.sets, wi.reps, wi.duration_seconds, wi.rest_seconds, wi.target_weight, wi.notes, COALESCE(c.name, wi.custom_name) AS exercise_name, c.name_es, c.equipment FROM workout_items wi LEFT JOIN exercise_catalog c ON c.id = wi.exercise_id WHERE wi.workout_id = ANY($1::uuid[]) ORDER BY wi.workout_id ASC, CASE wi.phase WHEN 'warmup' THEN 0 WHEN 'main' THEN 1 ELSE 2 END, wi.position ASC";
+const LIST_OPEN_SESSIONS_FOR_WORKOUTS_SQL: &str = "SELECT s.id, s.user_id, s.workout_id, s.started_at, s.ended_at, s.duration_seconds, s.rpe, s.energy, s.discomfort, s.notes, s.quick_complete, s.weight_kg::float8 AS weight_kg, s.created_at, s.updated_at, w.title AS workout_title, w.focus AS workout_focus, w.date AS workout_date FROM workout_sessions s LEFT JOIN workouts w ON w.id = s.workout_id WHERE s.workout_id = ANY($1::uuid[]) AND s.user_id=$2 AND s.ended_at IS NULL ORDER BY s.workout_id ASC, s.id ASC";
 const GET_ITEM_SQL: &str = "SELECT wi.id, wi.workout_id, wi.position, wi.phase::text AS phase, wi.exercise_id, wi.custom_name, wi.sets, wi.reps, wi.duration_seconds, wi.rest_seconds, wi.target_weight, wi.notes, COALESCE(c.name, wi.custom_name) AS exercise_name, c.name_es, c.equipment FROM workout_items wi LEFT JOIN exercise_catalog c ON c.id = wi.exercise_id WHERE wi.id=$1 AND wi.workout_id=$2";
 const LOCK_ITEM_SQL: &str = "SELECT id, workout_id, position, phase::text AS phase, exercise_id, custom_name, sets, reps, duration_seconds, rest_seconds, target_weight, notes FROM workout_items WHERE id=$1 AND workout_id=$2 FOR UPDATE";
 const INSERT_ITEM_SQL: &str = "INSERT INTO workout_items (workout_id, position, phase, exercise_id, custom_name, sets, reps, duration_seconds, rest_seconds, target_weight, notes) VALUES ($1,$2,$3::workout_phase,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id";
@@ -91,6 +94,46 @@ const ITEM_IDS_BY_POSITION_SQL: &str =
     "SELECT id FROM workout_items WHERE workout_id=$1 ORDER BY position ASC, id ASC";
 const COPY_ITEMS_SQL: &str = "SELECT position, phase::text AS phase, exercise_id, custom_name, sets, reps, duration_seconds, rest_seconds, target_weight, notes FROM workout_items WHERE workout_id=$1 ORDER BY position ASC";
 const INSERT_QUICK_SESSION_SQL: &str = "INSERT INTO workout_sessions (user_id, workout_id, started_at, ended_at, duration_seconds, rpe, energy, discomfort, notes, quick_complete, weight_kg) VALUES ($1,$2,$3,$3,NULL,$4,$5,$6,$7,TRUE,$8) RETURNING id";
+
+#[derive(Debug, sqlx::FromRow)]
+struct WorkoutItemBatchRow {
+    workout_id: Uuid,
+    id: Uuid,
+    position: i32,
+    phase: String,
+    exercise_id: Option<String>,
+    custom_name: Option<String>,
+    sets: i16,
+    reps: Option<i16>,
+    duration_seconds: Option<i32>,
+    rest_seconds: i32,
+    target_weight: Option<Decimal>,
+    notes: Option<String>,
+    exercise_name: Option<String>,
+    name_es: Option<String>,
+    equipment: Option<Vec<String>>,
+}
+
+impl From<WorkoutItemBatchRow> for WorkoutItemRow {
+    fn from(row: WorkoutItemBatchRow) -> Self {
+        Self {
+            id: row.id,
+            position: row.position,
+            phase: row.phase,
+            exercise_id: row.exercise_id,
+            custom_name: row.custom_name,
+            sets: row.sets,
+            reps: row.reps,
+            duration_seconds: row.duration_seconds,
+            rest_seconds: row.rest_seconds,
+            target_weight: row.target_weight,
+            notes: row.notes,
+            exercise_name: row.exercise_name,
+            name_es: row.name_es,
+            equipment: row.equipment,
+        }
+    }
+}
 
 #[derive(Debug, sqlx::FromRow)]
 struct ItemCoreRow {
@@ -152,14 +195,6 @@ fn map_workout_db_error(error: sqlx::Error, date_conflict: bool) -> AppError {
     AppError::Internal
 }
 
-async fn fetch_items(pool: &PgPool, workout_id: Uuid) -> Result<Vec<WorkoutItemRow>, AppError> {
-    sqlx::query_as::<_, WorkoutItemRow>(LIST_ITEMS_SQL)
-        .bind(workout_id)
-        .fetch_all(pool)
-        .await
-        .map_err(|_| AppError::Internal)
-}
-
 fn compute_phase_minutes(items: &[WorkoutItemRow]) -> std::collections::BTreeMap<String, f64> {
     let mut seconds = std::collections::BTreeMap::new();
     seconds.insert("warmup".to_string(), 0i64);
@@ -186,6 +221,15 @@ fn compute_phase_minutes(items: &[WorkoutItemRow]) -> std::collections::BTreeMap
 
 /// Populate `has_media` from media visible to the caller (global curated or
 /// caller-owned; never another user's row).
+fn apply_has_media(with_media: &HashSet<String>, items: &mut [WorkoutItemWire]) {
+    for item in items {
+        item.has_media = item
+            .exercise_id
+            .as_ref()
+            .is_some_and(|id| with_media.contains(id));
+    }
+}
+
 async fn attach_has_media(
     pool: &PgPool,
     user_id: Uuid,
@@ -196,12 +240,7 @@ async fn attach_has_media(
         .filter_map(|item| item.exercise_id.clone())
         .collect();
     let with_media = media::exercises_with_media(pool, user_id, &exercise_ids).await?;
-    for item in items {
-        item.has_media = item
-            .exercise_id
-            .as_ref()
-            .is_some_and(|id| with_media.contains(id));
-    }
+    apply_has_media(&with_media, items);
     Ok(())
 }
 
@@ -215,41 +254,96 @@ async fn item_wire_with_media(
     Ok(items.pop().expect("one item"))
 }
 
+async fn build_workout_wires(
+    pool: &PgPool,
+    user_id: Uuid,
+    rows: Vec<WorkoutRow>,
+) -> Result<Vec<WorkoutWire>, AppError> {
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let workout_ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
+
+    let item_rows = sqlx::query_as::<_, WorkoutItemBatchRow>(LIST_ITEMS_FOR_WORKOUTS_SQL)
+        .bind(workout_ids.as_slice())
+        .fetch_all(pool)
+        .await
+        .map_err(|_| AppError::Internal)?;
+    let mut items_by_workout: HashMap<Uuid, Vec<WorkoutItemRow>> = HashMap::new();
+    for item in item_rows {
+        items_by_workout
+            .entry(item.workout_id)
+            .or_default()
+            .push(WorkoutItemRow::from(item));
+    }
+
+    let exercise_ids: Vec<String> = items_by_workout
+        .values()
+        .flat_map(|items| items.iter())
+        .filter_map(|item| item.exercise_id.clone())
+        .collect();
+    let with_media = media::exercises_with_media(pool, user_id, &exercise_ids).await?;
+
+    let open_rows = sqlx::query_as::<_, SessionRow>(LIST_OPEN_SESSIONS_FOR_WORKOUTS_SQL)
+        .bind(workout_ids.as_slice())
+        .bind(user_id)
+        .fetch_all(pool)
+        .await
+        .map_err(|_| AppError::Internal)?;
+    let mut open_sessions: HashMap<Uuid, SessionRow> = HashMap::new();
+    let mut open_session_ids: Vec<Uuid> = Vec::with_capacity(open_rows.len());
+    for session in open_rows {
+        open_session_ids.push(session.id);
+        if let Some(workout_id) = session.workout_id {
+            open_sessions.insert(workout_id, session);
+        }
+    }
+    let mut logs_by_session = fetch_logs_for_sessions(pool, &open_session_ids).await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let items = items_by_workout.remove(&row.id).unwrap_or_default();
+        let phase_minutes = compute_phase_minutes(&items);
+        let mut items_wire: Vec<WorkoutItemWire> =
+            items.into_iter().map(WorkoutItemWire::from).collect();
+        apply_has_media(&with_media, &mut items_wire);
+        let active_session = open_sessions.remove(&row.id).map(|session| {
+            let logs = logs_by_session.remove(&session.id).unwrap_or_default();
+            session_wire_from_row(session, logs)
+        });
+        out.push(WorkoutWire {
+            id: row.id,
+            date: row.date,
+            title: row.title,
+            focus: row.focus,
+            planned_minutes: row.planned_minutes,
+            estimated_minutes: row.estimated_minutes,
+            equipment: row.equipment,
+            status: row.status,
+            source: row.source,
+            coach_notes: row.coach_notes,
+            user_notes: row.user_notes,
+            is_template: row.is_template,
+            completed_at: row.completed_at,
+            completed_by: row.completed_by,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+            agent_name: None,
+            phase_minutes,
+            items: items_wire,
+            active_session,
+        });
+    }
+    Ok(out)
+}
+
 pub async fn build_workout_wire(
     pool: &PgPool,
     user_id: Uuid,
     row: WorkoutRow,
 ) -> Result<WorkoutWire, AppError> {
-    let items = fetch_items(pool, row.id).await?;
-    let phase_minutes = compute_phase_minutes(&items);
-    let mut items_wire: Vec<WorkoutItemWire> = items.into_iter().map(WorkoutItemWire::from).collect();
-    attach_has_media(pool, user_id, &mut items_wire).await?;
-    let active_session = match find_open_session_id_for_workout(pool, user_id, row.id).await? {
-        Some(session_id) => Some(fetch_session_wire(pool, user_id, session_id).await?),
-        None => None,
-    };
-    Ok(WorkoutWire {
-        id: row.id,
-        date: row.date,
-        title: row.title,
-        focus: row.focus,
-        planned_minutes: row.planned_minutes,
-        estimated_minutes: row.estimated_minutes,
-        equipment: row.equipment,
-        status: row.status,
-        source: row.source,
-        coach_notes: row.coach_notes,
-        user_notes: row.user_notes,
-        is_template: row.is_template,
-        completed_at: row.completed_at,
-        completed_by: row.completed_by,
-        created_at: row.created_at,
-        updated_at: row.updated_at,
-        agent_name: None,
-        phase_minutes,
-        items: items_wire,
-        active_session,
-    })
+    let mut wires = build_workout_wires(pool, user_id, vec![row]).await?;
+    Ok(wires.pop().expect("one workout"))
 }
 
 async fn fetch_workout_wire(
@@ -318,11 +412,7 @@ pub async fn list_workouts(
         .fetch_all(pool)
         .await
         .map_err(|_| AppError::Internal)?;
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        out.push(build_workout_wire(pool, user_id, row).await?);
-    }
-    Ok(out)
+    build_workout_wires(pool, user_id, rows).await
 }
 
 pub async fn list_templates(pool: &PgPool, user_id: Uuid) -> Result<Vec<WorkoutWire>, AppError> {
@@ -331,11 +421,7 @@ pub async fn list_templates(pool: &PgPool, user_id: Uuid) -> Result<Vec<WorkoutW
         .fetch_all(pool)
         .await
         .map_err(|_| AppError::Internal)?;
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        out.push(build_workout_wire(pool, user_id, row).await?);
-    }
-    Ok(out)
+    build_workout_wires(pool, user_id, rows).await
 }
 
 async fn insert_item_tx(
@@ -1354,11 +1440,7 @@ pub async fn planned_workouts_between(
         .fetch_all(pool)
         .await
         .map_err(|_| AppError::Internal)?;
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        out.push(build_workout_wire(pool, user_id, row).await?);
-    }
-    Ok(out)
+    build_workout_wires(pool, user_id, rows).await
 }
 
 pub async fn unconfirmed_past(
@@ -1372,11 +1454,7 @@ pub async fn unconfirmed_past(
         .fetch_all(pool)
         .await
         .map_err(|_| AppError::Internal)?;
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        out.push(build_workout_wire(pool, user_id, row).await?);
-    }
-    Ok(out)
+    build_workout_wires(pool, user_id, rows).await
 }
 
 pub async fn user_notes(
@@ -1396,4 +1474,257 @@ pub async fn user_notes(
             text,
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exercise::dates::{add_days, today_bogota};
+
+    fn test_pool() -> Option<PgPool> {
+        let url = std::env::var("DATABASE_URL").ok()?;
+        Some(PgPool::connect_lazy(&url).expect("lazy pool from DATABASE_URL"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn insert_workout(
+        pool: &PgPool,
+        user_id: Uuid,
+        id: Uuid,
+        date: Option<NaiveDate>,
+        title: &str,
+        status: &str,
+        is_template: bool,
+        user_notes: Option<&str>,
+    ) {
+        sqlx::query(
+            "INSERT INTO workouts (id, user_id, date, title, status, source, is_template, user_notes) VALUES ($1,$2,$3,$4,$5::workout_status,'manual',$6,$7)",
+        )
+        .bind(id)
+        .bind(user_id)
+        .bind(date)
+        .bind(title)
+        .bind(status)
+        .bind(is_template)
+        .bind(user_notes)
+        .execute(pool)
+        .await
+        .expect("insert workout");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn insert_item(
+        pool: &PgPool,
+        id: Uuid,
+        workout_id: Uuid,
+        position: i32,
+        phase: &str,
+        exercise_id: Option<&str>,
+        custom_name: Option<&str>,
+        sets: i16,
+        reps: i16,
+        rest_seconds: i32,
+    ) {
+        sqlx::query(
+            "INSERT INTO workout_items (id, workout_id, position, phase, exercise_id, custom_name, sets, reps, rest_seconds) VALUES ($1,$2,$3,$4::workout_phase,$5,$6,$7,$8,$9)",
+        )
+        .bind(id)
+        .bind(workout_id)
+        .bind(position)
+        .bind(phase)
+        .bind(exercise_id)
+        .bind(custom_name)
+        .bind(sets)
+        .bind(reps)
+        .bind(rest_seconds)
+        .execute(pool)
+        .await
+        .expect("insert item");
+    }
+
+    #[tokio::test]
+    async fn batched_workout_reads_preserve_order_items_media_and_active_session() {
+        let Some(pool) = test_pool() else {
+            eprintln!("SKIP batched_workout_reads_preserve_order_items_media_and_active_session: no DATABASE_URL");
+            return;
+        };
+        let user_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO users (email, password_hash, display_name) VALUES ($1,$2,$3) RETURNING id",
+        )
+        .bind(format!("workout-batch-{}@example.com", Uuid::new_v4()))
+        .bind("not-a-real-hash")
+        .bind("workout batch test")
+        .fetch_one(&pool)
+        .await
+        .expect("seed user");
+        let today = today_bogota();
+        let ex1 = format!("batch-ex1-{}", Uuid::new_v4());
+        let ex2 = format!("batch-ex2-{}", Uuid::new_v4());
+        sqlx::query(
+            "INSERT INTO exercise_catalog (id, name, equipment, primary_muscles, secondary_muscles, instructions, source, user_id, active) VALUES ($1,'Press',ARRAY[]::text[],ARRAY['Chest'],ARRAY['Triceps'],ARRAY[]::text[],'custom',$2,true)",
+        )
+        .bind(&ex1)
+        .bind(user_id)
+        .execute(&pool)
+        .await
+        .expect("seed exercise 1");
+        sqlx::query(
+            "INSERT INTO exercise_catalog (id, name, equipment, primary_muscles, secondary_muscles, instructions, source, user_id, active) VALUES ($1,'Row',ARRAY[]::text[],ARRAY['Back'],ARRAY[]::text[],ARRAY[]::text[],'custom',$2,true)",
+        )
+        .bind(&ex2)
+        .bind(user_id)
+        .execute(&pool)
+        .await
+        .expect("seed exercise 2");
+        sqlx::query(
+            "INSERT INTO exercise_media (exercise_id, user_id, type, url, position, source) VALUES ($1,$2,'image','https://cdn.jsdelivr.net/gh/r12/p2.png',0,'manual')",
+        )
+        .bind(&ex1)
+        .bind(user_id)
+        .execute(&pool)
+        .await
+        .expect("seed media");
+
+        let past_id = Uuid::new_v4();
+        let today_id = Uuid::new_v4();
+        let future_id = Uuid::new_v4();
+        let template_id = Uuid::new_v4();
+        insert_workout(&pool, user_id, past_id, Some(add_days(today, -2)), "Past planned", "planned", false, Some("past note")).await;
+        insert_workout(&pool, user_id, today_id, Some(today), "Today", "planned", false, Some("today note")).await;
+        insert_workout(&pool, user_id, future_id, Some(add_days(today, 1)), "Future active", "in_progress", false, None).await;
+        insert_workout(&pool, user_id, template_id, None, "Template", "planned", true, Some("template note")).await;
+
+        // Deliberately insert warmup after main so phase ordering, not position,
+        // determines the wire order.
+        let past_main = Uuid::new_v4();
+        insert_item(&pool, past_main, past_id, 0, "main", Some(&ex2), None, 3, 10, 60).await;
+        insert_item(&pool, Uuid::new_v4(), past_id, 1, "warmup", Some(&ex1), None, 3, 10, 60).await;
+        insert_item(&pool, Uuid::new_v4(), past_id, 2, "cooldown", None, Some("Stretch"), 3, 10, 60).await;
+        insert_item(&pool, Uuid::new_v4(), today_id, 0, "main", Some(&ex1), None, 2, 10, 30).await;
+        let future_item = Uuid::new_v4();
+        insert_item(&pool, future_item, future_id, 0, "main", Some(&ex1), None, 2, 5, 30).await;
+        insert_item(&pool, Uuid::new_v4(), template_id, 0, "main", Some(&ex1), None, 3, 10, 60).await;
+
+        let open_session_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO workout_sessions (id, user_id, workout_id, started_at, quick_complete) VALUES ($1,$2,$3,now(),false)",
+        )
+        .bind(open_session_id)
+        .bind(user_id)
+        .bind(future_id)
+        .execute(&pool)
+        .await
+        .expect("seed open session");
+        for (name, phase, set_number, note) in [
+            ("Zeta", "main", 4i16, "z"),
+            ("Beta", "warmup", 1i16, "b"),
+            ("Alpha", "main", 3i16, "a3"),
+            ("Alpha", "main", 2i16, "a2"),
+        ] {
+            sqlx::query(
+                "INSERT INTO set_logs (session_id, workout_item_id, exercise_name, primary_muscles, secondary_muscles, phase, set_number, reps, weight, notes) VALUES ($1,$2,$3,ARRAY['Chest'],ARRAY[]::text[],$4::workout_phase,$5,8,20.00,$6)",
+            )
+            .bind(open_session_id)
+            .bind(future_item)
+            .bind(name)
+            .bind(phase)
+            .bind(set_number)
+            .bind(note)
+            .execute(&pool)
+            .await
+            .expect("seed set log");
+        }
+
+        let query = WorkoutListQuery::default();
+        let list = list_workouts(&pool, user_id, &query).await.expect("list workouts");
+        let ids: Vec<Uuid> = list.iter().map(|workout| workout.id).collect();
+        assert_eq!(ids, vec![past_id, today_id, future_id]);
+        assert_eq!(list[0].user_notes.as_deref(), Some("past note"));
+
+        let past_items: Vec<(String, i32, Option<String>, bool)> = list[0]
+            .items
+            .iter()
+            .map(|item| (item.phase.clone(), item.position, item.exercise_name.clone(), item.has_media))
+            .collect();
+        assert_eq!(
+            past_items,
+            vec![
+                ("warmup".to_string(), 1, Some("Press".to_string()), true),
+                ("main".to_string(), 0, Some("Row".to_string()), false),
+                ("cooldown".to_string(), 2, Some("Stretch".to_string()), false),
+            ]
+        );
+        assert_eq!(list[0].phase_minutes.get("warmup"), Some(&3.5));
+        assert_eq!(list[0].phase_minutes.get("main"), Some(&3.5));
+        assert_eq!(list[0].phase_minutes.get("cooldown"), Some(&3.5));
+
+        let active = list[2].active_session.as_ref().expect("active session");
+        assert_eq!(active.id, open_session_id);
+        assert_eq!(active.total_sets, 4);
+        let logs: Vec<(String, String, i16, Option<String>)> = active
+            .set_logs
+            .iter()
+            .map(|log| (log.phase.clone(), log.exercise_name.clone(), log.set_number, log.notes.clone()))
+            .collect();
+        assert_eq!(
+            logs,
+            vec![
+                ("warmup".to_string(), "Beta".to_string(), 1, Some("b".to_string())),
+                ("main".to_string(), "Alpha".to_string(), 2, Some("a2".to_string())),
+                ("main".to_string(), "Alpha".to_string(), 3, Some("a3".to_string())),
+                ("main".to_string(), "Zeta".to_string(), 4, Some("z".to_string())),
+            ]
+        );
+        assert!(list[0].active_session.is_none());
+        assert!(list[1].active_session.is_none());
+
+        // Single-workout and batched paths serialize identically.
+        for workout in &list {
+            let single = get_workout(&pool, user_id, workout.id).await.expect("get workout");
+            assert_eq!(
+                serde_json::to_value(&single).unwrap(),
+                serde_json::to_value(workout).unwrap()
+            );
+        }
+
+        let planned = planned_workouts_between(&pool, user_id, today, add_days(today, 1))
+            .await
+            .expect("planned workouts");
+        assert_eq!(planned.iter().map(|w| w.id).collect::<Vec<_>>(), vec![today_id, future_id]);
+        assert_eq!(
+            serde_json::to_value(&planned[1]).unwrap(),
+            serde_json::to_value(&list[2]).unwrap()
+        );
+        let unconfirmed = unconfirmed_past(&pool, user_id, today)
+            .await
+            .expect("unconfirmed past");
+        assert_eq!(unconfirmed.len(), 1);
+        assert_eq!(unconfirmed[0].id, past_id);
+        assert_eq!(
+            serde_json::to_value(&unconfirmed[0]).unwrap(),
+            serde_json::to_value(&list[0]).unwrap()
+        );
+
+        let templates = list_templates(&pool, user_id).await.expect("list templates");
+        assert_eq!(templates.len(), 1);
+        assert_eq!(templates[0].id, template_id);
+        assert!(templates[0].is_template);
+        assert_eq!(templates[0].date, None);
+        assert_eq!(templates[0].items.len(), 1);
+        assert!(templates[0].items[0].has_media);
+        assert_eq!(
+            serde_json::to_value(&templates[0]).unwrap(),
+            serde_json::to_value(
+                get_workout(&pool, user_id, template_id)
+                    .await
+                    .expect("get template")
+            )
+            .unwrap()
+        );
+
+        let _ = sqlx::query("DELETE FROM users WHERE id=$1")
+            .bind(user_id)
+            .execute(&pool)
+            .await;
+    }
 }
