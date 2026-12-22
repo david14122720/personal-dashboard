@@ -2788,9 +2788,10 @@ mod api_nest_tests {
     /// The handler-level tests mount a bare router, which cannot tell whether
     /// `assemble` really keeps this route out of `ServeDir`'s fallback. This
     /// one mounts the production shape — static dir plus SPA shell — so moving
-    /// `/api/uploads` under the nest's fallback turns it red. The bearer is a
-    /// test-build credential (the handler tests never touch a database); the
-    /// id is a well-formed UUID nobody uploaded.
+    /// `/api/uploads` under the nest's fallback turns it red. No credential is
+    /// sent: this test pins JSON-404 routing, while the bearer scope fail-closed
+    /// tests cover credentialed error paths; the id is a well-formed UUID
+    /// nobody uploaded.
     #[tokio::test]
     async fn uploads_route_answers_a_real_json_404_instead_of_the_spa_shell() {
         let dir = std::env::temp_dir().join(format!("files-404-spa-{}", uuid::Uuid::new_v4()));
@@ -2805,10 +2806,6 @@ mod api_nest_tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/uploads/00000000-0000-0000-0000-000000000000")
-                    .header(
-                        axum::http::header::AUTHORIZATION,
-                        "Bearer 11111111-1111-1111-1111-111111111111",
-                    )
                     .body(Body::empty())
                     .unwrap(),
             )

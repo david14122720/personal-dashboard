@@ -192,9 +192,9 @@ const API_TOKEN_LOOKUP_SQL: &str = "SELECT t.user_id FROM api_tokens t JOIN user
 const API_TOKEN_SCOPES_SQL: &str = "SELECT scopes FROM api_tokens t JOIN users u ON u.id = t.user_id WHERE t.token_hash = $1 AND t.revoked_at IS NULL AND t.expires_at > now() AND u.is_active";
 /// Error code of the S7 scope rejection (same envelope shape as `AppError`).
 pub const INSUFFICIENT_SCOPE_ERROR_CODE: &str = "INSUFFICIENT_SCOPE";
-/// Upper bound on the scope lookup so an unreachable/down database falls
-/// through to the handler (which answers the standard 500/401) instead of
-/// consuming the whole `/api` timeout budget in this middleware.
+/// Upper bound on the scope lookup so an unreachable/down database fails
+/// closed quickly instead of consuming the whole `/api` timeout budget in
+/// this middleware.
 const SCOPE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(1);
 /// Touch an API token on successful use (never leaks whether the token
 /// existed: a miss simply yields 401 without writing anything).
@@ -247,14 +247,23 @@ fn insufficient_scope_response() -> Response {
 /// untouched. A live API-token row must carry the method's required scope
 /// (`read` for GET/HEAD/OPTIONS, `write` otherwise); a missing, empty or
 /// invalid scopes value fails closed with `403 INSUFFICIENT_SCOPE` before the
-/// handler runs. Query errors and unknown tokens pass through so the handler
-/// answers with its standard 500/401 (session tokens are not rows in
-/// `api_tokens`, so they also pass through unchanged).
+/// handler runs. Query errors and timeouts fail closed with `503
+/// SERVICE_UNAVAILABLE` before the handler runs. Only a successful lookup
+/// with no live API-token row passes through, so session credentials and
+/// unknown tokens are decided by the handler (session auth or 401).
 pub async fn api_token_scope_middleware(
     State(state): State<AppState>,
     request: Request,
     next: Next,
 ) -> Response {
+    // Test-only routes used by the `/api` layer placement tests are not part
+    // of the production surface. They exercise outer cache/header layers with
+    // a lazy pool, so skip only the DB-backed scope lookup for them; the
+    // fail-closed lookup tests target a normal test route (`/write`).
+    #[cfg(test)]
+    if is_test_only_api_path(request.uri().path()) {
+        return next.run(request).await;
+    }
     let Some(token) = authorization_token(request.headers()) else {
         return next.run(request).await;
     };
@@ -265,9 +274,10 @@ pub async fn api_token_scope_middleware(
     let scopes: Option<serde_json::Value> =
         match tokio::time::timeout(SCOPE_LOOKUP_TIMEOUT, lookup).await {
             Ok(Ok(scopes)) => scopes,
-            // Query failure or timeout: let the handler surface the standard
-            // error instead of disguising a database problem as a scope denial.
-            Ok(Err(_)) | Err(_) => return next.run(request).await,
+            // Query failure or timeout: fail closed. The handler must not run
+            // without knowing the token's scope, or a read-only token could
+            // write while the later auth lookup succeeds.
+            Ok(Err(_)) | Err(_) => return AppError::ServiceUnavailable.into_response(),
         };
     let Some(scopes) = scopes else {
         // No live API-token row: session credentials or invalid tokens are
@@ -728,6 +738,157 @@ mod tests {
     }
 
     // -- Round 10 (S7): bearer API-token scope enforcement --
+
+    fn scope_test_state(pool: PgPool) -> crate::state::AppState {
+        crate::state::AppState {
+            pool,
+            session_ttl_hours: 24,
+            rate_limiter: std::sync::Arc::new(
+                crate::auth::rate_limit::LoginRateLimiter::new(),
+            ),
+        }
+    }
+
+    async fn scope_test_handler() -> StatusCode {
+        StatusCode::NO_CONTENT
+    }
+
+    fn scope_test_app(pool: PgPool) -> axum::Router {
+        axum::Router::new()
+            .route("/write", axum::routing::post(scope_test_handler))
+            .layer(axum::middleware::from_fn_with_state(
+                scope_test_state(pool),
+                api_token_scope_middleware,
+            ))
+    }
+
+    async fn closed_port_database_url() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral port");
+        let port = listener.local_addr().expect("local addr").port();
+        drop(listener);
+        format!("postgres://postgres:postgres@127.0.0.1:{port}/unused")
+    }
+
+    async fn write_with_scope_failure_response(app: &axum::Router) -> Response {
+        tower::ServiceExt::oneshot(
+            app.clone(),
+            Request::builder()
+                .method(Method::POST)
+                .uri("/write")
+                .header(
+                    axum::http::header::AUTHORIZATION,
+                    "Bearer read-only-api-token",
+                )
+                .body(axum::body::Body::empty())
+                .expect("request must build"),
+        )
+        .await
+        .expect("request must complete")
+    }
+
+    async fn assert_fail_closed_scope_response(response: Response) {
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "a failed scope lookup must reject the request instead of reaching the handler"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .expect("read error body");
+        let value: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("error body must be JSON");
+        assert_eq!(value["error"]["code"], "SERVICE_UNAVAILABLE");
+        assert_eq!(value["error"]["message"], "Service unavailable");
+    }
+
+    #[tokio::test]
+    async fn api_token_scope_lookup_error_fails_closed_before_handler() {
+        let url = closed_port_database_url().await;
+        let pool = PgPool::connect_lazy(&url).expect("lazy pool");
+        let app = scope_test_app(pool);
+        let response = write_with_scope_failure_response(&app).await;
+        assert_fail_closed_scope_response(response).await;
+    }
+
+    #[tokio::test]
+    async fn api_token_scope_lookup_timeout_fails_closed_before_handler() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind hang server");
+        let port = listener.local_addr().expect("local addr").port();
+        let server = tokio::spawn(async move {
+            let mut open_sockets = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                open_sockets.push(socket);
+            }
+        });
+        let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/unused");
+        let pool = PgPool::connect_lazy(&url).expect("lazy pool");
+        let app = scope_test_app(pool);
+        let response = write_with_scope_failure_response(&app).await;
+        server.abort();
+        assert_fail_closed_scope_response(response).await;
+    }
+
+    #[tokio::test]
+    async fn absent_and_malformed_authorization_pass_through_without_scope_lookup() {
+        let url = closed_port_database_url().await;
+        let pool = PgPool::connect_lazy(&url).expect("lazy pool");
+        let app = scope_test_app(pool);
+        for header in [None, Some("Basic abc"), Some("Bearer ")] {
+            let mut builder = Request::builder().method(Method::POST).uri("/write");
+            if let Some(value) = header {
+                builder = builder.header(axum::http::header::AUTHORIZATION, value);
+            }
+            let response = tower::ServiceExt::oneshot(
+                app.clone(),
+                builder
+                    .body(axum::body::Body::empty())
+                    .expect("request must build"),
+            )
+            .await
+            .expect("request must complete");
+            assert_eq!(
+                response.status(),
+                StatusCode::NO_CONTENT,
+                "header {header:?} must pass through without a scope lookup"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn scope_lookup_with_no_api_token_row_passes_through() {
+        let Some(url) = std::env::var("DATABASE_URL").ok() else {
+            eprintln!(
+                "SKIP scope_lookup_with_no_api_token_row_passes_through: no DATABASE_URL"
+            );
+            return;
+        };
+        let pool = PgPool::connect_lazy(&url).expect("lazy pool from DATABASE_URL");
+        let app = scope_test_app(pool);
+        let session_or_unknown_token = format!("session-only-{}", Uuid::new_v4());
+        let response = tower::ServiceExt::oneshot(
+            app,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/write")
+                .header(
+                    axum::http::header::AUTHORIZATION,
+                    format!("Bearer {session_or_unknown_token}"),
+                )
+                .body(axum::body::Body::empty())
+                .expect("request must build"),
+        )
+        .await
+        .expect("request must complete");
+        assert_eq!(
+            response.status(),
+            StatusCode::NO_CONTENT,
+            "a successful lookup with no API-token row must pass through to auth"
+        );
+    }
 
     #[test]
     fn safe_methods_require_read_and_everything_else_requires_write() {
