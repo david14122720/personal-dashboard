@@ -15,6 +15,9 @@
 //!   the partial unique index in migration 0026: the mutable performance
 //!   columns are updated while the exercise/muscle snapshot columns written on
 //!   first log stay immutable.
+//! * `unlog_set` deletes one logged set only from an owned open session and is
+//!   idempotent when the set is already absent; closed sessions are rejected
+//!   (409) without deleting anything.
 //! * `finish_session` rejects an already finished session (409), closes the
 //!   open session with a real duration, snapshots planned sets + flags
 //!   `quick_complete = true` when no set was logged, and marks the linked
@@ -65,6 +68,7 @@ const MARK_WORKOUT_DONE_SQL: &str = "UPDATE workouts SET status='done', complete
 const LIST_SESSION_LOGS_SQL: &str = "SELECT id, session_id, workout_item_id, exercise_id, exercise_name, primary_muscles, secondary_muscles, phase::text AS phase, set_number, reps, duration_seconds, weight, notes, created_at, updated_at FROM set_logs WHERE session_id=$1 ORDER BY CASE phase WHEN 'warmup' THEN 0 WHEN 'main' THEN 1 ELSE 2 END, exercise_name ASC, set_number ASC, created_at ASC";
 const LOG_ITEM_SQL: &str = "SELECT wi.id, wi.exercise_id, wi.custom_name, wi.phase::text AS phase, c.name, c.name_es, c.primary_muscles, c.secondary_muscles FROM workout_items wi JOIN workouts w ON w.id=wi.workout_id AND w.user_id=$2 LEFT JOIN exercise_catalog c ON c.id=wi.exercise_id WHERE wi.id=$1 AND wi.workout_id=$3";
 const UPSERT_SET_LOG_SQL: &str = "INSERT INTO set_logs (session_id, workout_item_id, exercise_id, exercise_name, primary_muscles, secondary_muscles, phase, set_number, reps, duration_seconds, weight, notes) VALUES ($1,$2,$3,$4,$5,$6,$7::workout_phase,$8,$9,$10,$11,NULL) ON CONFLICT (session_id, workout_item_id, set_number) WHERE workout_item_id IS NOT NULL DO UPDATE SET reps=EXCLUDED.reps, duration_seconds=EXCLUDED.duration_seconds, weight=EXCLUDED.weight, updated_at=now() RETURNING id, session_id, workout_item_id, exercise_id, exercise_name, primary_muscles, secondary_muscles, phase::text AS phase, set_number, reps, duration_seconds, weight, notes, created_at, updated_at";
+const DELETE_SET_LOG_SQL: &str = "DELETE FROM set_logs WHERE session_id=$1 AND workout_item_id=$2 AND set_number=$3";
 const COUNT_SESSION_LOGS_SQL: &str = "SELECT COUNT(*) FROM set_logs WHERE session_id=$1";
 const UPDATE_SESSION_FINISH_SQL: &str = "UPDATE workout_sessions SET ended_at=$3, duration_seconds=$4, quick_complete=$5, rpe=$6, energy=$7, discomfort=$8, notes=$9, weight_kg=$10, updated_at=now() WHERE id=$1 AND user_id=$2";
 const UPDATE_SESSION_FEEDBACK_SQL: &str =
@@ -357,6 +361,42 @@ pub async fn log_set(
         .map_err(|e| map_db_error(e, "no se pudo registrar la serie"))?;
     tx.commit().await.map_err(|_| AppError::Internal)?;
     Ok(SetLogWire::from(row))
+}
+
+pub async fn unlog_set(
+    pool: &PgPool,
+    user_id: Uuid,
+    session_id: Uuid,
+    workout_item_id: Uuid,
+    set_number: i16,
+) -> Result<(), AppError> {
+    if !(1..=100).contains(&set_number) {
+        return Err(AppError::Validation(
+            "set_number debe ser un entero entre 1 y 100".into(),
+        ));
+    }
+    let mut tx = pool.begin().await.map_err(|_| AppError::Internal)?;
+    let session = sqlx::query_as::<_, LockedSessionRow>(LOCK_SESSION_SQL)
+        .bind(session_id)
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| AppError::Internal)?
+        .ok_or(AppError::NotFound)?;
+    if session.ended_at.is_some() {
+        return Err(AppError::Conflict(
+            "la sesión ya está terminada; no se pueden desmarcar series".into(),
+        ));
+    }
+    sqlx::query(DELETE_SET_LOG_SQL)
+        .bind(session_id)
+        .bind(workout_item_id)
+        .bind(set_number)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| AppError::Internal)?;
+    tx.commit().await.map_err(|_| AppError::Internal)?;
+    Ok(())
 }
 
 /// Close and update a locked session (shared by `finish_session` and
@@ -981,4 +1021,387 @@ pub async fn history_by_muscle(
         "total_sets": total_sets,
         "sessions": entries,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use axum::{
+        body::Body,
+        http::{Method, Request, StatusCode},
+        Router,
+    };
+    use tower::ServiceExt;
+
+    use crate::api_rate_limit::ApiRateLimiter;
+    use crate::auth::rate_limit::LoginRateLimiter;
+    use crate::exercise::dates::{add_days, today_bogota};
+    use crate::state::AppState;
+
+    fn day(offset: i64) -> String {
+        add_days(today_bogota(), offset)
+            .format("%Y-%m-%d")
+            .to_string()
+    }
+
+    fn test_pool() -> Option<PgPool> {
+        let url = std::env::var("DATABASE_URL").ok()?;
+        Some(PgPool::connect_lazy(&url).expect("lazy pool from DATABASE_URL"))
+    }
+
+    fn test_app(pool: &PgPool) -> Router {
+        let state = AppState {
+            pool: pool.clone(),
+            session_ttl_hours: 24,
+            rate_limiter: Arc::new(LoginRateLimiter::new()),
+        };
+        crate::assemble(
+            state,
+            None,
+            crate::api_routes(),
+            Duration::from_secs(15),
+            ApiRateLimiter::for_tests(
+                100_000,
+                crate::api_rate_limit::WINDOW,
+                Arc::new(std::time::Instant::now),
+            ),
+        )
+    }
+
+    async fn seed_user(pool: &PgPool) -> (Uuid, String) {
+        let user_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO users (email, password_hash, display_name) VALUES ($1,$2,$3) RETURNING id",
+        )
+        .bind(format!("sessions-test-{}@example.com", Uuid::new_v4()))
+        .bind("not-a-real-hash")
+        .bind("sessions test")
+        .fetch_one(pool)
+        .await
+        .expect("seed user");
+        let token = crate::auth::tokens::generate_token();
+        sqlx::query(
+            "INSERT INTO sessions (user_id, token_hash, expires_at) VALUES ($1,$2, now() + interval '1 hour')",
+        )
+        .bind(user_id)
+        .bind(crate::auth::tokens::hash_token(&token))
+        .execute(pool)
+        .await
+        .expect("seed session");
+        (user_id, token)
+    }
+
+    async fn cleanup_user(pool: &PgPool, user_id: Uuid) {
+        let _ = sqlx::query("DELETE FROM users WHERE id=$1")
+            .bind(user_id)
+            .execute(pool)
+            .await;
+    }
+
+    async fn call(
+        app: &Router,
+        token: Option<&str>,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder()
+            .method(method.clone())
+            .uri(format!("/api{path}"));
+        if let Some(token) = token {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        let body = match body {
+            Some(value) => {
+                builder = builder.header("content-type", "application/json");
+                Body::from(value.to_string())
+            }
+            None => {
+                if matches!(method, Method::POST | Method::PATCH | Method::PUT) {
+                    builder = builder.header("content-type", "application/json");
+                    Body::from("{}")
+                } else {
+                    Body::empty()
+                }
+            }
+        };
+        let response = app
+            .clone()
+            .oneshot(builder.body(body).expect("request builds"))
+            .await
+            .expect("router answers");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .expect("read body");
+        let value = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes)
+                .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()))
+        };
+        (status, value)
+    }
+
+    async fn seed_open_session(app: &Router, token: &str) -> (String, String, String) {
+        let (status, exercise) = call(
+            app,
+            Some(token),
+            Method::POST,
+            "/exercise/catalog",
+            Some(json!({
+                "name": "Press",
+                "level": "beginner",
+                "equipment": [],
+                "primary_muscles": ["Chest"],
+                "secondary_muscles": ["Triceps"],
+                "instructions": ["Paso 1"]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "create exercise: {exercise}");
+        let exercise_id = exercise["id"].as_str().unwrap().to_string();
+        let (status, workout) = call(
+            app,
+            Some(token),
+            Method::POST,
+            "/exercise/workouts",
+            Some(json!({
+                "date": day(0),
+                "title": "Press day",
+                "items": [{
+                    "position": 0,
+                    "phase": "main",
+                    "exercise_id": exercise_id,
+                    "sets": 2,
+                    "reps": 8,
+                    "target_weight": "10"
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "create workout: {workout}");
+        let workout_id = workout["id"].as_str().unwrap().to_string();
+        let item_id = workout["items"][0]["id"].as_str().unwrap().to_string();
+        let (status, session) = call(
+            app,
+            Some(token),
+            Method::POST,
+            "/exercise/sessions",
+            Some(json!({"workout_id": workout_id})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "start session: {session}");
+        let session_id = session["id"].as_str().unwrap().to_string();
+        (exercise_id, item_id, session_id)
+    }
+
+    async fn log_set(
+        app: &Router,
+        token: &str,
+        session_id: &str,
+        item_id: &str,
+        set_number: i16,
+    ) {
+        let (status, log) = call(
+            app,
+            Some(token),
+            Method::PUT,
+            &format!("/exercise/sessions/{session_id}/sets"),
+            Some(json!({
+                "workout_item_id": item_id,
+                "set_number": set_number,
+                "reps": 8
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "log set {set_number}: {log}");
+    }
+
+    #[tokio::test]
+    async fn unlog_set_removes_open_set_is_idempotent_and_persists_into_history() {
+        let Some(pool) = test_pool() else {
+            eprintln!(
+                "SKIP unlog_set_removes_open_set_is_idempotent_and_persists_into_history: no DATABASE_URL"
+            );
+            return;
+        };
+        let (user_id, token) = seed_user(&pool).await;
+        let app = test_app(&pool);
+        let (exercise_id, item_id, session_id) = seed_open_session(&app, &token).await;
+        log_set(&app, &token, &session_id, &item_id, 1).await;
+        log_set(&app, &token, &session_id, &item_id, 2).await;
+
+        let delete_path = format!("/exercise/sessions/{session_id}/sets/{item_id}/1");
+        let (status, body) = call(&app, Some(&token), Method::DELETE, &delete_path, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "unlog set: {body}");
+        assert!(body.is_null());
+
+        let (status, session) = call(
+            &app,
+            Some(&token),
+            Method::GET,
+            &format!("/exercise/sessions/{session_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{session}");
+        let logs = session["set_logs"].as_array().unwrap();
+        assert_eq!(logs.len(), 1, "deleted set must leave GET session: {session}");
+        assert_eq!(logs[0]["set_number"], 2);
+        assert_eq!(session["total_sets"], 1);
+
+        // Repeating the unlog is idempotent (204) and changes nothing else.
+        let (status, body) = call(&app, Some(&token), Method::DELETE, &delete_path, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "repeat unlog: {body}");
+        let (_, session_again) = call(
+            &app,
+            Some(&token),
+            Method::GET,
+            &format!("/exercise/sessions/{session_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(session_again["set_logs"].as_array().unwrap().len(), 1);
+
+        // The removed set must not come back when the session is finished.
+        let (status, _) = call(
+            &app,
+            Some(&token),
+            Method::POST,
+            &format!("/exercise/sessions/{session_id}/finish"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, history) = call(
+            &app,
+            Some(&token),
+            Method::GET,
+            &format!("/exercise/history/by-exercise/{exercise_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{history}");
+        assert_eq!(history["total_sets"], 1, "{history}");
+        let history_sets = history["sessions"][0]["sets"].as_array().unwrap();
+        assert_eq!(history_sets.len(), 1);
+        assert_eq!(history_sets[0]["set_number"], 2);
+
+        cleanup_user(&pool, user_id).await;
+    }
+
+    #[tokio::test]
+    async fn unlog_set_rejects_closed_session_without_deleting() {
+        let Some(pool) = test_pool() else {
+            eprintln!("SKIP unlog_set_rejects_closed_session_without_deleting: no DATABASE_URL");
+            return;
+        };
+        let (user_id, token) = seed_user(&pool).await;
+        let app = test_app(&pool);
+        let (_, item_id, session_id) = seed_open_session(&app, &token).await;
+        log_set(&app, &token, &session_id, &item_id, 1).await;
+        let (status, _) = call(
+            &app,
+            Some(&token),
+            Method::POST,
+            &format!("/exercise/sessions/{session_id}/finish"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, err) = call(
+            &app,
+            Some(&token),
+            Method::DELETE,
+            &format!("/exercise/sessions/{session_id}/sets/{item_id}/1"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{err}");
+        assert_eq!(err["error"]["code"], "CONFLICT");
+
+        let (_, session) = call(
+            &app,
+            Some(&token),
+            Method::GET,
+            &format!("/exercise/sessions/{session_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(
+            session["set_logs"].as_array().unwrap().len(),
+            1,
+            "finished session must keep its set: {session}"
+        );
+        cleanup_user(&pool, user_id).await;
+    }
+
+    #[tokio::test]
+    async fn unlog_set_foreign_user_cannot_delete_and_validation_preserves_row() {
+        let Some(pool) = test_pool() else {
+            eprintln!(
+                "SKIP unlog_set_foreign_user_cannot_delete_and_validation_preserves_row: no DATABASE_URL"
+            );
+            return;
+        };
+        let (owner_id, owner_token) = seed_user(&pool).await;
+        let (other_id, other_token) = seed_user(&pool).await;
+        let app = test_app(&pool);
+        let (_, item_id, session_id) = seed_open_session(&app, &owner_token).await;
+        log_set(&app, &owner_token, &session_id, &item_id, 1).await;
+
+        let path = format!("/exercise/sessions/{session_id}/sets/{item_id}/1");
+
+        // Unauthenticated delete is rejected before the handler touches the DB.
+        let (status, err) = call(&app, None, Method::DELETE, &path, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{err}");
+
+        // A different user gets 404 (never leaks existence) and cannot delete.
+        let (status, err) = call(&app, Some(&other_token), Method::DELETE, &path, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{err}");
+        assert_eq!(err["error"]["code"], "NOT_FOUND");
+
+        // Out-of-range set numbers are 422 and leave the row intact.
+        for set_number in [0, 101] {
+            let invalid = format!(
+                "/exercise/sessions/{session_id}/sets/{item_id}/{set_number}"
+            );
+            let (status, err) = call(&app, Some(&owner_token), Method::DELETE, &invalid, None).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+            assert_eq!(err["error"]["code"], "VALIDATION_ERROR");
+        }
+
+        // Non-UUID path segments are rejected by the Path extractor.
+        let (status, _) = call(
+            &app,
+            Some(&owner_token),
+            Method::DELETE,
+            &format!("/exercise/sessions/not-a-uuid/sets/{item_id}/1"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // The owner's row is still present after all the rejected attempts.
+        let (_, session) = call(
+            &app,
+            Some(&owner_token),
+            Method::GET,
+            &format!("/exercise/sessions/{session_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(
+            session["set_logs"].as_array().unwrap().len(),
+            1,
+            "foreign/validation failures must not delete the owner's set: {session}"
+        );
+
+        cleanup_user(&pool, owner_id).await;
+        cleanup_user(&pool, other_id).await;
+    }
 }

@@ -348,6 +348,23 @@ pub async fn log_set_handler(
     Ok(Json(response))
 }
 
+pub async fn unlog_set_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((session_id, workout_item_id, set_number)): Path<(Uuid, Uuid, i16)>,
+) -> Result<StatusCode, AppError> {
+    let user_id = require_user_id(&headers, &state.pool).await?;
+    sessions::unlog_set(
+        &state.pool,
+        user_id,
+        session_id,
+        workout_item_id,
+        set_number,
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub async fn finish_session_handler(
     State(state): State<AppState>,
     headers: HeaderMap,

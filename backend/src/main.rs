@@ -454,6 +454,10 @@ fn api_routes() -> Router<AppState> {
             put(routes::exercise::log_set_handler),
         )
         .route(
+            "/exercise/sessions/{session_id}/sets/{workout_item_id}/{set_number}",
+            delete(routes::exercise::unlog_set_handler),
+        )
+        .route(
             "/exercise/sessions/{session_id}/finish",
             post(routes::exercise::finish_session_handler),
         )
