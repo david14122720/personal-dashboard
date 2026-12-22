@@ -208,7 +208,7 @@ test("context/profile/catalog tools map to the real endpoints and forward the to
 
   await dispatchTool(
     "update_profile",
-    { equipment: ["mat", "bands"], level: "beginner", limitations: "Ninguna" },
+    { equipment: ["mat", "bands"], level: "beginner", limitations: "Ninguna", confirm: true },
     TOKEN,
   );
   assert.equal(stub.calls[3].method, "PUT");
@@ -246,7 +246,7 @@ test("context/profile/catalog tools map to the real endpoints and forward the to
   assert.equal(stub.calls[7].pathname, "/api/exercise/catalog/custom-1");
   assert.deepEqual(stub.calls[7].body, { name_es: "Plancha" });
 
-  await dispatchTool("delete_exercise", { id: "custom-1" }, TOKEN);
+  await dispatchTool("delete_exercise", { id: "custom-1", confirm: true }, TOKEN);
   assert.equal(stub.calls[8].method, "DELETE");
   assert.equal(stub.calls[8].pathname, "/api/exercise/catalog/custom-1");
 });
@@ -353,7 +353,7 @@ test("workout item, template, session and history tools map URLs/methods/bodies"
 
   await dispatchTool(
     "workout_replace_items",
-    { workout_id: WORKOUT_ID, items: [{ exercise_id: "Push-Ups", reps: 8 }] },
+    { workout_id: WORKOUT_ID, items: [{ exercise_id: "Push-Ups", reps: 8 }], confirm: true },
     TOKEN,
   );
   assert.equal(stub.calls[3].method, "PUT");
@@ -382,7 +382,11 @@ test("workout item, template, session and history tools map URLs/methods/bodies"
   assert.equal(stub.calls[5].pathname, `/api/exercise/workouts/${WORKOUT_ID}/items/${ITEM_ID}`);
   assert.deepEqual(stub.calls[5].body, { reps: 12, target_weight: "7.5" });
 
-  await dispatchTool("workout_remove_item", { workout_id: WORKOUT_ID, item_id: ITEM_ID }, TOKEN);
+  await dispatchTool(
+    "workout_remove_item",
+    { workout_id: WORKOUT_ID, item_id: ITEM_ID, confirm: true },
+    TOKEN,
+  );
   assert.equal(stub.calls[6].method, "DELETE");
   assert.equal(stub.calls[6].pathname, `/api/exercise/workouts/${WORKOUT_ID}/items/${ITEM_ID}`);
 
@@ -405,7 +409,7 @@ test("workout item, template, session and history tools map URLs/methods/bodies"
   assert.equal(stub.calls[9].pathname, `/api/exercise/workouts/${WORKOUT_ID}/skip`);
   assert.deepEqual(stub.calls[9].body, {});
 
-  await dispatchTool("workout_delete", { workout_id: WORKOUT_ID }, TOKEN);
+  await dispatchTool("workout_delete", { workout_id: WORKOUT_ID, confirm: true }, TOKEN);
   assert.equal(stub.calls[10].method, "DELETE");
   assert.equal(stub.calls[10].pathname, `/api/exercise/workouts/${WORKOUT_ID}`);
 
@@ -467,7 +471,7 @@ test("workout item, template, session and history tools map URLs/methods/bodies"
     set_logs: [{ workout_item_id: ITEM_ID, set_number: 1, reps: 9 }],
   });
 
-  await dispatchTool("session_delete", { session_id: SESSION_ID }, TOKEN);
+  await dispatchTool("session_delete", { session_id: SESSION_ID, confirm: true }, TOKEN);
   assert.equal(stub.calls[20].method, "DELETE");
   assert.equal(stub.calls[20].pathname, `/api/exercise/sessions/${SESSION_ID}`);
 
@@ -559,7 +563,7 @@ test("body and measurement tools map endpoints, defaults, ranges and explicit nu
   assert.equal(stub.calls[7].pathname, "/api/exercise/measurements/2026-10-03");
   assert.deepEqual(stub.calls[7].body, { source: "import" });
 
-  await dispatchTool("delete_measurement", { date: "2026-10-03" }, TOKEN);
+  await dispatchTool("delete_measurement", { date: "2026-10-03", confirm: true }, TOKEN);
   assert.equal(stub.calls[8].method, "DELETE");
   assert.equal(stub.calls[8].pathname, "/api/exercise/measurements/2026-10-03");
 });
@@ -597,16 +601,19 @@ test("body, measurement and media tools reject invalid input before any backend 
     () => dispatchTool("update_measurement", { date: "2026-10-03", weight_kg: null }, TOKEN),
     /weight_kg|invalid/i,
   );
-  await assert.rejects(() => dispatchTool("delete_measurement", {}, TOKEN), /date/);
   await assert.rejects(
-    () => dispatchTool("set_exercise_media", { exercise_id: "Push-Ups" }, TOKEN),
+    () => dispatchTool("delete_measurement", { confirm: true }, TOKEN),
+    /date/,
+  );
+  await assert.rejects(
+    () => dispatchTool("set_exercise_media", { exercise_id: "Push-Ups", confirm: true }, TOKEN),
     /media/,
   );
   await assert.rejects(
     () =>
       dispatchTool(
         "set_exercise_media",
-        { exercise_id: "Push-Ups", media: [{ url: "http://example.com/a.jpg" }] },
+        { exercise_id: "Push-Ups", media: [{ url: "http://example.com/a.jpg" }], confirm: true },
         TOKEN,
       ),
     /https/,
@@ -618,6 +625,7 @@ test("body, measurement and media tools reject invalid input before any backend 
         {
           exercise_id: "Push-Ups",
           media: [{ url: "https://example.com/a.jpg", type: "audio" }],
+          confirm: true,
         },
         TOKEN,
       ),
@@ -627,7 +635,7 @@ test("body, measurement and media tools reject invalid input before any backend 
     () =>
       dispatchTool(
         "remove_exercise_media",
-        { exercise_id: "Push-Ups", media_id: "not-a-uuid" },
+        { exercise_id: "Push-Ups", media_id: "not-a-uuid", confirm: true },
         TOKEN,
       ),
     /uuid/i,
@@ -744,7 +752,7 @@ test("profile, context and catalog pass body/profile/media extensions through", 
     target_weight_kg: 75,
     bmr_override_kcal: 1800,
   };
-  await dispatchTool("update_profile", profileInput, TOKEN);
+  await dispatchTool("update_profile", { ...profileInput, confirm: true }, TOKEN);
   assert.equal(stub.calls[2].method, "PUT");
   assert.equal(stub.calls[2].pathname, "/api/exercise/profile");
   assert.deepEqual(stub.calls[2].body, profileInput);
@@ -759,6 +767,7 @@ test("profile, context and catalog pass body/profile/media extensions through", 
       activity_level: null,
       target_weight_kg: null,
       bmr_override_kcal: null,
+      confirm: true,
     },
     TOKEN,
   );
@@ -791,20 +800,20 @@ test("media tools map to catalog media endpoints and preserve empty replacement"
       attribution_text: "Demo",
     },
   ];
-  await dispatchTool("set_exercise_media", { exercise_id: "Push-Ups", media }, TOKEN);
+  await dispatchTool("set_exercise_media", { exercise_id: "Push-Ups", media, confirm: true }, TOKEN);
   assert.equal(stub.calls[0].method, "PUT");
   assert.equal(stub.calls[0].pathname, "/api/exercise/catalog/Push-Ups/media");
   assert.deepEqual(stub.calls[0].body, { media });
   assert.equal(stub.calls[0].headers.Authorization, `Bearer ${TOKEN}`);
 
-  await dispatchTool("set_exercise_media", { exercise_id: "custom-1", media: [] }, TOKEN);
+  await dispatchTool("set_exercise_media", { exercise_id: "custom-1", media: [], confirm: true }, TOKEN);
   assert.equal(stub.calls[1].method, "PUT");
   assert.equal(stub.calls[1].pathname, "/api/exercise/catalog/custom-1/media");
   assert.deepEqual(stub.calls[1].body, { media: [] });
 
   await dispatchTool(
     "remove_exercise_media",
-    { exercise_id: "Push-Ups", media_id: MEDIA_ID },
+    { exercise_id: "Push-Ups", media_id: MEDIA_ID, confirm: true },
     TOKEN,
   );
   assert.equal(stub.calls[2].method, "DELETE");

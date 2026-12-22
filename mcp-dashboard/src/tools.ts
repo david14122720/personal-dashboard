@@ -87,6 +87,10 @@ function boolProp(description: string): object {
   return { type: "boolean", description };
 }
 
+function confirmProp(description: string): object {
+  return { type: "boolean", const: true, description };
+}
+
 function intProp(description: string): object {
   return { type: "integer", description };
 }
@@ -361,7 +365,14 @@ const ListCategoriesSchema = z.object({ kind: z.string().optional() });
 
 const EmptySchema = z.object({});
 
-const DeleteByIdSchema = z.object({ id: uuid });
+const ConfirmSchema = z
+  .literal(true)
+  .describe("Must be true to confirm this destructive/irreversible action");
+
+const DeleteByIdSchema = z.object({
+  id: uuid,
+  confirm: ConfirmSchema,
+});
 
 // --- Config FULL (T3): tokens + preferences (backend routes::tokens, routes::me) ---
 // Security: the raw `pd_...` secret travels ONLY in the create_token response
@@ -376,7 +387,7 @@ const CreateTokenSchema = z.object({
 
 const ListTokensSchema = z.object({});
 
-const RevokeTokenSchema = z.object({ id: uuid });
+const RevokeTokenSchema = z.object({ id: uuid, confirm: ConfirmSchema });
 
 const GetPreferencesSchema = z.object({});
 
@@ -478,11 +489,17 @@ const entries: ToolEntry[] = [
   {
     def: {
       name: "delete_account",
-      description: "DELETE /api/accounts/{id}. Deletes an account.",
+      description:
+        "DELETE /api/accounts/{id}. Deletes an account. CONFIRMATION REQUIRED: pass confirm:true because this action is destructive and irreversible.",
       inputSchema: {
         type: "object",
-        properties: { id: strProp("Account UUID") },
-        required: ["id"],
+        properties: {
+          id: strProp("Account UUID"),
+          confirm: confirmProp(
+            "Must be true to confirm deleting this account (destructive and irreversible)",
+          ),
+        },
+        required: ["id", "confirm"],
       },
     },
     schema: DeleteByIdSchema,
@@ -616,11 +633,16 @@ const entries: ToolEntry[] = [
     def: {
       name: "delete_movement",
       description:
-        "DELETE /api/movements/{id}. Deletes a movement and reverses its balance effect atomically. Also the way to remove a transfer (transfers are create/delete only).",
+        "DELETE /api/movements/{id}. Deletes a movement and reverses its balance effect atomically. Also the way to remove a transfer (transfers are create/delete only). CONFIRMATION REQUIRED: pass confirm:true because this action is destructive and irreversible.",
       inputSchema: {
         type: "object",
-        properties: { id: strProp("Movement UUID") },
-        required: ["id"],
+        properties: {
+          id: strProp("Movement UUID"),
+          confirm: confirmProp(
+            "Must be true to confirm deleting this movement (destructive and irreversible)",
+          ),
+        },
+        required: ["id", "confirm"],
       },
     },
     schema: DeleteByIdSchema,
@@ -748,11 +770,17 @@ const entries: ToolEntry[] = [
   {
     def: {
       name: "delete_task",
-      description: "DELETE /api/tasks/{id}. Deletes a task by its UUID.",
+      description:
+        "DELETE /api/tasks/{id}. Deletes a task by its UUID. CONFIRMATION REQUIRED: pass confirm:true because this action is destructive and irreversible.",
       inputSchema: {
         type: "object",
-        properties: { id: strProp("Task UUID") },
-        required: ["id"],
+        properties: {
+          id: strProp("Task UUID"),
+          confirm: confirmProp(
+            "Must be true to confirm deleting this task (destructive and irreversible)",
+          ),
+        },
+        required: ["id", "confirm"],
       },
     },
     schema: DeleteByIdSchema,
@@ -882,11 +910,17 @@ const entries: ToolEntry[] = [
   {
     def: {
       name: "delete_goal",
-      description: "DELETE /api/goals/{id}. Deletes a goal by its UUID.",
+      description:
+        "DELETE /api/goals/{id}. Deletes a goal by its UUID. CONFIRMATION REQUIRED: pass confirm:true because this action is destructive and irreversible.",
       inputSchema: {
         type: "object",
-        properties: { id: strProp("Goal UUID") },
-        required: ["id"],
+        properties: {
+          id: strProp("Goal UUID"),
+          confirm: confirmProp(
+            "Must be true to confirm deleting this goal (destructive and irreversible)",
+          ),
+        },
+        required: ["id", "confirm"],
       },
     },
     schema: DeleteByIdSchema,
@@ -969,11 +1003,17 @@ const entries: ToolEntry[] = [
   {
     def: {
       name: "delete_event",
-      description: "DELETE /api/events/{id}. Deletes an event by its UUID.",
+      description:
+        "DELETE /api/events/{id}. Deletes an event by its UUID. CONFIRMATION REQUIRED: pass confirm:true because this action is destructive and irreversible.",
       inputSchema: {
         type: "object",
-        properties: { id: strProp("Event UUID") },
-        required: ["id"],
+        properties: {
+          id: strProp("Event UUID"),
+          confirm: confirmProp(
+            "Must be true to confirm deleting this event (destructive and irreversible)",
+          ),
+        },
+        required: ["id", "confirm"],
       },
     },
     schema: DeleteByIdSchema,
@@ -1041,11 +1081,17 @@ const entries: ToolEntry[] = [
   {
     def: {
       name: "delete_note",
-      description: "DELETE /api/notes/{id}.",
+      description:
+        "DELETE /api/notes/{id}. Deletes a note by its UUID. CONFIRMATION REQUIRED: pass confirm:true because this action is destructive and irreversible.",
       inputSchema: {
         type: "object",
-        properties: { id: strProp("Note UUID") },
-        required: ["id"],
+        properties: {
+          id: strProp("Note UUID"),
+          confirm: confirmProp(
+            "Must be true to confirm deleting this note (destructive and irreversible)",
+          ),
+        },
+        required: ["id", "confirm"],
       },
     },
     schema: DeleteByIdSchema,
@@ -1155,11 +1201,16 @@ const entries: ToolEntry[] = [
     def: {
       name: "revoke_token",
       description:
-        "DELETE /api/tokens/{id}. Revokes an API token immediately (soft revoke; idempotent — a repeated call returns 200 with the original revoked_at). A revoked token is rejected with 401 on next use. Accepts session or API-token auth. Returns the revoked token metadata (no secret).",
+        "DELETE /api/tokens/{id}. Revokes an API token immediately (soft revoke; idempotent — a repeated call returns 200 with the original revoked_at). A revoked token is rejected with 401 on next use. Accepts session or API-token auth. Returns the revoked token metadata (no secret). CONFIRMATION REQUIRED: pass confirm:true because revoking a token is destructive and irreversible.",
       inputSchema: {
         type: "object",
-        properties: { id: strProp("Token UUID") },
-        required: ["id"],
+        properties: {
+          id: strProp("Token UUID"),
+          confirm: confirmProp(
+            "Must be true to confirm revoking this API token (destructive and irreversible)",
+          ),
+        },
+        required: ["id", "confirm"],
       },
     },
     schema: RevokeTokenSchema,

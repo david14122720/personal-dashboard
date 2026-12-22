@@ -218,6 +218,7 @@ async function main() {
       activity_level: "moderate",
       target_weight_kg: 75,
       bmr_override_kcal: 1800,
+      confirm: true,
     },
     (call) => {
       expectCall(call, "PUT", "/api/exercise/profile", (body) => {
@@ -278,7 +279,7 @@ async function main() {
     });
   });
 
-  await run("delete_exercise", { id: "custom-band" }, (call) => {
+  await run("delete_exercise", { id: "custom-band", confirm: true }, (call) => {
     expectCall(call, "DELETE", "/api/exercise/catalog/custom-band");
   });
 
@@ -336,7 +337,7 @@ async function main() {
     },
   );
 
-  await run("delete_measurement", { date: "2026-10-03" }, (call) => {
+  await run("delete_measurement", { date: "2026-10-03", confirm: true }, (call) => {
     expectCall(call, "DELETE", "/api/exercise/measurements/2026-10-03");
   });
 
@@ -344,6 +345,7 @@ async function main() {
     "set_exercise_media",
     {
       exercise_id: "Push-Ups",
+      confirm: true,
       media: [
         {
           type: "youtube",
@@ -377,7 +379,7 @@ async function main() {
 
   await run(
     "remove_exercise_media",
-    { exercise_id: "Push-Ups", media_id: MEDIA },
+    { exercise_id: "Push-Ups", media_id: MEDIA, confirm: true },
     (call) => {
       expectCall(call, "DELETE", `/api/exercise/catalog/Push-Ups/media/${MEDIA}`);
     },
@@ -431,7 +433,7 @@ async function main() {
 
   await run(
     "workout_replace_items",
-    { workout_id: W, items: [{ phase: "main", exercise_id: "Push-Ups", sets: 3, reps: 12 }] },
+    { workout_id: W, items: [{ phase: "main", exercise_id: "Push-Ups", sets: 3, reps: 12 }], confirm: true },
     (call) => {
       expectCall(call, "PUT", `/api/exercise/workouts/${W}/items`, (body) => {
         eq(body.items.length, 1, "replace_items body");
@@ -464,7 +466,7 @@ async function main() {
     },
   );
 
-  await run("workout_remove_item", { workout_id: W, item_id: ITEM1 }, (call) => {
+  await run("workout_remove_item", { workout_id: W, item_id: ITEM1, confirm: true }, (call) => {
     expectCall(call, "DELETE", `/api/exercise/workouts/${W}/items/${ITEM1}`);
   });
 
@@ -500,7 +502,7 @@ async function main() {
     });
   });
 
-  await run("workout_delete", { workout_id: W }, (call) => {
+  await run("workout_delete", { workout_id: W, confirm: true }, (call) => {
     expectCall(call, "DELETE", `/api/exercise/workouts/${W}`);
   });
 
@@ -572,7 +574,7 @@ async function main() {
     });
   });
 
-  await run("session_delete", { session_id: SESSION }, (call) => {
+  await run("session_delete", { session_id: SESSION, confirm: true }, (call) => {
     expectCall(call, "DELETE", `/api/exercise/sessions/${SESSION}`);
   });
 

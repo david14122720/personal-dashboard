@@ -19,6 +19,9 @@ import {
 import type { McpToolDef, ToolEntry } from "./tools.js";
 
 const uuid = z.uuid();
+const ConfirmSchema = z
+  .literal(true)
+  .describe("Must be true to confirm this destructive/full-replace action");
 
 function fmt(data: unknown): string {
   if (data === undefined) return JSON.stringify({ ok: true }, null, 2);
@@ -149,6 +152,7 @@ const instructionList = z
 // --- Profile ---------------------------------------------------------------
 
 const UpdateProfileSchema = z.strictObject({
+  confirm: ConfirmSchema,
   equipment: EquipmentList.optional(),
   level: z
     .enum(["beginner", "intermediate", "expert"])
@@ -554,6 +558,7 @@ const WorkoutUpdateSchema = z
   });
 
 const ReplaceItemsSchema = z.strictObject({
+  confirm: ConfirmSchema,
   workout_id: uuid.describe("Routine UUID whose items are replaced"),
   items: WorkoutItemsSchema,
 });
@@ -663,6 +668,7 @@ const UpdateItemSchema = z
   });
 
 const RemoveItemSchema = z.strictObject({
+  confirm: ConfirmSchema,
   workout_id: uuid.describe("Routine UUID that owns the item"),
   item_id: uuid.describe("Workout item UUID to remove"),
 });
@@ -740,6 +746,7 @@ const WorkoutSkipSchema = z.strictObject({
 });
 
 const WorkoutDeleteSchema = z.strictObject({
+  confirm: ConfirmSchema,
   workout_id: uuid.describe("Routine UUID to delete"),
 });
 
@@ -910,6 +917,7 @@ const SessionUpdateSchema = z
   });
 
 const SessionDeleteSchema = z.strictObject({
+  confirm: ConfirmSchema,
   session_id: uuid.describe("Session UUID to delete explicitly"),
 });
 
@@ -1013,6 +1021,7 @@ const UpdateMeasurementSchema = z
   });
 
 const DeleteMeasurementSchema = z.strictObject({
+  confirm: ConfirmSchema,
   date: CalendarDate.describe("Measurement date YYYY-MM-DD to delete"),
 });
 
@@ -1054,6 +1063,7 @@ const ExerciseMediaItemSchema = z.strictObject({
 });
 
 const SetExerciseMediaSchema = z.strictObject({
+  confirm: ConfirmSchema,
   exercise_id: ExerciseId.describe("Catalog exercise id to attach media to (e.g. \"Push-Ups\" or a custom id)"),
   media: z
     .array(ExerciseMediaItemSchema)
@@ -1064,6 +1074,7 @@ const SetExerciseMediaSchema = z.strictObject({
 });
 
 const RemoveExerciseMediaSchema = z.strictObject({
+  confirm: ConfirmSchema,
   exercise_id: ExerciseId.describe("Catalog exercise id that owns the media"),
   media_id: uuid.describe("Caller-owned manual media UUID to remove (from get_exercise/search_catalog media[])"),
 });
@@ -1082,6 +1093,10 @@ function i(description: string, extra: JsonProp = {}): JsonProp {
 
 function b(description: string, extra: JsonProp = {}): JsonProp {
   return { type: "boolean", description, ...extra };
+}
+
+function confirmProp(description: string): JsonProp {
+  return { type: "boolean", const: true, description };
 }
 
 function enumProp(description: string, values: (string | null)[], extra: JsonProp = {}): JsonProp {
@@ -1388,10 +1403,13 @@ export const exerciseEntries: ToolEntry[] = [
   ),
   entry(
     "update_profile",
-    "PUT /api/exercise/profile. FULL-REPLACE upsert of the exercise profile: omitted fields are cleared/null (ALWAYS call get_profile first and send the complete merged profile, preserving existing fields). Extends the profile with body fields: height_cm (50-250 cm), birth_date (YYYY-MM-DD, after 1900-01-01 and not future), sex_for_formula (male|female; used ONLY in the Mifflin-St Jeor BMR formula; or provide bmr_override_kcal), activity_level (sedentary|light|moderate|high|very_high), target_weight_kg (20-500 kg), bmr_override_kcal (500-10000, manual BMR that overrides the formula and is labeled manual). Existing fields: equipment, level beginner|intermediate|expert, goals, limitations, days_per_week 1-7, default_minutes 1-600, notes. Nullable body fields accept null to clear. profile_complete now requires height_cm, a current weight measurement (log_weight), birth_date and (sex_for_formula OR bmr_override_kcal). Example: {\"equipment\":[\"mat\",\"bands\",\"dumbbell\"],\"level\":\"beginner\",\"goals\":\"fuerza en casa\",\"limitations\":\"Ninguna\",\"days_per_week\":4,\"default_minutes\":20,\"height_cm\":175,\"birth_date\":\"1996-05-10\",\"sex_for_formula\":\"male\",\"activity_level\":\"moderate\",\"target_weight_kg\":75,\"bmr_override_kcal\":null}.",
+    "PUT /api/exercise/profile. CONFIRMATION REQUIRED: pass confirm:true because this PUT is a full-replace upsert that clears omitted fields. FULL-REPLACE upsert of the exercise profile: omitted fields are cleared/null (ALWAYS call get_profile first and send the complete merged profile, preserving existing fields). Extends the profile with body fields: height_cm (50-250 cm), birth_date (YYYY-MM-DD, after 1900-01-01 and not future), sex_for_formula (male|female; used ONLY in the Mifflin-St Jeor BMR formula; or provide bmr_override_kcal), activity_level (sedentary|light|moderate|high|very_high), target_weight_kg (20-500 kg), bmr_override_kcal (500-10000, manual BMR that overrides the formula and is labeled manual). Existing fields: equipment, level beginner|intermediate|expert, goals, limitations, days_per_week 1-7, default_minutes 1-600, notes. Nullable body fields accept null to clear. profile_complete now requires height_cm, a current weight measurement (log_weight), birth_date and (sex_for_formula OR bmr_override_kcal). Example: {\"equipment\":[\"mat\",\"bands\",\"dumbbell\"],\"level\":\"beginner\",\"goals\":\"fuerza en casa\",\"limitations\":\"Ninguna\",\"days_per_week\":4,\"default_minutes\":20,\"height_cm\":175,\"birth_date\":\"1996-05-10\",\"sex_for_formula\":\"male\",\"activity_level\":\"moderate\",\"target_weight_kg\":75,\"bmr_override_kcal\":null}.",
     {
       type: "object",
       properties: {
+        confirm: confirmProp(
+          "Must be true to confirm this full-replace profile update (omitted fields are cleared)",
+        ),
         equipment: jsonEquipment,
         level: enumProp("Training level: beginner|intermediate|expert", [
           "beginner",
@@ -1434,9 +1452,11 @@ export const exerciseEntries: ToolEntry[] = [
           { minimum: 500, maximum: 10_000, examples: [1800] },
         ),
       },
+      required: ["confirm"],
     },
     UpdateProfileSchema,
-    async (args, token) => fmt(await apiPut("/exercise/profile", args, token)),
+    async (args, token) =>
+      fmt(await apiPut("/exercise/profile", omitKeys(args, ["confirm"]), token)),
   ),
 
   // ----- Catalog -----
@@ -1580,15 +1600,18 @@ export const exerciseEntries: ToolEntry[] = [
   ),
   entry(
     "delete_exercise",
-    "DELETE /api/exercise/catalog/{id}. Deletes a CUSTOM exercise only (source='custom', owned by caller). Dataset rows cannot be deleted: the backend rejects them with a corrective 422 — deactivate with upsert_exercise {id, active:false} instead. Items referencing the custom exercise keep history via snapshot/backfilled names.",
+    "DELETE /api/exercise/catalog/{id}. Deletes a CUSTOM exercise only (source='custom', owned by caller). Dataset rows cannot be deleted: the backend rejects them with a corrective 422 — deactivate with upsert_exercise {id, active:false} instead. Items referencing the custom exercise keep history via snapshot/backfilled names. CONFIRMATION REQUIRED: pass confirm:true because this action is destructive and irreversible.",
     {
       type: "object",
       properties: {
         id: s("Custom catalog exercise id", { minLength: 1, maxLength: 128 }),
+        confirm: confirmProp(
+          "Must be true to confirm deleting this custom exercise (destructive and irreversible)",
+        ),
       },
-      required: ["id"],
+      required: ["id", "confirm"],
     },
-    z.strictObject({ id: ExerciseId }),
+    z.strictObject({ confirm: ConfirmSchema, id: ExerciseId }),
     async (args, token) =>
       fmt(await apiDelete(`/exercise/catalog/${encodeURIComponent(args.id)}`, token)),
   ),
@@ -1704,14 +1727,17 @@ export const exerciseEntries: ToolEntry[] = [
   ),
   entry(
     "workout_replace_items",
-    "PUT /api/exercise/workouts/{id}/items. Replaces the routine's entire item list atomically with items[] (same item rules as workout_create: exercise_id or custom_name, reps or duration_seconds; positions default to array indices). Returns the updated routine plus warnings[].",
+    "PUT /api/exercise/workouts/{id}/items. Replaces the routine's entire item list atomically with items[] (same item rules as workout_create: exercise_id or custom_name, reps or duration_seconds; positions default to array indices). Returns the updated routine plus warnings[]. CONFIRMATION REQUIRED: pass confirm:true because this PUT is a full-replace of the routine's item list.",
     {
       type: "object",
       properties: {
         workout_id: jsonUuid("Routine UUID whose items are replaced"),
         items: jsonWorkoutItemsArray,
+        confirm: confirmProp(
+          "Must be true to confirm replacing the entire routine item list (full-replace)",
+        ),
       },
-      required: ["workout_id", "items"],
+      required: ["workout_id", "items", "confirm"],
     },
     ReplaceItemsSchema,
     async (args, token) =>
@@ -1772,14 +1798,17 @@ export const exerciseEntries: ToolEntry[] = [
   ),
   entry(
     "workout_remove_item",
-    "DELETE /api/exercise/workouts/{id}/items/{item_id}. Removes one item from the routine and compacts the remaining positions. Returns {ok:true} on success.",
+    "DELETE /api/exercise/workouts/{id}/items/{item_id}. Removes one item from the routine and compacts the remaining positions. Returns {ok:true} on success. CONFIRMATION REQUIRED: pass confirm:true because removing an item is destructive and irreversible.",
     {
       type: "object",
       properties: {
         workout_id: jsonUuid("Routine UUID that owns the item"),
         item_id: jsonUuid("Workout item UUID to remove"),
+        confirm: confirmProp(
+          "Must be true to confirm removing this routine item (destructive and irreversible)",
+        ),
       },
-      required: ["workout_id", "item_id"],
+      required: ["workout_id", "item_id", "confirm"],
     },
     RemoveItemSchema,
     async (args, token) =>
@@ -1883,13 +1912,16 @@ export const exerciseEntries: ToolEntry[] = [
   ),
   entry(
     "workout_delete",
-    "DELETE /api/exercise/workouts/{id}. Deletes a routine. Finished session history is preserved (workout link becomes null); refused while an open session exists. Returns {ok:true} on success.",
+    "DELETE /api/exercise/workouts/{id}. Deletes a routine. Finished session history is preserved (workout link becomes null); refused while an open session exists. Returns {ok:true} on success. CONFIRMATION REQUIRED: pass confirm:true because this action is destructive and irreversible.",
     {
       type: "object",
       properties: {
         workout_id: jsonUuid("Routine UUID to delete"),
+        confirm: confirmProp(
+          "Must be true to confirm deleting this routine (destructive and irreversible)",
+        ),
       },
-      required: ["workout_id"],
+      required: ["workout_id", "confirm"],
     },
     WorkoutDeleteSchema,
     async (args, token) =>
@@ -2104,13 +2136,16 @@ export const exerciseEntries: ToolEntry[] = [
   ),
   entry(
     "session_delete",
-    "DELETE /api/exercise/sessions/{id}. Explicitly deletes a session (parity with the UI/backend; sessions are never auto-deleted). Set logs cascade; deleting an open session resets its routine to planned. Finished history is only removed by this explicit call. Returns {ok:true}.",
+    "DELETE /api/exercise/sessions/{id}. Explicitly deletes a session (parity with the UI/backend; sessions are never auto-deleted). Set logs cascade; deleting an open session resets its routine to planned. Finished history is only removed by this explicit call. Returns {ok:true}. CONFIRMATION REQUIRED: pass confirm:true because this action is destructive and irreversible.",
     {
       type: "object",
       properties: {
         session_id: jsonUuid("Session UUID to delete explicitly"),
+        confirm: confirmProp(
+          "Must be true to confirm deleting this session (destructive and irreversible)",
+        ),
       },
-      required: ["session_id"],
+      required: ["session_id", "confirm"],
     },
     SessionDeleteSchema,
     async (args, token) =>
@@ -2306,13 +2341,16 @@ export const exerciseEntries: ToolEntry[] = [
   ),
   entry(
     "delete_measurement",
-    "DELETE /api/exercise/measurements/{date}. Deletes the caller's measurement for the given date (YYYY-MM-DD). Returns {ok:true} on success; a missing measurement answers 404. This cannot be undone.",
+    "DELETE /api/exercise/measurements/{date}. Deletes the caller's measurement for the given date (YYYY-MM-DD). Returns {ok:true} on success; a missing measurement answers 404. This cannot be undone. CONFIRMATION REQUIRED: pass confirm:true because this action is destructive and irreversible.",
     {
       type: "object",
       properties: {
         date: jsonDate("Measurement date YYYY-MM-DD to delete (required)"),
+        confirm: confirmProp(
+          "Must be true to confirm deleting this measurement (destructive and irreversible)",
+        ),
       },
-      required: ["date"],
+      required: ["date", "confirm"],
     },
     DeleteMeasurementSchema,
     async (args, token) =>
@@ -2324,10 +2362,13 @@ export const exerciseEntries: ToolEntry[] = [
   // ----- Exercise media -----
   entry(
     "set_exercise_media",
-    "PUT /api/exercise/catalog/{exercise_id}/media. Replaces the caller-owned manual media list for one exercise (curated global rows are preserved). media[] items: type? (image|gif|video|youtube; inferred from URL when omitted), url (required), source?, license?, attribution_text? (max 20 items). Only https:// URLs on allowed hosts are accepted: youtube.com, youtu.be, youtube-nocookie.com, cdn.jsdelivr.net, raw.githubusercontent.com, upload.wikimedia.org and own storage; YouTube URLs are normalized to https://www.youtube-nocookie.com/embed/<id> with type youtube. The server NEVER downloads or fetches the URLs: it only stores the URL string and the browser loads it. Passing an empty media array ([]) clears the caller's manual media. Returns the full visible media list (curated + caller-owned). Example: {\"exercise_id\":\"Push-Ups\",\"media\":[{\"type\":\"youtube\",\"url\":\"https://www.youtube.com/watch?v=dQw4w9WgXcQ\",\"source\":\"manual\",\"license\":\"CC BY-SA 4.0\",\"attribution_text\":\"Demo\"}]}.",
+    "PUT /api/exercise/catalog/{exercise_id}/media. CONFIRMATION REQUIRED: pass confirm:true because this PUT is a full-replace of the caller-owned media list ([] clears it). Replaces the caller-owned manual media list for one exercise (curated global rows are preserved). media[] items: type? (image|gif|video|youtube; inferred from URL when omitted), url (required), source?, license?, attribution_text? (max 20 items). Only https:// URLs on allowed hosts are accepted: youtube.com, youtu.be, youtube-nocookie.com, cdn.jsdelivr.net, raw.githubusercontent.com, upload.wikimedia.org and own storage; YouTube URLs are normalized to https://www.youtube-nocookie.com/embed/<id> with type youtube. The server NEVER downloads or fetches the URLs: it only stores the URL string and the browser loads it. Passing an empty media array ([]) clears the caller's manual media. Returns the full visible media list (curated + caller-owned). Example: {\"exercise_id\":\"Push-Ups\",\"media\":[{\"type\":\"youtube\",\"url\":\"https://www.youtube.com/watch?v=dQw4w9WgXcQ\",\"source\":\"manual\",\"license\":\"CC BY-SA 4.0\",\"attribution_text\":\"Demo\"}]}.",
     {
       type: "object",
       properties: {
+        confirm: confirmProp(
+          "Must be true to confirm replacing the caller-owned media list (full-replace; [] clears it)",
+        ),
         exercise_id: s("Catalog exercise id to attach media to (e.g. \"Push-Ups\" or a custom id)", {
           minLength: 1,
           maxLength: 128,
@@ -2352,7 +2393,7 @@ export const exerciseEntries: ToolEntry[] = [
           },
         ),
       },
-      required: ["exercise_id", "media"],
+      required: ["exercise_id", "media", "confirm"],
     },
     SetExerciseMediaSchema,
     async (args, token) =>
@@ -2366,7 +2407,7 @@ export const exerciseEntries: ToolEntry[] = [
   ),
   entry(
     "remove_exercise_media",
-    "DELETE /api/exercise/catalog/{exercise_id}/media/{media_id}. Removes one caller-owned manual media row from an exercise. Curated/global media rows cannot be deleted (backend answers 403); foreign or missing rows answer 404 so no other user's data is exposed. Get media ids from get_exercise or search_catalog media[]. Returns {ok:true} on success.",
+    "DELETE /api/exercise/catalog/{exercise_id}/media/{media_id}. Removes one caller-owned manual media row from an exercise. Curated/global media rows cannot be deleted (backend answers 403); foreign or missing rows answer 404 so no other user's data is exposed. Get media ids from get_exercise or search_catalog media[]. Returns {ok:true} on success. CONFIRMATION REQUIRED: pass confirm:true because removing media is destructive and irreversible.",
     {
       type: "object",
       properties: {
@@ -2376,8 +2417,11 @@ export const exerciseEntries: ToolEntry[] = [
           examples: ["Push-Ups"],
         }),
         media_id: jsonUuid("Caller-owned manual media UUID to remove (from media[])"),
+        confirm: confirmProp(
+          "Must be true to confirm removing this exercise media (destructive and irreversible)",
+        ),
       },
-      required: ["exercise_id", "media_id"],
+      required: ["exercise_id", "media_id", "confirm"],
     },
     RemoveExerciseMediaSchema,
     async (args, token) =>
