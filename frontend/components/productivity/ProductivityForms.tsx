@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useSWRConfig } from "swr";
 import { t } from "@/lib/i18n";
 import {
@@ -112,15 +112,18 @@ export function TaskForm({
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
   const [pending, setPending] = useState(false);
+  const pendingRef = useRef(false);
 
   async function handleSubmit(event: React.FormEvent): Promise<void> {
     event.preventDefault();
+    if (pendingRef.current) return;
     setError(null);
     setSaved(false);
     if (!title.trim()) {
       setError(t("productivity.requiredError"));
       return;
     }
+    pendingRef.current = true;
     setPending(true);
     try {
       const payload = {
@@ -145,6 +148,7 @@ export function TaskForm({
     } catch {
       setError(t("productivity.saveFailed"));
     } finally {
+      pendingRef.current = false;
       setPending(false);
     }
   }
@@ -245,15 +249,18 @@ export function GoalForm({
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
   const [pending, setPending] = useState(false);
+  const pendingRef = useRef(false);
 
   async function handleSubmit(event: React.FormEvent): Promise<void> {
     event.preventDefault();
+    if (pendingRef.current) return;
     setError(null);
     setSaved(false);
     if (!name.trim() || !area) {
       setError(t("productivity.requiredError"));
       return;
     }
+    pendingRef.current = true;
     setPending(true);
     try {
       const payload = {
@@ -279,6 +286,7 @@ export function GoalForm({
     } catch {
       setError(t("productivity.saveFailed"));
     } finally {
+      pendingRef.current = false;
       setPending(false);
     }
   }
@@ -391,9 +399,11 @@ export function EventForm({
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
   const [pending, setPending] = useState(false);
+  const pendingRef = useRef(false);
 
   async function handleSubmit(event: React.FormEvent): Promise<void> {
     event.preventDefault();
+    if (pendingRef.current) return;
     setError(null);
     setSaved(false);
     const startsAtIso = fromDateTimeLocalInput(startsAt);
@@ -401,6 +411,7 @@ export function EventForm({
       setError(t("productivity.requiredError"));
       return;
     }
+    pendingRef.current = true;
     setPending(true);
     try {
       const payload = {
@@ -425,6 +436,7 @@ export function EventForm({
     } catch {
       setError(t("productivity.saveFailed"));
     } finally {
+      pendingRef.current = false;
       setPending(false);
     }
   }
@@ -518,15 +530,18 @@ export function NoteForm({
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
   const [pending, setPending] = useState(false);
+  const pendingRef = useRef(false);
 
   async function handleSubmit(event: React.FormEvent): Promise<void> {
     event.preventDefault();
+    if (pendingRef.current) return;
     setError(null);
     setSaved(false);
     if (!title.trim()) {
       setError(t("productivity.requiredError"));
       return;
     }
+    pendingRef.current = true;
     setPending(true);
     try {
       const payload = {
@@ -550,6 +565,7 @@ export function NoteForm({
     } catch {
       setError(t("productivity.saveFailed"));
     } finally {
+      pendingRef.current = false;
       setPending(false);
     }
   }

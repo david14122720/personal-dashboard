@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { SWRConfig } from "swr";
 import type { EventWire } from "@/lib/api/productivity";
@@ -52,9 +52,18 @@ let events: EventWire[] = [];
 let eventsPending = false;
 /** Every URL the screen actually requested, in order. */
 let requested: string[] = [];
+let tasksFixture: Array<Record<string, unknown>> = [];
+let notesFixture: Array<Record<string, unknown>> = [];
+let patchTaskFailure = false;
+let patchNoteFailure = false;
+const seenPatches: string[] = [];
 
-function json(data: unknown): Response {
-  return { ok: true, status: 200, json: async () => data } as Response;
+function json(data: unknown, status = 200): Response {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => data,
+  } as Response;
 }
 
 /** Backend-shaped `from`/`to` predicate: a reopened bounded read answers with a
@@ -79,14 +88,32 @@ function toUrl(input: RequestInfo | URL): URL {
   return new URL(input.url, window.location.origin);
 }
 
-const fetchMock = vi.fn((input: RequestInfo | URL) => {
+const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
   const url = toUrl(input);
+  const method = (init?.method ?? "GET").toUpperCase();
   requested.push(url.toString());
   if (url.pathname === "/api/events") {
     if (eventsPending) return new Promise<Response>(() => {});
     return Promise.resolve(json(ranged(url.searchParams.get("from"), url.searchParams.get("to"))));
   }
-  // Goals, tasks and the notes search stay empty: only the today KPI is pinned here.
+  if (url.pathname === "/api/tasks") return Promise.resolve(json(tasksFixture));
+  if (url.pathname.startsWith("/api/tasks/") && method === "PATCH") {
+    seenPatches.push(url.pathname);
+    if (patchTaskFailure) {
+      return Promise.resolve(json({ code: "INTERNAL_ERROR", message: "boom" }, 500));
+    }
+    return Promise.resolve(json({ ...tasksFixture[0], status: "completed" }));
+  }
+  if (url.pathname === "/api/notes/search") return Promise.resolve(json(notesFixture));
+  if (url.pathname.startsWith("/api/notes/") && method === "PATCH") {
+    seenPatches.push(url.pathname);
+    if (patchNoteFailure) {
+      return Promise.resolve(json({ code: "INTERNAL_ERROR", message: "boom" }, 500));
+    }
+    return Promise.resolve(json({ ...notesFixture[0], is_pinned: true }));
+  }
+  // Goals and the other untouched reads stay empty: only the pinned fixtures
+  // above feed the error-path tests.
   return Promise.resolve(json([]));
 });
 vi.stubGlobal("fetch", fetchMock);
@@ -114,6 +141,11 @@ beforeEach(() => {
   events = eventsFixture();
   eventsPending = false;
   requested = [];
+  tasksFixture = [];
+  notesFixture = [];
+  patchTaskFailure = false;
+  patchNoteFailure = false;
+  seenPatches.length = 0;
   fetchMock.mockClear();
 });
 
@@ -153,5 +185,57 @@ describe("S18 · la pantalla de productividad lee /events una sola vez", () => {
     // zero-valued KPI, and the pending read is still the only events request.
     expect(screen.queryByText(t("productivity.kpiTodayEvents"))).not.toBeInTheDocument();
     expect(eventsRequests()).toEqual([EVENTS_URL]);
+  });
+});
+
+describe("E4 task toggle and note pin error handling", () => {
+  it("surfaces a task toggle failure as the save error", async () => {
+    tasksFixture = [
+      {
+        id: "t1",
+        title: "Buy shoes",
+        description: null,
+        priority: "high",
+        status: "pending",
+        due_date: null,
+        completed_at: null,
+        goal_id: null,
+        sort_order: 0,
+      },
+    ];
+    patchTaskFailure = true;
+    renderScreens();
+
+    const section = await screen.findByRole("region", { name: t("productivity.tasks") });
+    const checkbox = await within(section).findByRole("checkbox", {
+      name: "Completar Buy shoes",
+    });
+    fireEvent.click(checkbox);
+
+    expect(await screen.findByText(t("productivity.saveFailed"))).toBeInTheDocument();
+    expect(screen.queryByText(t("productivity.deleteFailed"))).not.toBeInTheDocument();
+    expect(seenPatches).toEqual(["/api/tasks/t1"]);
+  });
+
+  it("surfaces a note pin failure with the save message, not the delete message", async () => {
+    notesFixture = [
+      {
+        id: "n1",
+        title: "Plan",
+        body: "x",
+        is_markdown: true,
+        is_pinned: false,
+        updated_at: "2026-09-09T10:00:00Z",
+      },
+    ];
+    patchNoteFailure = true;
+    renderScreens();
+
+    const section = await screen.findByRole("region", { name: t("productivity.notes") });
+    fireEvent.click(await within(section).findByRole("button", { name: "Fijar Plan" }));
+
+    expect(await screen.findByText(t("productivity.saveFailed"))).toBeInTheDocument();
+    expect(screen.queryByText(t("productivity.deleteFailed"))).not.toBeInTheDocument();
+    expect(seenPatches).toEqual(["/api/notes/n1"]);
   });
 });

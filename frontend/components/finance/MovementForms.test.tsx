@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
@@ -607,5 +607,117 @@ describe("TransferModal", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     expect(document.activeElement).toBe(opener);
     expect(transfers).toHaveLength(0);
+  });
+});
+
+describe("E5 movement submit/create/action guards", () => {
+  it("MovementModal saves once when the form is submitted twice in the same tick", async () => {
+    const releases: Array<() => void> = [];
+    server.use(
+      http.post("http://test.local/api/movements", async ({ request }) => {
+        posted.push(await request.json());
+        await new Promise<void>((resolve) => releases.push(resolve));
+        return HttpResponse.json({ id: "m1" }, { status: 201 });
+      }),
+    );
+    render(<Harness />);
+    fireEvent.change(screen.getByLabelText("Monto (COP)"), { target: { value: "25000" } });
+    fireEvent.change(screen.getByLabelText("Cuenta"), { target: { value: "a1" } });
+    fireEvent.change(screen.getByLabelText("Categoría"), { target: { value: "c1" } });
+    const form = screen.getByRole("dialog").querySelector("form");
+    expect(form).not.toBeNull();
+    act(() => {
+      form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await waitFor(() => expect(releases.length).toBeGreaterThan(0));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(releases).toHaveLength(1);
+    expect(posted).toHaveLength(1);
+    await act(async () => {
+      releases.forEach((resolve) => resolve());
+    });
+    expect(await screen.findByRole("status")).toHaveTextContent("Movimiento guardado.");
+  });
+
+  it("MovementModal deletes once when the confirm action is clicked twice in the same tick", async () => {
+    let deleteAttempts = 0;
+    const releases: Array<() => void> = [];
+    server.use(
+      http.delete("http://test.local/api/movements/m1", async () => {
+        deleteAttempts += 1;
+        await new Promise<void>((resolve) => releases.push(resolve));
+        return new HttpResponse(null, { status: 204 });
+      }),
+    );
+    render(
+      <SWRConfig value={{ provider: () => new Map(), dedupingInterval: 0 }}>
+        <MovementModal
+          mode={{
+            kind: "edit",
+            movement: {
+              id: "m1",
+              direction: "expense",
+              amount: "25000.00",
+              occurred_on: "2026-09-24",
+              description: null,
+              account_id: "a1",
+              category_id: "c1",
+            },
+          }}
+          accounts={accounts}
+          categories={categories}
+          onClose={() => undefined}
+        />
+      </SWRConfig>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Eliminar" }));
+    const dialog = screen.getByRole("dialog");
+    const confirmDelete = within(dialog).getByRole("button", { name: "Eliminar" });
+    act(() => {
+      confirmDelete.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+      confirmDelete.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    });
+    await waitFor(() => expect(deleteAttempts).toBeGreaterThan(0));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(deleteAttempts).toBe(1);
+    await act(async () => {
+      releases.forEach((resolve) => resolve());
+    });
+    expect(await screen.findByRole("status")).toHaveTextContent("Movimiento eliminado.");
+  });
+
+  it("TransferModal saves once when the form is submitted twice in the same tick", async () => {
+    const releases: Array<() => void> = [];
+    server.use(
+      http.post("http://test.local/api/movements/transfer", async ({ request }) => {
+        transfers.push(await request.json());
+        await new Promise<void>((resolve) => releases.push(resolve));
+        return HttpResponse.json({ id: "t1", direction: "transfer" }, { status: 201 });
+      }),
+    );
+    render(<TransferHarness initialFromAccountId="a1" />);
+    fireEvent.change(screen.getByLabelText("Cuenta destino"), { target: { value: "a2" } });
+    fireEvent.change(screen.getByLabelText("Monto (COP)"), { target: { value: "25000" } });
+    const form = screen.getByRole("dialog").querySelector("form");
+    expect(form).not.toBeNull();
+    act(() => {
+      form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await waitFor(() => expect(releases.length).toBeGreaterThan(0));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(releases).toHaveLength(1);
+    expect(transfers).toHaveLength(1);
+    await act(async () => {
+      releases.forEach((resolve) => resolve());
+    });
+    expect(await screen.findByRole("status")).toHaveTextContent("Transferencia registrada.");
   });
 });

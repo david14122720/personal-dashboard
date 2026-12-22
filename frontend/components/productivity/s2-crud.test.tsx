@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
@@ -352,5 +352,67 @@ describe("S2 metas: crear con categoría por selector y progreso visible", () =>
         expect.stringContaining("/notes"),
       ]),
     );
+  });
+});
+
+describe("E5 productivity form submit guards", () => {
+  async function settle(): Promise<void> {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+  }
+  function submitTwice(form: HTMLElement): void {
+    act(() => {
+      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+  }
+
+  it("TaskForm creates once on a double submit", async () => {
+    renderWithSWR(<TaskForm goals={goals} />);
+    const form = await screen.findByRole("form", { name: "Nueva tarea" });
+    fireEvent.change(within(form).getByLabelText("Título"), { target: { value: "Una vez" } });
+    submitTwice(form);
+    expect(await within(form).findByText("Guardado.")).toBeInTheDocument();
+    await settle();
+    expect(seenPosts).toHaveLength(1);
+    expect(seenPosts[0].url).toContain("/tasks");
+  });
+
+  it("GoalForm creates once on a double submit", async () => {
+    renderWithSWR(<GoalForm />);
+    const form = await screen.findByRole("form", { name: "Nueva meta" });
+    fireEvent.change(within(form).getByLabelText("Nombre"), { target: { value: "Una meta" } });
+    fireEvent.change(within(form).getByLabelText("Categoría"), { target: { value: "salud" } });
+    submitTwice(form);
+    expect(await within(form).findByText("Guardado.")).toBeInTheDocument();
+    await settle();
+    expect(seenPosts).toHaveLength(1);
+    expect(seenPosts[0].url).toContain("/goals");
+  });
+
+  it("EventForm creates once on a double submit", async () => {
+    renderWithSWR(<EventForm />);
+    const form = await screen.findByRole("form", { name: "Nuevo evento" });
+    fireEvent.change(within(form).getByLabelText("Título"), { target: { value: "Un evento" } });
+    fireEvent.change(within(form).getByLabelText("Fecha y hora"), {
+      target: { value: "2026-09-10T10:00" },
+    });
+    submitTwice(form);
+    expect(await within(form).findByText("Guardado.")).toBeInTheDocument();
+    await settle();
+    expect(seenPosts).toHaveLength(1);
+    expect(seenPosts[0].url).toContain("/events");
+  });
+
+  it("NoteForm creates once on a double submit", async () => {
+    renderWithSWR(<NoteForm />);
+    const form = await screen.findByRole("form", { name: "Nueva nota" });
+    fireEvent.change(within(form).getByLabelText("Título"), { target: { value: "Una nota" } });
+    submitTwice(form);
+    expect(await within(form).findByText("Guardado.")).toBeInTheDocument();
+    await settle();
+    expect(seenPosts).toHaveLength(1);
+    expect(seenPosts[0].url).toContain("/notes");
   });
 });

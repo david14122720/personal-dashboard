@@ -111,6 +111,7 @@ export function MovementModal({
   const amountRef = useRef<HTMLInputElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
   const closedRef = useRef(false);
+  const savingRef = useRef(false);
 
   // The ledger behind the modal must not scroll while the modal is open.
   useBodyScrollLock(true);
@@ -162,12 +163,14 @@ export function MovementModal({
   }
 
   async function save(): Promise<void> {
+    if (savingRef.current) return;
     const failure = validate();
     if (failure) {
       setError(failure);
       return;
     }
     const wire = normalizeManualAmount(amount) as string;
+    savingRef.current = true;
     setSaving(true);
     setError(null);
     try {
@@ -190,12 +193,14 @@ export function MovementModal({
     } catch (err) {
       setError(serverMessage(err, t("finance.saveFailed")));
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   }
 
   async function remove(): Promise<void> {
-    if (!initial) return;
+    if (!initial || savingRef.current) return;
+    savingRef.current = true;
     setSaving(true);
     setError(null);
     try {
@@ -206,6 +211,7 @@ export function MovementModal({
     } catch (err) {
       setError(serverMessage(err, t("finance.deleteFailed")));
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   }
@@ -430,6 +436,7 @@ export function TransferModal({
   const amountRef = useRef<HTMLInputElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
   const closedRef = useRef(false);
+  const savingRef = useRef(false);
 
   // The ledger behind the modal must not scroll while the modal is open.
   useBodyScrollLock(true);
@@ -486,12 +493,14 @@ export function TransferModal({
   }
 
   async function save(): Promise<void> {
+    if (savingRef.current) return;
     const failure = validate();
     if (failure) {
       setError(failure);
       return;
     }
     const wire = normalizeManualAmount(amount) as string;
+    savingRef.current = true;
     setSaving(true);
     setError(null);
     try {
@@ -507,6 +516,7 @@ export function TransferModal({
     } catch (err) {
       setError(serverMessage(err, t("finance.saveFailed")));
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   }

@@ -623,11 +623,14 @@ export default function ProductivityScreens() {
   ].slice(0, 2);
 
   async function handleToggle(task: TaskWire) {
+    setActionError(null);
     setTogglingId(task.id);
     try {
       await patchTaskStatus(task.id, task.status === "completed" ? "pending" : "completed");
       await mutate(TASKS_KEY);
       await mutate(GOALS_KEY);
+    } catch {
+      setActionError(t("productivity.saveFailed"));
     } finally {
       setTogglingId(null);
     }
@@ -696,7 +699,7 @@ export default function ProductivityScreens() {
       await updateNote(note.id, { is_pinned: !note.is_pinned });
       revalidateProductivity(mutate);
     } catch {
-      setActionError(t("productivity.deleteFailed"));
+      setActionError(t("productivity.saveFailed"));
     } finally {
       setPinningId(null);
     }

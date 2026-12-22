@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { MovementSummaryWire, MovementWire } from "@/lib/api/finance";
 import { currentPeriodRange } from "@/lib/finance/finance";
@@ -89,6 +89,7 @@ const mock = vi.hoisted(() => ({
   summary: vi.fn(),
   movements: vi.fn(),
   movementsRange: vi.fn(),
+  patchAccount: vi.fn(),
 }));
 
 /** S10: SWR returns the same data reference until the read really changes, so
@@ -130,6 +131,7 @@ vi.mock("@/lib/api/finance", async (importOriginal) => {
     useMovements: () => mock.movements(),
     useMovementsRange: (range: unknown) => mock.movementsRange(range),
     useMovementsSummary: (query: unknown) => mock.summary(query),
+    patchAccount: (...args: unknown[]) => mock.patchAccount(...args),
   };
 });
 
@@ -162,6 +164,8 @@ const SEPTEMBER_LEDGER: MovementWire[] = [
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mock.patchAccount.mockReset();
+  mock.patchAccount.mockResolvedValue({});
   // S10: each test starts with empty Profiler counters, so a mount count of 1
   // in one test can never be inflated by the renders of the previous one.
   probe.reset();
@@ -331,5 +335,30 @@ describe("S10 re-render budget de KPIs y gráficos (React Profiler)", () => {
 
     expect(within(kpis).getByText("$ 99.000")).toBeInTheDocument();
     expect(probe.updates()).toEqual({ "finance-kpis": 1 });
+  });
+});
+
+describe("E5 balance edit save guard", () => {
+  it("saves the balance once when the action is clicked twice in the same tick", async () => {
+    let resolvePatch!: (value: unknown) => void;
+    mock.patchAccount.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolvePatch = resolve;
+        }),
+    );
+    render(<FinanceScreens />);
+    fireEvent.click(screen.getByRole("button", { name: "Editar saldo de Billetera" }));
+    const input = screen.getByRole("textbox", { name: "Editar saldo de Billetera" });
+    fireEvent.change(input, { target: { value: "700000.00" } });
+    const save = screen.getByRole("button", { name: "Guardar" });
+    act(() => {
+      save.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+      save.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    });
+    expect(mock.patchAccount).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      resolvePatch({});
+    });
   });
 });

@@ -193,6 +193,7 @@ export function AccountBalanceEdit({
   const [draft, setDraft] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
   const handledToken = useRef(0);
   const currentLabel = formatMoney(account.balance, { locale, currency: account.currency });
   const tileClass = account.isSavings ? deck.accountTileSavings : deck.accountTile;
@@ -222,10 +223,12 @@ export function AccountBalanceEdit({
   }
 
   async function save() {
+    if (savingRef.current) return;
     if (!isValidBalanceInput(draft)) {
       setError(t("finance.balanceInvalid"));
       return;
     }
+    savingRef.current = true;
     setSaving(true);
     setError(null);
     try {
@@ -241,6 +244,7 @@ export function AccountBalanceEdit({
     } catch {
       setError(t("finance.saveFailed"));
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   }

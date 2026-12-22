@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import DeckCard from "@/components/dashboard/DeckCard";
 import { deck } from "@/components/ui/deckStyles";
 import { t } from "@/lib/i18n";
@@ -34,6 +34,10 @@ export default function MfaPanel() {
   const [disablePending, setDisablePending] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const retryRef = useRef(false);
+  const setupRef = useRef(false);
+  const enableRef = useRef(false);
+  const disableRef = useRef(false);
 
   useEffect(() => {
     // S5: session lives in the HttpOnly cookie; GET /me is the shared gate.
@@ -60,6 +64,8 @@ export default function MfaPanel() {
   }, []);
 
   function onRetry() {
+    if (retryRef.current) return;
+    retryRef.current = true;
     setLoading(true);
     setLoadError(false);
     void getMfaStatus()
@@ -68,10 +74,15 @@ export default function MfaPanel() {
         setLoadError(false);
       })
       .catch(() => setLoadError(true))
-      .finally(() => setLoading(false));
+      .finally(() => {
+        retryRef.current = false;
+        setLoading(false);
+      });
   }
 
   async function onStartSetup() {
+    if (setupRef.current) return;
+    setupRef.current = true;
     setSetupPending(true);
     setActionError(null);
     setStatusMessage(null);
@@ -88,17 +99,20 @@ export default function MfaPanel() {
         setActionError(t("settings.mfaSetupFailed"));
       }
     } finally {
+      setupRef.current = false;
       setSetupPending(false);
     }
   }
 
   async function onEnable(event: React.FormEvent) {
     event.preventDefault();
+    if (enableRef.current) return;
     const trimmed = code.trim();
     if (!trimmed) {
       setActionError(t("settings.mfaCodeRequired"));
       return;
     }
+    enableRef.current = true;
     setEnablePending(true);
     setActionError(null);
     setStatusMessage(null);
@@ -112,6 +126,7 @@ export default function MfaPanel() {
     } catch (err) {
       setActionError(serverMessage(err, t("settings.mfaEnableFailed")));
     } finally {
+      enableRef.current = false;
       setEnablePending(false);
     }
   }
@@ -124,10 +139,12 @@ export default function MfaPanel() {
 
   async function onDisable(event: React.FormEvent) {
     event.preventDefault();
+    if (disableRef.current) return;
     if (!password || !disableCode.trim()) {
       setActionError(t("settings.mfaDisableRequired"));
       return;
     }
+    disableRef.current = true;
     setDisablePending(true);
     setActionError(null);
     setStatusMessage(null);
@@ -142,6 +159,7 @@ export default function MfaPanel() {
     } catch (err) {
       setActionError(serverMessage(err, t("settings.mfaDisableFailed")));
     } finally {
+      disableRef.current = false;
       setDisablePending(false);
     }
   }

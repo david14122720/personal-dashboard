@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import DeckCard, { DeckEmptyState } from "@/components/dashboard/DeckCard";
 import { VerifiedIcon } from "@/components/dashboard/icons";
 import { deck } from "@/components/ui/deckStyles";
@@ -72,6 +72,10 @@ export default function ApiTokensPanel() {
   const [revokingAll, setRevokingAll] = useState(false);
   const [revokeAllError, setRevokeAllError] = useState(false);
   const [revokedAll, setRevokedAll] = useState<number | null>(null);
+  const creatingRef = useRef(false);
+  const deletingRef = useRef(false);
+  const revokingAllRef = useRef(false);
+  const copyingRef = useRef(false);
 
   useEffect(() => {
     // S5: the session is the HttpOnly `pd_session` cookie; `GET /me` is the
@@ -109,6 +113,7 @@ export default function ApiTokensPanel() {
 
   async function onCreate(e: React.FormEvent) {
     e.preventDefault();
+    if (creatingRef.current) return;
     const trimmed = name.trim();
     if (trimmed.length < 1 || trimmed.length > 80) {
       setActionError(t("tokens.nameRequired"));
@@ -119,36 +124,51 @@ export default function ApiTokensPanel() {
       setActionError(t("tokens.scopesRequired"));
       return;
     }
+    creatingRef.current = true;
     setCreating(true);
     setActionError(null);
     setCopied(false);
     setRevokedAll(null);
+    let createdResult: CreatedToken | null = null;
     try {
-      const result = await createToken(trimmed, Number(expiry), selectedScopes);
-      setCreated(result);
+      createdResult = await createToken(trimmed, Number(expiry), selectedScopes);
+      setCreated(createdResult);
       setName("");
       setExpiry(DEFAULT_EXPIRY);
       setScopes({ read: true, write: true });
-      setTokens(await listTokens());
     } catch {
       setActionError(t("tokens.createFailed"));
     } finally {
+      creatingRef.current = false;
       setCreating(false);
+    }
+    if (!createdResult) return;
+    // The token was created and shown; refresh the list separately so a
+    // failed list read can never surface as a failed creation.
+    try {
+      setTokens(await listTokens());
+    } catch {
+      // Keep the one-shot token card visible and the last known list intact.
     }
   }
 
   async function onCopy() {
-    if (!created) return;
+    if (!created || copyingRef.current) return;
+    copyingRef.current = true;
     try {
       await navigator.clipboard.writeText(created.token);
       setCopied(true);
     } catch {
       // Clipboard unavailable (permissions): the raw stays visible for manual copy.
+    } finally {
+      copyingRef.current = false;
     }
   }
 
   async function onDelete(token: ApiToken) {
+    if (deletingRef.current) return;
     if (!window.confirm(t("tokens.confirmDelete", { name: token.name }))) return;
+    deletingRef.current = true;
     setDeletingId(token.id);
     setActionError(null);
     setRevokedAll(null);
@@ -158,6 +178,7 @@ export default function ApiTokensPanel() {
     } catch {
       setActionError(t("tokens.deleteFailed"));
     } finally {
+      deletingRef.current = false;
       setDeletingId(null);
     }
   }
@@ -167,7 +188,9 @@ export default function ApiTokensPanel() {
   // response, not from the pre-call list, so it stays truthful when another
   // tab revoked something in between.
   async function onRevokeAll() {
+    if (revokingAllRef.current) return;
     if (!window.confirm(t("tokens.confirmRevokeAll"))) return;
+    revokingAllRef.current = true;
     setRevokingAll(true);
     setRevokeAllError(false);
     setRevokedAll(null);
@@ -178,6 +201,7 @@ export default function ApiTokensPanel() {
     } catch {
       setRevokeAllError(true);
     } finally {
+      revokingAllRef.current = false;
       setRevokingAll(false);
     }
   }

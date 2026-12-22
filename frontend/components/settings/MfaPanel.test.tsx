@@ -1,5 +1,5 @@
 import { createElement as h } from "react";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
@@ -235,5 +235,89 @@ describe("MfaPanel error paths (S8)", () => {
         screen.getByRole("button", { name: "Desactivar verificación en dos pasos" }),
       ).toBeInTheDocument(),
     );
+  });
+});
+
+describe("E5 MFA action guards", () => {
+  async function settle(): Promise<void> {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+  }
+  function dispatchTwice(element: HTMLElement, event: string): void {
+    act(() => {
+      if (event === "submit") {
+        element.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+        element.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      } else {
+        element.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+        element.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+      }
+    });
+  }
+
+  it("starts setup once on a double click", async () => {
+    const releases: Array<() => void> = [];
+    server.use(
+      http.post("http://test.local/api/mfa/setup", async ({ request }) => {
+        seenSetupBodies.push(await request.json());
+        await new Promise<void>((resolve) => releases.push(resolve));
+        return HttpResponse.json({
+          secret: "JBSWY3DPEHPK3PXP",
+          otpauth_uri:
+            "otpauth://totp/ControlDeck:you@example.com?secret=JBSWY3DPEHPK3PXP&issuer=ControlDeck",
+        });
+      }),
+    );
+    renderPanel();
+    const start = await screen.findByRole("button", {
+      name: "Activar verificación en dos pasos",
+    });
+    dispatchTwice(start, "click");
+    await waitFor(() => expect(releases.length).toBeGreaterThan(0));
+    await settle();
+    expect(releases).toHaveLength(1);
+    expect(seenSetupBodies).toHaveLength(1);
+    await act(async () => {
+      releases.forEach((resolve) => resolve());
+    });
+    expect(await screen.findByText("JBSWY3DPEHPK3PXP")).toBeInTheDocument();
+  });
+
+  it("enables once when the enable form is submitted twice in the same tick", async () => {
+    renderPanel();
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Activar verificación en dos pasos" }),
+    );
+    expect(await screen.findByText("JBSWY3DPEHPK3PXP")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Código de 6 dígitos"), {
+      target: { value: "123456" },
+    });
+    const form = screen.getByRole("button", { name: "Activar" }).closest("form");
+    expect(form).not.toBeNull();
+    dispatchTwice(form!, "submit");
+    expect(await screen.findByText("AAAA-1111")).toBeInTheDocument();
+    await settle();
+    expect(seenEnableBodies).toHaveLength(1);
+  });
+
+  it("disables once when the disable form is submitted twice in the same tick", async () => {
+    mfaEnabled = true;
+    renderPanel();
+    const password = await screen.findByLabelText("Contraseña");
+    fireEvent.change(password, { target: { value: "secret" } });
+    fireEvent.change(screen.getByLabelText("Código actual o de recuperación"), {
+      target: { value: "123456" },
+    });
+    const form = screen
+      .getByRole("button", { name: "Desactivar verificación en dos pasos" })
+      .closest("form");
+    expect(form).not.toBeNull();
+    dispatchTwice(form!, "submit");
+    expect(
+      await screen.findByText("Verificación en dos pasos desactivada."),
+    ).toBeInTheDocument();
+    await settle();
+    expect(seenDisableBodies).toHaveLength(1);
   });
 });

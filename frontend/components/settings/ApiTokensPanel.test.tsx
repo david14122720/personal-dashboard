@@ -1,5 +1,5 @@
 import { createElement as h } from "react";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
@@ -232,5 +232,77 @@ describe("ApiTokensPanel revoke-all (F-13)", () => {
     expect(options.some((label) => label === "Nunca")).toBe(false);
     expect(options.some((label) => label?.includes("365"))).toBe(false);
     expect(select.value).toBe("180");
+  });
+});
+
+describe("E5 token create guard and post-create refresh", () => {
+  it("creates one token when the form is submitted twice in the same tick", async () => {
+    const releases: Array<() => void> = [];
+    server.use(
+      http.post("http://test.local/api/tokens", async ({ request }) => {
+        const body = (await request.json()) as { name: string };
+        createBodies.push(body);
+        await new Promise<void>((resolve) => releases.push(resolve));
+        return HttpResponse.json(
+          {
+            id: "33333333-3333-3333-3333-333333333333",
+            name: body.name,
+            token: "pd_newRawSecret",
+            prefix: "pd_newRaw",
+            scopes: ["read", "write"],
+            expires_at: "2026-10-18T00:00:00Z",
+          },
+          { status: 201 },
+        );
+      }),
+    );
+    renderPanel();
+    expect(await screen.findByText("cli")).toBeInTheDocument();
+    fireEvent.change(screen.getByPlaceholderText("Ej. CLI personal"), {
+      target: { value: "doble" },
+    });
+    const form = screen.getByRole("button", { name: "Crear token" }).closest("form");
+    expect(form).not.toBeNull();
+    act(() => {
+      form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await waitFor(() => expect(releases.length).toBeGreaterThan(0));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(releases).toHaveLength(1);
+    expect(createBodies).toHaveLength(1);
+    await act(async () => {
+      releases.forEach((resolve) => resolve());
+    });
+    expect(await screen.findByText("Token creado")).toBeInTheDocument();
+  });
+
+  it("does not report create failed when the post-create list refresh fails", async () => {
+    renderPanel();
+    expect(await screen.findByText("cli")).toBeInTheDocument();
+    let listFetches = 0;
+    server.use(
+      http.get("http://test.local/api/tokens", () => {
+        listFetches += 1;
+        return HttpResponse.json({ code: "INTERNAL_ERROR", message: "boom" }, { status: 500 });
+      }),
+    );
+    fireEvent.change(screen.getByPlaceholderText("Ej. CLI personal"), {
+      target: { value: "refresh-fail" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Crear token" }));
+
+    expect(await screen.findByText("Token creado")).toBeInTheDocument();
+    expect(screen.getByText("pd_newRawSecret")).toBeInTheDocument();
+    await waitFor(() => expect(listFetches).toBe(1));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(screen.getByText("Token creado")).toBeInTheDocument();
+    expect(
+      screen.queryByText("No se pudo crear el token. Revisa los datos e inténtalo de nuevo."),
+    ).not.toBeInTheDocument();
   });
 });
