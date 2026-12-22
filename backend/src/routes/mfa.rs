@@ -287,14 +287,29 @@ pub async fn enable_handler(
     Json(body): Json<EnableMfaRequest>,
 ) -> Result<(HeaderMap, Json<MfaEnableResponse>), AppError> {
     let user_id = require_session_user_id(&headers, &state.pool).await?;
+    // Round 12 (S6): MFA enable shares the durable per-user failure budget
+    // with second-factor login and disable. The read-only pre-check rejects an
+    // already-exhausted account before any state work (and emits the redacted
+    // throttled event), while the transaction below reserves atomically before
+    // TOTP verification so concurrent attempts cannot exceed the budget.
+    if let Some(retry) = mfa_failure_retry_after(&state.pool, user_id).await? {
+        security_events::persist_mfa_failure(&state.pool, user_id, Some(retry)).await;
+        return Err(AppError::RateLimited(retry));
+    }
     if body.code.len() > MAX_CODE_LEN || body.code.trim().is_empty() {
         return Err(AppError::Validation(
             "Invalid authentication code".into(),
         ));
     }
-    let row: Option<(String, bool, Option<i64>)> = sqlx::query_as(PENDING_SECRET_SQL)
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(|_| AppError::Internal)?;
+    // Same lock order as login/disable: user_mfa first, then the budget row.
+    let row: Option<(String, bool, Option<i64>)> = sqlx::query_as(MFA_FOR_UPDATE_SQL)
         .bind(user_id)
-        .fetch_optional(&state.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(|_| AppError::Internal)?;
     let Some((ciphertext, enabled, last_used_step)) = row else {
@@ -307,22 +322,29 @@ pub async fn enable_handler(
     }
     let key = require_mfa_key()?;
     let secret = decrypt_secret(&key, &ciphertext, &user_id).map_err(|_| AppError::Internal)?;
+    match reserve_mfa_attempt(&mut tx, user_id).await? {
+        MfaBudgetAdmission::Allowed => {}
+        MfaBudgetAdmission::Exhausted(retry) => {
+            let _ = tx.rollback().await;
+            security_events::persist_mfa_failure(&state.pool, user_id, Some(retry)).await;
+            return Err(AppError::RateLimited(retry));
+        }
+    }
     let Some(matched_step) = verify_totp_code(
         &secret,
         &body.code,
         Utc::now().timestamp(),
         last_used_step,
     ) else {
+        // Commit the reserved failure budget count before answering the
+        // existing Validation error and emitting the redacted audit event.
+        tx.commit().await.map_err(|_| AppError::Internal)?;
+        security_events::persist_mfa_failure(&state.pool, user_id, None).await;
         return Err(AppError::Validation(
             "Invalid authentication code".into(),
         ));
     };
     let recovery_codes = generate_recovery_codes().map_err(|_| AppError::Internal)?;
-    let mut tx = state
-        .pool
-        .begin()
-        .await
-        .map_err(|_| AppError::Internal)?;
     let updated: Option<Uuid> = sqlx::query_scalar(ENABLE_MFA_SQL)
         .bind(user_id)
         .bind(matched_step)
@@ -346,6 +368,7 @@ pub async fn enable_handler(
             .await
             .map_err(|_| AppError::Internal)?;
     }
+    reset_mfa_failure_budget(&mut tx, user_id).await?;
     tx.commit().await.map_err(|_| AppError::Internal)?;
     security_events::persist_mfa_enabled(&state.pool, user_id).await;
     Ok((
@@ -2598,6 +2621,280 @@ mod tests {
             "a load-refused disable must not run Argon2"
         );
         drop(held);
+        cleanup(&pool, user_id, &email).await;
+    }
+
+    // -- Round 12 (S6): MFA enable uses the durable per-user failure budget --
+
+    async fn pending_setup_headers(
+        pool: &PgPool,
+        state: &AppState,
+        label: &str,
+    ) -> (Uuid, String, HeaderMap, Vec<u8>) {
+        let (user_id, email, _password) = seed_user(pool, label).await;
+        let raw_session = seed_session(pool, user_id).await;
+        let headers = session_headers(&raw_session);
+        let (_, Json(setup)) = setup_handler(State(state.clone()), headers.clone())
+            .await
+            .expect("setup must succeed");
+        let secret = base32_decode(&setup.secret).expect("setup secret is base32");
+        (user_id, email, headers, secret)
+    }
+
+    #[tokio::test]
+    async fn mfa_enable_failures_exhaust_durable_budget_and_audit_429_db() {
+        let _guard = mfa_env_test_lock();
+        let _env = MfaKeyEnv::set(Some(TEST_KEY_HEX));
+        let Some(pool) = test_pool() else {
+            eprintln!(
+                "SKIP mfa_enable_failures_exhaust_durable_budget_and_audit_429_db: no DATABASE_URL"
+            );
+            return;
+        };
+        let state = test_state(&pool);
+        let (user_id, email, headers, secret) =
+            pending_setup_headers(&pool, &state, "enable-budget").await;
+        let bad_code = bad_numeric_code(&secret);
+
+        for attempt in 1..=MAX_MFA_FAILURES {
+            let err = enable_handler(
+                State(state.clone()),
+                headers.clone(),
+                Json(EnableMfaRequest {
+                    code: bad_code.clone(),
+                }),
+            )
+            .await
+            .expect_err("an invalid enable TOTP must fail");
+            let (status_code, body) = error_parts(err).await;
+            assert_eq!(status_code, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(body["error"]["code"], "VALIDATION_ERROR");
+            let failures: Option<i64> =
+                sqlx::query_scalar("SELECT failures FROM mfa_failure_budgets WHERE user_id = $1")
+                    .bind(user_id)
+                    .fetch_optional(&pool)
+                    .await
+                    .expect("read durable budget");
+            assert_eq!(
+                failures,
+                Some(attempt),
+                "each invalid enable TOTP must reserve one durable failure"
+            );
+        }
+
+        let valid_code = hotp_code(&secret, totp_step(Utc::now().timestamp()) as u64);
+        let err = enable_handler(
+            State(state.clone()),
+            headers.clone(),
+            Json(EnableMfaRequest {
+                code: valid_code.clone(),
+            }),
+        )
+        .await
+        .expect_err("the exhausted budget must reject even a valid enable code");
+        let response = err.into_response();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        let retry_after: u64 = response
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .expect("exhausted enable must emit Retry-After")
+            .parse()
+            .expect("Retry-After must be integer seconds");
+        assert!(retry_after >= 1);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("read 429 body");
+        let body: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("429 envelope JSON");
+        assert_eq!(body["error"]["code"], "RATE_LIMITED");
+        assert_eq!(body["error"]["message"], "Too many requests");
+
+        let enabled_at: Option<chrono::DateTime<Utc>> =
+            sqlx::query_scalar("SELECT enabled_at FROM user_mfa WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_one(&pool)
+                .await
+                .expect("read pending mfa row");
+        assert!(enabled_at.is_none(), "throttled enable must not enable MFA");
+        let recovery_rows: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM mfa_recovery_codes WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_one(&pool)
+                .await
+                .expect("count recovery rows");
+        assert_eq!(recovery_rows, 0);
+
+        type Row = (String, Option<Uuid>, bool, serde_json::Value);
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT event, user_id, success, detail FROM security_events \
+             WHERE user_id = $1 AND event = 'mfa.failure' ORDER BY id ASC",
+        )
+        .bind(user_id)
+        .fetch_all(&pool)
+        .await
+        .expect("read mfa.failure rows");
+        let failed_rows = rows
+            .iter()
+            .filter(|(_, _, _, detail)| detail.get("throttled").is_none())
+            .count();
+        let throttled: Vec<&Row> = rows
+            .iter()
+            .filter(|(_, _, _, detail)| detail.get("throttled") == Some(&serde_json::json!(true)))
+            .collect();
+        assert_eq!(failed_rows, MAX_MFA_FAILURES as usize);
+        assert_eq!(throttled.len(), 1, "one throttled refusal must persist");
+        assert_eq!(
+            throttled[0].3.get("retry_after_secs"),
+            Some(&serde_json::json!(retry_after)),
+            "mfa.failure must carry the same retry hint as Retry-After"
+        );
+        for (event, row_user, success, _) in &rows {
+            assert_eq!(event, "mfa.failure");
+            assert_eq!(*row_user, Some(user_id));
+            assert!(!*success);
+        }
+        let rendered = format!("{rows:?}");
+        for forbidden in [bad_code.as_str(), valid_code.as_str()] {
+            assert!(
+                !rendered.contains(forbidden),
+                "mfa.failure leaked {forbidden:?}: {rendered}"
+            );
+        }
+
+        cleanup(&pool, user_id, &email).await;
+    }
+
+    #[tokio::test]
+    async fn mfa_enable_success_clears_durable_failure_budget_db() {
+        let _guard = mfa_env_test_lock();
+        let _env = MfaKeyEnv::set(Some(TEST_KEY_HEX));
+        let Some(pool) = test_pool() else {
+            eprintln!(
+                "SKIP mfa_enable_success_clears_durable_failure_budget_db: no DATABASE_URL"
+            );
+            return;
+        };
+        let state = test_state(&pool);
+        let (user_id, email, headers, secret) =
+            pending_setup_headers(&pool, &state, "enable-reset").await;
+        let bad_code = bad_numeric_code(&secret);
+        for _ in 0..3 {
+            let err = enable_handler(
+                State(state.clone()),
+                headers.clone(),
+                Json(EnableMfaRequest {
+                    code: bad_code.clone(),
+                }),
+            )
+            .await
+            .expect_err("invalid enable code must fail");
+            assert!(matches!(err, AppError::Validation(_)));
+        }
+        let failures: Option<i64> =
+            sqlx::query_scalar("SELECT failures FROM mfa_failure_budgets WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_optional(&pool)
+                .await
+                .expect("read durable budget");
+        assert_eq!(failures, Some(3), "three failures must be reserved");
+
+        let valid_code = hotp_code(&secret, totp_step(Utc::now().timestamp()) as u64);
+        let (_headers, Json(enabled)) = enable_handler(
+            State(state.clone()),
+            headers.clone(),
+            Json(EnableMfaRequest { code: valid_code }),
+        )
+        .await
+        .expect("a valid enable code under budget must succeed");
+        assert_eq!(enabled.recovery_codes.len(), 10);
+        let budget_rows: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM mfa_failure_budgets WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_one(&pool)
+                .await
+                .expect("count durable budget rows");
+        assert_eq!(
+            budget_rows, 0,
+            "successful enable must clear the durable failure budget"
+        );
+        let enabled_at: Option<chrono::DateTime<Utc>> =
+            sqlx::query_scalar("SELECT enabled_at FROM user_mfa WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_one(&pool)
+                .await
+                .expect("read enabled mfa row");
+        assert!(enabled_at.is_some());
+        let enabled_events: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM security_events WHERE user_id = $1 AND event = 'mfa.enabled'",
+        )
+        .bind(user_id)
+        .fetch_one(&pool)
+        .await
+        .expect("mfa.enabled row");
+        assert_eq!(enabled_events, 1);
+
+        cleanup(&pool, user_id, &email).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn mfa_enable_concurrent_failures_cannot_exceed_budget_db() {
+        let _guard = mfa_env_test_lock();
+        let _env = MfaKeyEnv::set(Some(TEST_KEY_HEX));
+        let Some(pool) = test_pool() else {
+            eprintln!(
+                "SKIP mfa_enable_concurrent_failures_cannot_exceed_budget_db: no DATABASE_URL"
+            );
+            return;
+        };
+        let state = test_state(&pool);
+        let (user_id, email, headers, secret) =
+            pending_setup_headers(&pool, &state, "enable-race").await;
+        let bad_code = bad_numeric_code(&secret);
+        let mut handles = Vec::new();
+        for _ in 0..=MAX_MFA_FAILURES {
+            let state = state.clone();
+            let headers = headers.clone();
+            let bad_code = bad_code.clone();
+            handles.push(tokio::spawn(async move {
+                enable_handler(
+                    State(state),
+                    headers,
+                    Json(EnableMfaRequest { code: bad_code }),
+                )
+                .await
+            }));
+        }
+        let mut validation_failures = 0usize;
+        let mut throttled = 0usize;
+        for handle in handles {
+            let result = handle.await.expect("task joins");
+            match result {
+                Err(AppError::Validation(_)) => validation_failures += 1,
+                Err(AppError::RateLimited(_)) => throttled += 1,
+                other => panic!("unexpected concurrent MFA enable result: {other:?}"),
+            }
+        }
+        assert_eq!(
+            validation_failures, MAX_MFA_FAILURES as usize,
+            "the budget must admit exactly five failed enable verifications"
+        );
+        assert_eq!(throttled, 1, "the sixth concurrent attempt must be throttled");
+        let failures: Option<i64> =
+            sqlx::query_scalar("SELECT failures FROM mfa_failure_budgets WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_optional(&pool)
+                .await
+                .expect("read durable budget");
+        assert_eq!(failures, Some(MAX_MFA_FAILURES));
+        let enabled_at: Option<chrono::DateTime<Utc>> =
+            sqlx::query_scalar("SELECT enabled_at FROM user_mfa WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_one(&pool)
+                .await
+                .expect("read pending mfa row");
+        assert!(enabled_at.is_none());
+
         cleanup(&pool, user_id, &email).await;
     }
 }
