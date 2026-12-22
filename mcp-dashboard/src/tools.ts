@@ -49,7 +49,15 @@ export interface DispatchContext {
 
 const uuid = z.uuid();
 const optionalUuid = uuid.optional();
-const optionalText = z.string().optional();
+
+const MAX_TEXT_LEN = 2000;
+const MAX_ACCOUNT_COLOR_LEN = 32;
+const MAX_ACCOUNT_ICON_LEN = 64;
+const MAX_GOAL_COLOR_LEN = 32;
+const MAX_EVENT_LOCATION_LEN = 500;
+const MAX_DATETIME_LEN = 64;
+const MAX_NOTE_BODY_BYTES = 1_048_576;
+const MAX_SEARCH_QUERY_LEN = 200;
 
 function fmt(data: unknown): string {
   // G5: backend DELETEs answer 204 → apiDelete resolves `undefined`.
@@ -71,12 +79,21 @@ function withoutId<T extends { id: string }>(args: T): Record<string, unknown> {
   return out;
 }
 
-function strProp(description: string): object {
-  return { type: "string", description };
+function strProp(description: string, extra: Record<string, unknown> = {}): object {
+  return { type: "string", description, ...extra };
 }
 
-function optStrProp(description: string): object {
-  return { type: "string", description };
+function optStrProp(description: string, extra: Record<string, unknown> = {}): object {
+  return { type: "string", description, ...extra };
+}
+
+function dateProp(description: string): object {
+  return {
+    type: "string",
+    description,
+    pattern: "^\\d{4}-\\d{2}-\\d{2}$",
+    maxLength: 10,
+  };
 }
 
 function enumProp(description: string, values: string[]): object {
@@ -101,18 +118,18 @@ const GetAccountSchema = z.object({ id: uuid });
 
 const CreateAccountSchema = z.strictObject({
   name: z.string().min(1).max(200),
-  currency: z.string().optional(),
-  notes: optionalText,
-  color: optionalText,
-  icon: optionalText,
+  currency: z.string().max(3).optional(),
+  notes: z.string().max(MAX_TEXT_LEN).optional(),
+  color: z.string().max(MAX_ACCOUNT_COLOR_LEN).optional(),
+  icon: z.string().max(MAX_ACCOUNT_ICON_LEN).optional(),
 });
 
 const UpdateAccountSchema = z.object({
   id: uuid,
-  balance: z.string().optional(),
-  notes: optionalText,
-  color: optionalText,
-  icon: optionalText,
+  balance: z.string().max(32).optional(),
+  notes: z.string().max(MAX_TEXT_LEN).optional(),
+  color: z.string().max(MAX_ACCOUNT_COLOR_LEN).optional(),
+  icon: z.string().max(MAX_ACCOUNT_ICON_LEN).optional(),
   is_archived: z.boolean().optional(),
 });
 
@@ -132,6 +149,7 @@ const MoneyString = z
 
 const CalendarDate = z
   .string()
+  .length(10, "date must be YYYY-MM-DD (10 characters)")
   .regex(/^\d{4}-\d{2}-\d{2}$/, "date must be YYYY-MM-DD");
 
 const MovementBase = {
@@ -249,10 +267,10 @@ const GetTaskSchema = z.object({ id: uuid });
 // ORDER BY (`ORDER BY sort_order ASC, created_at ASC`).
 const CreateTaskSchema = z.object({
   title: z.string().min(1).max(200),
-  description: optionalText,
+  description: z.string().max(MAX_TEXT_LEN).optional(),
   priority: z.enum(["low", "medium", "high", "urgent"]).optional(),
   status: z.enum(["pending", "in_progress", "completed", "cancelled"]).optional(),
-  due_date: z.string().optional(),
+  due_date: CalendarDate.optional(),
   goal_id: optionalUuid,
   sort_order: z.number().int().optional(),
 });
@@ -260,10 +278,10 @@ const CreateTaskSchema = z.object({
 const UpdateTaskSchema = z.object({
   id: uuid,
   title: z.string().min(1).max(200).optional(),
-  description: optionalText,
+  description: z.string().max(MAX_TEXT_LEN).optional(),
   priority: z.enum(["low", "medium", "high", "urgent"]).optional(),
   status: z.enum(["pending", "in_progress", "completed", "cancelled"]).optional(),
-  due_date: z.string().optional(),
+  due_date: CalendarDate.optional(),
   goal_id: optionalUuid,
   sort_order: z.number().int().optional(),
 });
@@ -285,27 +303,36 @@ const GetGoalSchema = z.object({ id: uuid });
 const CreateGoalSchema = z.object({
   name: z.string().min(1).max(200),
   area: z.string().min(1).max(100),
-  description: optionalText,
-  start_date: z.string().optional(),
-  due_date: z.string().optional(),
+  description: z.string().max(MAX_TEXT_LEN).optional(),
+  start_date: CalendarDate.optional(),
+  due_date: CalendarDate.optional(),
   status: z.enum(["active", "completed", "paused", "cancelled"]).optional(),
-  color: optionalText,
+  color: z.string().max(MAX_GOAL_COLOR_LEN).optional(),
 });
 
 const UpdateGoalSchema = z.object({
   id: uuid,
   name: z.string().min(1).max(200).optional(),
-  description: optionalText,
+  description: z.string().max(MAX_TEXT_LEN).optional(),
   area: z.string().min(1).max(100).optional(),
-  start_date: z.string().optional(),
-  due_date: z.string().optional(),
+  start_date: CalendarDate.optional(),
+  due_date: CalendarDate.optional(),
   status: z.enum(["active", "completed", "paused", "cancelled"]).optional(),
-  color: optionalText,
+  color: z.string().max(MAX_GOAL_COLOR_LEN).optional(),
 });
 
+const RFC3339_RE =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/i;
+
+const EventDateTime = z
+  .string()
+  .min(1)
+  .max(MAX_DATETIME_LEN, `datetime must be at most ${MAX_DATETIME_LEN} characters`)
+  .regex(RFC3339_RE, "datetime must be an RFC 3339 timestamp (e.g. 2026-10-10T09:00:00Z)");
+
 const ListEventsSchema = z.object({
-  from: z.string().optional(),
-  to: z.string().optional(),
+  from: EventDateTime.optional(),
+  to: EventDateTime.optional(),
 });
 
 const GetEventSchema = z.object({ id: uuid });
@@ -319,23 +346,23 @@ const GetEventSchema = z.object({ id: uuid });
 // key outright (422) — advertising it was a guaranteed failure.
 const CreateEventSchema = z.object({
   title: z.string().min(1).max(200),
-  starts_at: z.string().min(1),
-  description: optionalText,
-  kind: z.string().optional(),
-  ends_at: z.string().optional(),
+  starts_at: EventDateTime,
+  description: z.string().max(MAX_TEXT_LEN).optional(),
+  kind: z.string().max(MAX_DATETIME_LEN).optional(),
+  ends_at: EventDateTime.optional(),
   all_day: z.boolean().optional(),
-  location: optionalText,
+  location: z.string().max(MAX_EVENT_LOCATION_LEN).optional(),
 });
 
 const UpdateEventSchema = z.object({
   id: uuid,
   title: z.string().min(1).max(200).optional(),
-  description: optionalText,
-  kind: z.string().optional(),
-  starts_at: z.string().optional(),
-  ends_at: z.string().optional(),
+  description: z.string().max(MAX_TEXT_LEN).optional(),
+  kind: z.string().max(MAX_DATETIME_LEN).optional(),
+  starts_at: EventDateTime.optional(),
+  ends_at: EventDateTime.optional(),
   all_day: z.boolean().optional(),
-  location: optionalText,
+  location: z.string().max(MAX_EVENT_LOCATION_LEN).optional(),
 });
 
 const ListNotesSchema = z.object({});
@@ -348,20 +375,22 @@ const GetNoteSchema = z.object({ id: uuid });
 // a classification and a format that produce no visible effect.
 const CreateNoteSchema = z.object({
   title: z.string().min(1).max(200),
-  body: z.string().optional(),
+  body: z.string().max(MAX_NOTE_BODY_BYTES).optional(),
   is_pinned: z.boolean().optional(),
 });
 
 const UpdateNoteSchema = z.object({
   id: uuid,
   title: z.string().min(1).max(200).optional(),
-  body: z.string().optional(),
+  body: z.string().max(MAX_NOTE_BODY_BYTES).optional(),
   is_pinned: z.boolean().optional(),
 });
 
-const SearchNotesSchema = z.object({ q: z.string().min(1) });
+const SearchNotesSchema = z.object({ q: z.string().min(1).max(MAX_SEARCH_QUERY_LEN) });
 
-const ListCategoriesSchema = z.object({ kind: z.string().optional() });
+const ListCategoriesSchema = z.object({
+  kind: z.enum(["finance", "habit", "goal", "task", "subscription"]).optional(),
+});
 
 const EmptySchema = z.object({});
 
@@ -383,6 +412,14 @@ const DeleteByIdSchema = z.object({
 const CreateTokenSchema = z.object({
   name: z.string().min(1).max(80),
   expires_in_days: z.number().int().min(1).max(180).optional(),
+  scopes: z
+    .array(z.enum(["read", "write"]))
+    .min(1, "scopes must contain at least one of read, write")
+    .max(2, "scopes must be a subset of read, write")
+    .refine((scopes) => new Set(scopes).size === scopes.length, {
+      message: "scopes must not repeat",
+    })
+    .optional(),
 });
 
 const ListTokensSchema = z.object({});
@@ -393,9 +430,9 @@ const GetPreferencesSchema = z.object({});
 
 const UpdatePreferencesSchema = z
   .object({
-    currency_code: z.string().optional(),
-    locale: z.string().optional(),
-    timezone: z.string().optional(),
+    currency_code: z.string().max(3).optional(),
+    locale: z.string().max(5).optional(),
+    timezone: z.string().max(64).optional(),
     dashboard_layout: z.unknown().optional(),
   })
   .refine(
@@ -449,15 +486,15 @@ const entries: ToolEntry[] = [
     def: {
       name: "create_account",
       description:
-        "POST /api/accounts. Creates an account with name plus optional currency/notes/color/icon. Unknown keys are rejected by the strict schema, including the removed card fields (type, credit_limit, statement_day, payment_due_day).",
+        "POST /api/accounts. Creates an account with name plus optional currency/notes/color/icon. Unknown keys are rejected by the strict schema, including the removed card fields (type, credit_limit, statement_day, payment_due_day). Bounds: currency max 3 chars, notes max 2000, color max 32, icon max 64.",
       inputSchema: {
         type: "object",
         properties: {
-          name: strProp("Account name"),
-          currency: optStrProp("ISO currency, e.g. USD"),
-          notes: optStrProp("Notes"),
-          color: optStrProp("Color tag"),
-          icon: optStrProp("Icon tag"),
+          name: strProp("Account name (1-200 chars)"),
+          currency: optStrProp("ISO currency, e.g. USD (max 3 chars)", { maxLength: 3 }),
+          notes: optStrProp("Notes (max 2000 chars)", { maxLength: MAX_TEXT_LEN }),
+          color: optStrProp("Color tag (max 32 chars)", { maxLength: MAX_ACCOUNT_COLOR_LEN }),
+          icon: optStrProp("Icon tag (max 64 chars)", { maxLength: MAX_ACCOUNT_ICON_LEN }),
         },
         required: ["name"],
       },
@@ -469,15 +506,15 @@ const entries: ToolEntry[] = [
     def: {
       name: "update_account",
       description:
-        "PATCH /api/accounts/{id}. Accepted fields: balance/notes/color/icon/is_archived. Balance is user-owned manual data as a decimal string (e.g. \"980000.00\").",
+        "PATCH /api/accounts/{id}. Accepted fields: balance/notes/color/icon/is_archived. Balance is user-owned manual data as a decimal string (e.g. \"980000.00\", max 32 chars), notes max 2000, color max 32, icon max 64.",
       inputSchema: {
         type: "object",
         properties: {
           id: strProp("Account UUID"),
-          balance: optStrProp("Manual balance as a decimal string, e.g. \"980000.00\""),
-          notes: optStrProp("Notes"),
-          color: optStrProp("Color tag"),
-          icon: optStrProp("Icon tag"),
+          balance: optStrProp("Manual balance as a decimal string, e.g. \"980000.00\"", { maxLength: 32 }),
+          notes: optStrProp("Notes (max 2000 chars)", { maxLength: MAX_TEXT_LEN }),
+          color: optStrProp("Color tag (max 32 chars)", { maxLength: MAX_ACCOUNT_COLOR_LEN }),
+          icon: optStrProp("Icon tag (max 64 chars)", { maxLength: MAX_ACCOUNT_ICON_LEN }),
           is_archived: boolProp("Archive flag"),
         },
         required: ["id"],
@@ -711,7 +748,7 @@ const entries: ToolEntry[] = [
         type: "object",
         properties: {
           title: strProp("Task title (1-200 chars, required)"),
-          description: optStrProp("Description"),
+          description: optStrProp("Description (max 2000 chars)", { maxLength: MAX_TEXT_LEN }),
           priority: enumProp("Priority: low|medium|high|urgent", [
             "low",
             "medium",
@@ -724,7 +761,7 @@ const entries: ToolEntry[] = [
             "completed",
             "cancelled",
           ]),
-          due_date: optStrProp("Due date as YYYY-MM-DD"),
+          due_date: dateProp("Due date as YYYY-MM-DD"),
           goal_id: optStrProp("Owned goal UUID"),
           sort_order: intProp("Ordering within the list (the list's own ORDER BY)"),
         },
@@ -744,7 +781,7 @@ const entries: ToolEntry[] = [
         properties: {
           id: strProp("Task UUID"),
           title: optStrProp("Title (1-200 chars)"),
-          description: optStrProp("Description"),
+          description: optStrProp("Description (max 2000 chars)", { maxLength: MAX_TEXT_LEN }),
           priority: enumProp("Priority: low|medium|high|urgent", [
             "low",
             "medium",
@@ -757,7 +794,7 @@ const entries: ToolEntry[] = [
             "completed",
             "cancelled",
           ]),
-          due_date: optStrProp("Due date as YYYY-MM-DD"),
+          due_date: dateProp("Due date as YYYY-MM-DD"),
           goal_id: optStrProp("Owned goal UUID"),
           sort_order: intProp("Sort order (the list's own ORDER BY)"),
         },
@@ -862,16 +899,16 @@ const entries: ToolEntry[] = [
         properties: {
           name: strProp("Goal name (1-200 chars, required)"),
           area: strProp("Free-form area label (1-100 chars, required)"),
-          description: optStrProp("Description"),
-          start_date: optStrProp("Start date YYYY-MM-DD (must be <= due_date; needed for past-dated goals)"),
-          due_date: optStrProp("Due date as YYYY-MM-DD"),
+          description: optStrProp("Description (max 2000 chars)", { maxLength: MAX_TEXT_LEN }),
+          start_date: dateProp("Start date YYYY-MM-DD (must be <= due_date; needed for past-dated goals)"),
+          due_date: dateProp("Due date as YYYY-MM-DD"),
           status: enumProp("Status: active|completed|paused|cancelled", [
             "active",
             "completed",
             "paused",
             "cancelled",
           ]),
-          color: optStrProp("Color tag"),
+          color: optStrProp("Color tag (max 32 chars)", { maxLength: MAX_GOAL_COLOR_LEN }),
         },
         required: ["name", "area"],
       },
@@ -889,17 +926,17 @@ const entries: ToolEntry[] = [
         properties: {
           id: strProp("Goal UUID"),
           name: optStrProp("Name (1-200 chars)"),
-          description: optStrProp("Description"),
+          description: optStrProp("Description (max 2000 chars)", { maxLength: MAX_TEXT_LEN }),
           area: optStrProp("Area label (1-100 chars)"),
-          start_date: optStrProp("Start date YYYY-MM-DD (must be <= due_date)"),
-          due_date: optStrProp("Due date as YYYY-MM-DD"),
+          start_date: dateProp("Start date YYYY-MM-DD (must be <= due_date)"),
+          due_date: dateProp("Due date as YYYY-MM-DD"),
           status: enumProp("Status: active|completed|paused|cancelled", [
             "active",
             "completed",
             "paused",
             "cancelled",
           ]),
-          color: optStrProp("Color tag"),
+          color: optStrProp("Color tag (max 32 chars)", { maxLength: MAX_GOAL_COLOR_LEN }),
         },
         required: ["id"],
       },
@@ -934,8 +971,14 @@ const entries: ToolEntry[] = [
       inputSchema: {
         type: "object",
         properties: {
-          from: optStrProp("Start filter: RFC3339 datetime or YYYY-MM-DD"),
-          to: optStrProp("End filter: RFC3339 datetime or YYYY-MM-DD"),
+          from: optStrProp("Start filter: RFC3339 datetime (max 64 chars)", {
+            maxLength: MAX_DATETIME_LEN,
+            pattern: "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$",
+          }),
+          to: optStrProp("End filter: RFC3339 datetime (max 64 chars)", {
+            maxLength: MAX_DATETIME_LEN,
+            pattern: "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$",
+          }),
         },
       },
     },
@@ -964,12 +1007,18 @@ const entries: ToolEntry[] = [
         type: "object",
         properties: {
           title: strProp("Title (1-200 chars, required)"),
-          starts_at: strProp("Start as RFC3339 datetime (required), e.g. 2026-10-10T09:00:00Z"),
-          description: optStrProp("Description"),
-          kind: optStrProp("Event kind label"),
-          ends_at: optStrProp("End as RFC3339 datetime, must be > starts_at"),
+          starts_at: strProp("Start as RFC3339 datetime (required), e.g. 2026-10-10T09:00:00Z (max 64 chars)", {
+            maxLength: MAX_DATETIME_LEN,
+            pattern: "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$",
+          }),
+          description: optStrProp("Description (max 2000 chars)", { maxLength: MAX_TEXT_LEN }),
+          kind: optStrProp("Event kind label (max 64 chars)", { maxLength: MAX_DATETIME_LEN }),
+          ends_at: optStrProp("End as RFC3339 datetime, must be > starts_at (max 64 chars)", {
+            maxLength: MAX_DATETIME_LEN,
+            pattern: "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$",
+          }),
           all_day: boolProp("All-day flag"),
-          location: optStrProp("Location"),
+          location: optStrProp("Location (max 500 chars)", { maxLength: MAX_EVENT_LOCATION_LEN }),
         },
         required: ["title", "starts_at"],
       },
@@ -987,12 +1036,18 @@ const entries: ToolEntry[] = [
         properties: {
           id: strProp("Event UUID"),
           title: optStrProp("Title (1-200 chars)"),
-          description: optStrProp("Description"),
-          kind: optStrProp("Event kind"),
-          starts_at: optStrProp("Start as RFC3339 datetime"),
-          ends_at: optStrProp("End as RFC3339 datetime"),
+          description: optStrProp("Description (max 2000 chars)", { maxLength: MAX_TEXT_LEN }),
+          kind: optStrProp("Event kind (max 64 chars)", { maxLength: MAX_DATETIME_LEN }),
+          starts_at: optStrProp("Start as RFC3339 datetime (max 64 chars)", {
+            maxLength: MAX_DATETIME_LEN,
+            pattern: "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$",
+          }),
+          ends_at: optStrProp("End as RFC3339 datetime (max 64 chars)", {
+            maxLength: MAX_DATETIME_LEN,
+            pattern: "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$",
+          }),
           all_day: boolProp("All-day flag"),
-          location: optStrProp("Location"),
+          location: optStrProp("Location (max 500 chars)", { maxLength: MAX_EVENT_LOCATION_LEN }),
         },
         required: ["id"],
       },
@@ -1045,12 +1100,15 @@ const entries: ToolEntry[] = [
     def: {
       name: "create_note",
       description:
-        "POST /api/notes. Creates a note from title plus optional body (max 1MiB) and optional pin. A note has no category and no format flag here: the dashboard never writes or renders either, so the backend defaults them (body \"\", markdown true).",
+        "POST /api/notes. Creates a note from title plus optional body and optional pin. A note has no category and no format flag here: the dashboard never writes or renders either, so the backend defaults them (body \"\", markdown true). Backend accepts bodies up to 1 MiB (1048576 bytes), but the MCP HTTP request body is intentionally capped at 100 KiB for every JSON-RPC request, so a body sent through MCP must fit inside that 100 KiB envelope including JSON overhead.",
       inputSchema: {
         type: "object",
         properties: {
           title: strProp("Title (1-200 chars, trimmed)"),
-          body: optStrProp("Body (max 1MiB)"),
+          body: optStrProp(
+            "Body (backend max 1 MiB / 1048576 bytes; MCP request body cap is intentionally 100 KiB including JSON overhead)",
+            { maxLength: MAX_NOTE_BODY_BYTES },
+          ),
           is_pinned: boolProp("Pin flag (default false)"),
         },
         required: ["title"],
@@ -1063,13 +1121,16 @@ const entries: ToolEntry[] = [
     def: {
       name: "update_note",
       description:
-        "PATCH /api/notes/{id}. Partial update of title/body. Pin toggle via {is_pinned:true}. No category and no format flag (see create_note).",
+        "PATCH /api/notes/{id}. Partial update of title/body. Pin toggle via {is_pinned:true}. No category and no format flag (see create_note). Backend accepts bodies up to 1 MiB, but the MCP HTTP request body is intentionally capped at 100 KiB, so updates sent through MCP must fit inside that envelope.",
       inputSchema: {
         type: "object",
         properties: {
           id: strProp("Note UUID"),
           title: optStrProp("Title (1-200 chars, trimmed)"),
-          body: optStrProp("Body (max 1MiB)"),
+          body: optStrProp(
+            "Body (backend max 1 MiB / 1048576 bytes; MCP request body cap is intentionally 100 KiB including JSON overhead)",
+            { maxLength: MAX_NOTE_BODY_BYTES },
+          ),
           is_pinned: boolProp("Pin flag"),
         },
         required: ["id"],
@@ -1100,10 +1161,11 @@ const entries: ToolEntry[] = [
   {
     def: {
       name: "search_notes",
-      description: "GET /api/notes/search?q=. Full-text search over title/body.",
+      description:
+        "GET /api/notes/search?q=. Full-text search over title/body. Query length capped at 200 characters.",
       inputSchema: {
         type: "object",
-        properties: { q: strProp("Search query") },
+        properties: { q: strProp("Search query (1-200 chars)", { maxLength: MAX_SEARCH_QUERY_LEN }) },
         required: ["q"],
       },
     },
@@ -1113,10 +1175,19 @@ const entries: ToolEntry[] = [
   {
     def: {
       name: "list_categories",
-      description: "GET /api/categories. Optional kind filter.",
+      description:
+        "GET /api/categories. Optional kind filter (finance|habit|goal|task|subscription).",
       inputSchema: {
         type: "object",
-        properties: { kind: optStrProp("Category kind filter") },
+        properties: {
+          kind: enumProp("Category kind filter", [
+            "finance",
+            "habit",
+            "goal",
+            "task",
+            "subscription",
+          ]),
+        },
       },
     },
     schema: ListCategoriesSchema,
@@ -1179,7 +1250,7 @@ const entries: ToolEntry[] = [
     def: {
       name: "create_token",
       description:
-        "POST /api/tokens. Creates a personal API token. SESSION AUTH ONLY: call with a dashboard session Bearer token, never with an existing `pd_...` token (backend is 401 otherwise). Returns the raw `pd_...` secret EXACTLY ONCE (Cache-Control: no-store) — copy it now, it is never stored nor shown again. SENSITIVE: never log, commit, or share the raw value. Optional expires_in_days (1-180); omitted means 180 days, the backend's `MAX_EXPIRES_IN_DAYS` ceiling (audit F-01/A6/F-13). Duplicate names per user are 409.",
+        "POST /api/tokens. Creates a personal API token. SESSION AUTH ONLY: call with a dashboard session Bearer token, never with an existing `pd_...` token (backend is 401 otherwise). Returns the raw `pd_...` secret EXACTLY ONCE (Cache-Control: no-store) — copy it now, it is never stored nor shown again. SENSITIVE: never log, commit, or share the raw value; only the masked prefix is ever recorded in audit entries. Optional least-privilege scopes: a non-empty, duplicate-free subset of read|write; omitted keeps the backend default of both [read, write]. Optional expires_in_days (1-180); omitted means 180 days, the backend's `MAX_EXPIRES_IN_DAYS` ceiling (audit F-01/A6/F-13). Duplicate names per user are 409.",
       inputSchema: {
         type: "object",
         properties: {
@@ -1190,12 +1261,29 @@ const entries: ToolEntry[] = [
             maximum: 180,
             description: "Lifetime in whole days, 1-180; omitted means 180 days",
           },
+          scopes: {
+            type: "array",
+            description:
+              "Optional least-privilege scopes: non-empty, duplicate-free subset of read|write. Omitted defaults to both [\"read\", \"write\"].",
+            items: { type: "string", enum: ["read", "write"] },
+            minItems: 1,
+            maxItems: 2,
+            uniqueItems: true,
+          },
         },
         required: ["name"],
       },
     },
     schema: CreateTokenSchema,
-    run: async (args, token) => fmt(await apiPost("/tokens", args, token)),
+    run: async (args, token) => {
+      // Explicit body: omitted scopes stay omitted so the backend applies its
+      // both-scopes default; the raw `pd_...` secret only travels back in the
+      // response and is never logged here or in the audit entry.
+      const body: Record<string, unknown> = { name: args.name };
+      if (args.expires_in_days !== undefined) body.expires_in_days = args.expires_in_days;
+      if (args.scopes !== undefined) body.scopes = args.scopes;
+      return fmt(await apiPost("/tokens", body, token));
+    },
   },
   {
     def: {
@@ -1238,9 +1326,13 @@ const entries: ToolEntry[] = [
         type: "object",
         minProperties: 1,
         properties: {
-          currency_code: optStrProp("Known ISO-4217 code, e.g. USD"),
-          locale: optStrProp("ll or ll-CC, e.g. es-CO"),
-          timezone: optStrProp("IANA time zone name, e.g. America/Bogota"),
+          currency_code: optStrProp("Known ISO-4217 code, e.g. USD (max 3 chars)", {
+            maxLength: 3,
+          }),
+          locale: optStrProp("ll or ll-CC, e.g. es-CO (max 5 chars)", { maxLength: 5 }),
+          timezone: optStrProp("IANA time zone name, e.g. America/Bogota (max 64 chars)", {
+            maxLength: 64,
+          }),
           dashboard_layout: {
             type: "object",
             description:

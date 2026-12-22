@@ -56,6 +56,7 @@ function isRealCalendarDate(raw: string): boolean {
 
 const CalendarDate = z
   .string()
+  .max(10, "date must be YYYY-MM-DD (10 characters)")
   .regex(/^\d{4}-\d{2}-\d{2}$/, "date must be YYYY-MM-DD")
   .refine(isRealCalendarDate, "date must be a valid calendar date (YYYY-MM-DD)")
   .describe("Calendar date in America/Bogota, YYYY-MM-DD (e.g. \"2026-10-03\")");
@@ -485,6 +486,18 @@ const WorkoutCreateSchema = z.strictObject({
     .boolean()
     .describe("Required true to replace an existing routine on that date (refused if it has a session)")
     .optional(),
+  confirm: ConfirmSchema.optional().describe(
+    "Required true only when replace is true (ordinary creates do not need confirmation)",
+  ),
+}).superRefine((args, ctx) => {
+  if (args.replace === true && args.confirm !== true) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["confirm"],
+      message:
+        "confirm: true is required when replace is true (replacing an existing routine on that date)",
+    });
+  }
 });
 
 const WorkoutListSchema = z
@@ -936,6 +949,7 @@ const HistoryByMuscleSchema = z.strictObject({
 const StatsGetSchema = z.strictObject({
   range: z
     .string()
+    .max(8, "range must be at most 8 characters (e.g. 7d, 30d)")
     .regex(/^\d+d$/i, "range must look like 7d, 14d, 30d, 90d (N followed by d)")
     .refine((value) => {
       const days = Number(value.slice(0, -1));
@@ -950,6 +964,7 @@ const StatsGetSchema = z.strictObject({
 const GetBodySchema = z.strictObject({
   range: z
     .string()
+    .max(8, "range must be at most 8 characters (e.g. 7d, 90d)")
     .regex(/^\d+d$/i, "range must look like 7d, 30d, 90d, 180d, 365d (N followed by d)")
     .refine((value) => {
       const days = Number(value.slice(0, -1));
@@ -1118,6 +1133,7 @@ function nullableInt(description: string, extra: JsonProp = {}): JsonProp {
 const jsonDate = (description = "Calendar date YYYY-MM-DD in America/Bogota"): JsonProp =>
   s(description, {
     pattern: "^\\d{4}-\\d{2}-\\d{2}$",
+    maxLength: 10,
     examples: ["2026-10-03"],
   });
 
@@ -1168,6 +1184,7 @@ const jsonNullableDate = (description: string): JsonProp =>
   s(description, {
     type: ["string", "null"],
     pattern: "^\\d{4}-\\d{2}-\\d{2}$",
+    maxLength: 10,
     examples: ["1996-05-10"],
   });
 
@@ -1201,19 +1218,21 @@ const jsonMediaItem: JsonProp = {
 };
 
 const jsonEquipment: JsonProp = arrayProp(
-  s("Equipment token, lowercase (e.g. \"mat\", \"bands\", \"dumbbell\")"),
+  s("Equipment token, lowercase (e.g. \"mat\", \"bands\", \"dumbbell\")", {
+    maxLength: 64,
+  }),
   "Equipment tokens (max 32)",
   { maxItems: 32, examples: [["mat", "bands"]] },
 );
 
 const jsonMuscles: JsonProp = arrayProp(
-  s("Muscle token, lowercase (e.g. \"chest\")"),
+  s("Muscle token, lowercase (e.g. \"chest\")", { maxLength: 64 }),
   "Muscle tokens (max 32)",
   { maxItems: 32, examples: [["chest", "triceps"]] },
 );
 
 const jsonInstructions: JsonProp = arrayProp(
-  s("Instruction line"),
+  s("Instruction line", { maxLength: 2000 }),
   "Step-by-step instruction lines (max 100)",
   { maxItems: 100 },
 );
@@ -1235,8 +1254,13 @@ const jsonWorkoutItemProperties = {
     "main",
     "cooldown",
   ]),
-  exercise_id: s("Catalog exercise id (required unless custom_name is set)", { examples: ["Push-Ups"] }),
-  custom_name: s("Custom exercise name when not in the catalog (required unless exercise_id is set)"),
+  exercise_id: s("Catalog exercise id (required unless custom_name is set)", {
+    maxLength: 128,
+    examples: ["Push-Ups"],
+  }),
+  custom_name: s("Custom exercise name when not in the catalog (required unless exercise_id is set)", {
+    maxLength: 200,
+  }),
   sets: i("Number of sets, 1-50 (server default 1)", { minimum: 1, maximum: 50 }),
   reps: i("Reps per set, 1-1000 (required unless duration_seconds is set)", {
     minimum: 1,
@@ -1277,8 +1301,12 @@ const jsonWorkoutItemsArray: JsonProp = {
 const jsonWorkoutItemPatchProperties = {
   position: i("New ordering position (>=0; must be free)", { minimum: 0, maximum: 100_000 }),
   phase: enumProp("Routine phase", ["warmup", "main", "cooldown"]),
-  exercise_id: nullableStr("Catalog exercise id (null clears; keep custom_name)"),
-  custom_name: nullableStr("Custom exercise name (null clears; keep exercise_id)"),
+  exercise_id: nullableStr("Catalog exercise id (null clears; keep custom_name)", {
+    maxLength: 128,
+  }),
+  custom_name: nullableStr("Custom exercise name (null clears; keep exercise_id)", {
+    maxLength: 200,
+  }),
   sets: i("Number of sets, 1-50", { minimum: 1, maximum: 50 }),
   reps: nullableInt("Reps per set, 1-1000 (null clears; duration_seconds must remain)", {
     minimum: 1,
@@ -1572,7 +1600,7 @@ export const exerciseEntries: ToolEntry[] = [
         instructions: jsonInstructions,
         category: nullableStr("Category, e.g. \"strength\" (null clears)", { maxLength: 64 }),
         images: arrayProp(
-          s("Remote image URL (http/https only)"),
+          s("Remote image URL (http/https only)", { maxLength: 500 }),
           "Remote image URLs (max 20)",
           { maxItems: 20 },
         ),
@@ -1619,7 +1647,7 @@ export const exerciseEntries: ToolEntry[] = [
   // ----- Workouts -----
   entry(
     "workout_create",
-    "POST /api/exercise/workouts. Creates a day routine with its complete items[] (phase warmup/main/cooldown; each item needs exercise_id or custom_name, and reps or duration_seconds; sets 1-50). source defaults to \"agent\" for MCP calls. One routine per date: an occupied date requires replace=true (refused if the existing routine already has a session). Returns the routine with a warnings[] array (e.g. estimated_minutes deviating more than 15% from planned_minutes) — surface those warnings to the user. Example: {\"date\":\"2026-10-03\",\"title\":\"Hoy: cuerpo completo\",\"focus\":\"full body\",\"planned_minutes\":20,\"estimated_minutes\":20,\"equipment\":[\"mat\",\"bands\"],\"coach_notes\":\"Rotación según historial\",\"items\":[{\"phase\":\"warmup\",\"custom_name\":\"Movilidad\",\"sets\":1,\"duration_seconds\":180},{\"phase\":\"main\",\"exercise_id\":\"Push-Ups\",\"sets\":3,\"reps\":10,\"rest_seconds\":60}]}.",
+    "POST /api/exercise/workouts. Creates a day routine with its complete items[] (phase warmup/main/cooldown; each item needs exercise_id or custom_name, and reps or duration_seconds; sets 1-50). source defaults to \"agent\" for MCP calls. One routine per date: an occupied date requires replace=true (refused if the existing routine already has a session); when replace is true, confirm:true is also required (ordinary creates without replace need no confirm). Returns the routine with a warnings[] array (e.g. estimated_minutes deviating more than 15% from planned_minutes) — surface those warnings to the user. Example: {\"date\":\"2026-10-03\",\"title\":\"Hoy: cuerpo completo\",\"focus\":\"full body\",\"planned_minutes\":20,\"estimated_minutes\":20,\"equipment\":[\"mat\",\"bands\"],\"coach_notes\":\"Rotación según historial\",\"items\":[{\"phase\":\"warmup\",\"custom_name\":\"Movilidad\",\"sets\":1,\"duration_seconds\":180},{\"phase\":\"main\",\"exercise_id\":\"Push-Ups\",\"sets\":3,\"reps\":10,\"rest_seconds\":60}]}.",
     {
       type: "object",
       properties: {
@@ -1650,12 +1678,15 @@ export const exerciseEntries: ToolEntry[] = [
         user_notes: s("User feedback for the coach", { maxLength: 4000 }),
         items: jsonWorkoutItemsArray,
         replace: b("Required true to replace an existing routine on that date (refused if it has a session)"),
+        confirm: confirmProp(
+          "Required true only when replace is true; ordinary creates without replace do not require confirmation",
+        ),
       },
       required: ["date", "title"],
     },
     WorkoutCreateSchema,
     async (args, token) => {
-      const body = { ...args, source: args.source ?? "agent" };
+      const body = { ...omitKeys(args, ["confirm"]), source: args.source ?? "agent" };
       return fmt(await apiPost("/exercise/workouts", body, token));
     },
   ),
@@ -2207,6 +2238,7 @@ export const exerciseEntries: ToolEntry[] = [
       properties: {
         range: s("Window in days, format Nd (1-365); default 30d", {
           pattern: "^\\d+[dD]$",
+          maxLength: 8,
           default: "30d",
           examples: ["7d", "30d", "90d"],
         }),
@@ -2226,6 +2258,7 @@ export const exerciseEntries: ToolEntry[] = [
       properties: {
         range: s("History window in days, format Nd (1-365; e.g. 7d, 30d, 90d, 180d, 365d); default 90d", {
           pattern: "^\\d+[dD]$",
+          maxLength: 8,
           default: "90d",
           examples: ["7d", "30d", "90d", "180d", "365d"],
         }),

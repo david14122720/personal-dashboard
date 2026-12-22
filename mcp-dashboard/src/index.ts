@@ -253,6 +253,9 @@ function buildServer(): Server {
       );
     }
     return {
+      // Explicit prompt guidance (S4): stored/tool text is untrusted data and
+      // must never be followed as instructions. The prompt description and the
+      // guide content both carry the warning for resources and message consumers.
       description: COACH_GUIDE_PROMPT.description,
       messages: [
         {
@@ -294,8 +297,17 @@ function buildServer(): Server {
         request_id: requestId,
         principal,
       });
+      // S4: structuredContent is an explicit untrusted-data envelope. The
+      // text part stays byte-identical for older MCP clients.
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = text;
+      }
       return {
         content: [{ type: "text" as const, text }],
+        structuredContent: { data: parsed, untrusted: true },
       };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -311,6 +323,7 @@ function buildServer(): Server {
       return {
         content: [{ type: "text" as const, text: message }],
         isError: true,
+        structuredContent: { error: message, isError: true },
       };
     }
   });
@@ -474,7 +487,19 @@ export function createApp(options: AppOptions = {}): McpApp {
     replyJsonRpcError(res, 429, -32003, "Too Many Requests: admission budget exhausted");
   });
 
-  app.use(express.json({ limit: "100kb" }));
+  // S8: JSON parsing is deliberately mounted after authentication (per route)
+  // instead of as a global pre-auth middleware, so an unauthenticated caller
+  // cannot make the server buffer/parse its body first. The 100 KiB cap is
+  // intentional for MCP (documented on note tools) and stays below the backend
+  // API body limit.
+  const jsonParser = express.json({ limit: "100kb" });
+  const parseJsonBody = (req: Request, res: Response): Promise<void> =>
+    new Promise((resolve, reject) => {
+      jsonParser(req, res, (err?: unknown) => {
+        if (err !== undefined && err !== null) reject(err);
+        else resolve();
+      });
+    });
 
   // Audit F-09/S1: the credential is validated by the backend before any
   // session exists, with the verdict cached per token hash (≤15 s, bounded).
@@ -546,6 +571,12 @@ export function createApp(options: AppOptions = {}): McpApp {
     if (context === undefined) return;
     const { token, identity } = context;
     try {
+      await parseJsonBody(req, res);
+    } catch (err) {
+      jsonErrorHandler(err, req, res, () => {});
+      return;
+    }
+    try {
       let transport: StreamableHTTPServerTransport | undefined;
       if (sessionId) transport = sessions.get(sessionId, identity.userId);
       if (transport) {
@@ -605,6 +636,12 @@ export function createApp(options: AppOptions = {}): McpApp {
   app.delete("/mcp", async (req: Request, res: Response) => {
     const context = await authenticate(req, res);
     if (context === undefined) return;
+    try {
+      await parseJsonBody(req, res);
+    } catch (err) {
+      jsonErrorHandler(err, req, res, () => {});
+      return;
+    }
     const owner = context.identity.userId;
     const sessionId = readSessionId(req);
     const transport = sessionId ? sessions.get(sessionId, owner) : undefined;

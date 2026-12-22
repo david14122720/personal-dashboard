@@ -337,6 +337,7 @@ test("malformed JSON is a 400 JSON parse error with no stack and no X-Powered-By
 
   const res = await rawPost(base, {
     headers: {
+      Authorization: "Bearer pd_parse_error_test_token",
       "Content-Type": "application/json",
       Accept: "application/json, text/event-stream",
       "Content-Length": "1",
