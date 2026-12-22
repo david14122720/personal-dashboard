@@ -37,6 +37,7 @@ use uuid::Uuid;
 use crate::{
     auth::helper::require_user_id,
     error::AppError,
+    finance::dates::today_bogota,
     routes::{parse_read_shape, ShapeQuery},
     state::AppState,
 };
@@ -374,6 +375,17 @@ fn map_goal_db_err(e: sqlx::Error) -> AppError {
     AppError::Internal
 }
 
+/// Validate an explicit `start_date`, else default to the current Bogotá day.
+fn resolve_create_start_date(
+    raw: Option<&str>,
+    today_bogota: NaiveDate,
+) -> Result<NaiveDate, AppError> {
+    match raw {
+        Some(raw) => validate_calendar_date(raw, "start_date"),
+        None => Ok(today_bogota),
+    }
+}
+
 pub async fn create_goal_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -383,10 +395,7 @@ pub async fn create_goal_handler(
     let name = validate_required_text(&body.name, MAX_NAME_LEN, "name")?;
     let area = validate_required_text(&body.area, MAX_AREA_LEN, "area")?;
     let status = validate_goal_status_opt(body.status.as_deref())?;
-    let start = match body.start_date.as_deref() {
-        Some(raw) => validate_calendar_date(raw, "start_date")?,
-        None => Utc::now().date_naive(),
-    };
+    let start = resolve_create_start_date(body.start_date.as_deref(), today_bogota())?;
     let due = match body.due_date.as_deref() {
         Some(raw) => Some(validate_calendar_date(raw, "due_date")?),
         None => None,
@@ -981,6 +990,66 @@ mod tests {
         .await
         .expect_err("due before start must be 422");
         assert_422(err);
+        cleanup_user(&pool, user_id).await;
+    }
+
+    #[test]
+    fn omitted_start_date_uses_the_supplied_bogota_today_and_explicit_stays_validated() {
+        let bogota_today = NaiveDate::from_ymd_opt(2026, 9, 23).unwrap();
+        assert_eq!(
+            resolve_create_start_date(None, bogota_today).unwrap(),
+            bogota_today
+        );
+        assert_eq!(
+            resolve_create_start_date(Some(" 2026-09-10 "), bogota_today).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 9, 10).unwrap()
+        );
+        assert_422(resolve_create_start_date(Some("2026-02-30"), bogota_today).unwrap_err());
+    }
+
+    #[tokio::test]
+    async fn create_goal_omitted_start_date_uses_bogota_today() {
+        let Some(pool) = test_pool() else {
+            eprintln!("SKIP create_goal_omitted_start_date_uses_bogota_today: no DATABASE_URL");
+            return;
+        };
+        let (state, headers, user_id) = db_state(&pool).await;
+        let before = today_bogota();
+        let (status, Json(created)) = create_goal_handler(
+            State(state.clone()),
+            headers.clone(),
+            goal_body(&format!("goal-{}", Uuid::new_v4()), "study"),
+        )
+        .await
+        .expect("create goal");
+        let after = today_bogota();
+        assert_eq!(status, StatusCode::CREATED);
+        assert!(
+            created.start_date == before || created.start_date == after,
+            "omitted start_date must default to Bogotá today ({before} or {after}), got {}",
+            created.start_date
+        );
+
+        let explicit_start = NaiveDate::from_ymd_opt(2026, 9, 10).unwrap();
+        let explicit_due = NaiveDate::from_ymd_opt(2026, 9, 12).unwrap();
+        let (status, Json(explicit)) = create_goal_handler(
+            State(state.clone()),
+            headers.clone(),
+            Json(
+                serde_json::from_value(json!({
+                    "name": format!("goal-{}", Uuid::new_v4()),
+                    "area": "study",
+                    "start_date": "2026-09-10",
+                    "due_date": "2026-09-12"
+                }))
+                .expect("valid body"),
+            ),
+        )
+        .await
+        .expect("create explicit goal");
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(explicit.start_date, explicit_start);
+        assert_eq!(explicit.due_date, Some(explicit_due));
         cleanup_user(&pool, user_id).await;
     }
 }

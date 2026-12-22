@@ -734,6 +734,17 @@ fn map_habit_db_err(e: sqlx::Error) -> AppError {
     AppError::Internal
 }
 
+/// Validate an explicit `start_date`, else default to the current Bogotá day.
+fn resolve_create_start_date(
+    raw: Option<&str>,
+    today_bogota: NaiveDate,
+) -> Result<NaiveDate, AppError> {
+    match raw {
+        Some(raw) => validate_calendar_date(raw, "start_date"),
+        None => Ok(today_bogota),
+    }
+}
+
 pub async fn create_habit_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -745,10 +756,7 @@ pub async fn create_habit_handler(
     let frequency = validate_frequency(body.frequency.as_deref())?;
     let mask = validate_days_mask(&frequency, body.days_of_week.as_deref())?;
     let target = validate_target(body.target_per_period.as_deref())?;
-    let start = match body.start_date.as_deref() {
-        Some(raw) => validate_calendar_date(raw, "start_date")?,
-        None => Utc::now().date_naive(),
-    };
+    let start = resolve_create_start_date(body.start_date.as_deref(), today_bogota())?;
     let end = match body.end_date.as_deref() {
         Some(raw) => Some(validate_calendar_date(raw, "end_date")?),
         None => None,
@@ -2648,6 +2656,66 @@ mod tests {
         assert_eq!(stored.0, "done");
         assert_eq!(stored.1, 1);
         assert_eq!(log_row_count(&pool, user_id).await, 1);
+        cleanup_user(&pool, user_id).await;
+    }
+
+    #[test]
+    fn omitted_start_date_uses_the_supplied_bogota_today_and_explicit_stays_validated() {
+        let bogota_today = NaiveDate::from_ymd_opt(2026, 9, 23).unwrap();
+        assert_eq!(
+            resolve_create_start_date(None, bogota_today).unwrap(),
+            bogota_today
+        );
+        assert_eq!(
+            resolve_create_start_date(Some(" 2026-09-10 "), bogota_today).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 9, 10).unwrap()
+        );
+        assert_422(resolve_create_start_date(Some("2026-02-30"), bogota_today).unwrap_err());
+    }
+
+    #[tokio::test]
+    async fn create_habit_omitted_start_date_uses_bogota_today() {
+        let Some(pool) = test_pool() else {
+            eprintln!("SKIP create_habit_omitted_start_date_uses_bogota_today: no DATABASE_URL");
+            return;
+        };
+        let (state, headers, user_id) = db_state(&pool).await;
+        let before = today_bogota();
+        let (status, created) = create_habit_handler(
+            State(state.clone()),
+            headers.clone(),
+            habit_body(&format!("habit-{}", Uuid::new_v4())),
+        )
+        .await
+        .expect("create habit");
+        let after = today_bogota();
+        assert_eq!(status, StatusCode::CREATED);
+        assert!(
+            created.start_date == before || created.start_date == after,
+            "omitted start_date must default to Bogotá today ({before} or {after}), got {}",
+            created.start_date
+        );
+
+        let explicit_start = NaiveDate::from_ymd_opt(2026, 9, 10).unwrap();
+        let explicit_end = NaiveDate::from_ymd_opt(2026, 9, 12).unwrap();
+        let (status, explicit) = create_habit_handler(
+            State(state.clone()),
+            headers.clone(),
+            Json(
+                serde_json::from_value(json!({
+                    "name": format!("habit-{}", Uuid::new_v4()),
+                    "direction": "build",
+                    "start_date": "2026-09-10",
+                    "end_date": "2026-09-12"
+                }))
+                .expect("valid habit body"),
+            ),
+        )
+        .await
+        .expect("create explicit habit");
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(explicit.start_date, explicit_start);
+        assert_eq!(explicit.end_date, Some(explicit_end));
         cleanup_user(&pool, user_id).await;
     }
 }
