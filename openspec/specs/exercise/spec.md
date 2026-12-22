@@ -282,9 +282,19 @@ Sessions SHALL belong to a routine: `session_start` SHALL require a
 `workout_id` and no ad-hoc session SHALL be creatable (S13/L2). A routine SHALL
 admit at most one session; starting moves it to `in_progress`. Logging a set
 (`session_log_set`) SHALL require an open session and an item of that routine
-and SHALL be idempotent per `(session, workout_item, set_number)`. Finishing
-SHALL close the session with real duration and mark the linked routine done
-with the explicit completion attribution.
+and SHALL be idempotent per `(session, workout_item, set_number)`. Unlogging a
+set (`DELETE
+/api/exercise/sessions/{session_id}/sets/{workout_item_id}/{set_number}`)
+SHALL delete the snapshot `set_logs` row from an owned open session and answer
+`204` idempotently (including when already absent); closed sessions SHALL answer
+`409` without deleting, foreign/unknown sessions `404`, `set_number` outside
+`1..=100` `422`, and non-UUID path segments `400`. The Hoy/ExerciseScreen set
+toggle SHALL persist an unmark through this endpoint and revalidate, so the
+removal survives reload and session finish; a failed DELETE SHALL leave the set
+marked and surface the error. `session_update` SHALL NOT delete individual
+set-log rows; explicit `session_delete` remains the only session deletion.
+Finishing SHALL close the session with real duration and mark the linked
+routine done with the explicit completion attribution.
 
 #### Scenario: Session start without routine is rejected
 
@@ -298,6 +308,23 @@ with the explicit completion attribution.
 - WHEN the same item and set number are logged twice with different values
 - THEN only one set-log row exists for that key, mutable values update, and the
   snapshot columns keep their first-logged exercise/muscle values
+
+#### Scenario: Active-session unmark persists through reload and finish
+
+- GIVEN an owned open session with a logged set (`workout_item_id` and
+  `set_number`)
+- WHEN the user unmarks it in Hoy/ExerciseScreen and the DELETE answers `204`
+- THEN the session no longer includes that set, repeating DELETE stays `204`,
+  reloading keeps it unmarked, and finishing the session excludes the removed
+  set from history
+
+#### Scenario: Unlog rejects closed sessions, foreign users and invalid paths
+
+- GIVEN a logged set in a session
+- WHEN DELETE is called on a closed session or by another user, or with
+  `set_number` 0/101 or non-UUID path segments
+- THEN the closed session answers `409` without deleting, foreign session `404`,
+  out-of-range `422`, non-UUID `400`, and the owner's row remains intact
 
 #### Scenario: Finished session is visible in history
 
@@ -591,6 +618,17 @@ one caller-owned row, answers 403 for curated global rows and 404 for
 foreign/missing rows. Global curated rows (`user_id IS NULL`) are visible to all
 authenticated users; owner manual rows are visible only to their owner.
 
+Custom catalog exercise `images[]` SHALL use a stricter write-time contract
+than `exercise_media`: `POST /api/exercise/catalog` and `PATCH
+/api/exercise/catalog/{id}` SHALL accept only `https://` URLs, max 500
+characters each, no whitespace/control/backslashes/userinfo/port/IPv6,
+deduplicated after trim, max 20, on the exact image host allowlist
+(`cdn.jsdelivr.net`, `raw.githubusercontent.com`, `upload.wikimedia.org`).
+YouTube hosts and all other hosts/lookalikes SHALL be rejected for `images[]`;
+YouTube remains supported only through `exercise_media` media rows. Validation
+SHALL run on write only; existing stored `images[]` rows SHALL NOT be migrated
+or rewritten.
+
 Custom catalog exercises (`source='custom'`) SHALL support `name_es` /
 `instructions_es` (Spanish-first display with English fallback) and
 caller-owned manual `exercise_media` rows like dataset rows. Workout items SHALL
@@ -619,6 +657,22 @@ are required to display custom media.
   normalize to a `youtube-nocookie.com/embed/<id>` `youtube` row, non-https or
   disallowed/lookalike hosts and duplicate URLs are rejected with actionable
   errors
+
+#### Scenario: Custom exercise images accept only allowed image hosts on write
+
+- GIVEN a custom catalog create/update payload
+- WHEN `images[]` contains `https://` URLs on `cdn.jsdelivr.net`,
+  `raw.githubusercontent.com` or `upload.wikimedia.org`
+- THEN the trimmed URLs are deduplicated and stored; the same write with
+  `http://`, another or lookalike host, YouTube hosts, parser tricks, >500
+  chars or >20 images is rejected with 422 and nothing is written
+
+#### Scenario: Stored image rows are left untouched
+
+- GIVEN a persisted catalog row whose `images[]` predates the stricter rule
+- WHEN it is read or updated without re-sending invalid image URLs
+- THEN reads continue returning the stored row and no migration rewrites
+  existing rows; only a write payload with invalid `images[]` is rejected
 
 #### Scenario: Server never fetches media URLs
 
@@ -984,7 +1038,16 @@ explicit null clears; `set_exercise_media`/`remove_exercise_media` SHALL validat
 URLs/hosts, normalize YouTube and enforce ownership. `upsert_exercise` on
 dataset rows SHALL allow only (and only for the instance owner; other
 authenticated users receive 403) translations/activation; `delete_exercise`
-SHALL allow custom rows only.
+SHALL allow custom rows only. Round 12 MCP hardening: destructive/full-replace
+Exercise tools (`update_profile`, `delete_exercise`, `workout_replace_items`,
+`workout_remove_item`, `workout_delete`, `session_delete`,
+`delete_measurement`, `set_exercise_media`, `remove_exercise_media`) SHALL
+require explicit `confirm: true` before any backend call (never forwarded) and
+`workout_create` SHALL require it only when `replace: true`; input schemas SHALL
+bound free-text/query/date/range/URL fields; `tools/call` results SHALL keep the
+existing text fallback and add `structuredContent` with an explicit untrusted
+marker; and the coach guide/prompt SHALL warn that stored/tool text is data,
+never instructions.
 
 #### Scenario: get_context carries planning, body and media signals
 
@@ -1026,6 +1089,14 @@ SHALL allow custom rows only.
 - THEN the dataset row is rejected with guidance to deactivate it instead, while
   the custom row is deleted and any routine item keeps a fallback name/history
   snapshot
+
+#### Scenario: Destructive exercise tools require confirmation
+
+- GIVEN a destructive/full-replace Exercise tool call
+- WHEN `confirm` is missing or false
+- THEN it is rejected before any backend fetch; with `confirm: true` the call
+  proceeds and `confirm` is not forwarded; `workout_create` only requires it
+  when `replace: true`
 
 ### Requirement: Coach Guide Resource and Prompt
 
@@ -1106,7 +1177,11 @@ balance; and **Perfil** (`/dashboard/ejercicio/perfil/`) with equipment, level,
 goals, limitations, coach notes, the **Cuerpo** fieldset (height, birth date,
 sex for formula, activity level, target weight, optional manual BMR, Registrar
 peso) and the **Créditos** section. Dates and times SHALL use
-`America/Bogota`; "today" SHALL be computed in that zone. The UI SHALL display
+`America/Bogota`; "today" SHALL be computed in that zone through shared calendar
+helpers, including day/week/month ranges and `useTodayBogota` refreshing at
+Bogotá midnight and on visibility changes. Omitted `start_date` on goal and
+habit creation SHALL default to today in `America/Bogota` (explicit dates
+remain validated; the goal form sends an explicit Bogotá date on create). The UI SHALL display
 Coach/Manual badges, `coach_notes`, unconfirmed-past «¿La hiciste?» with
 Terminada/Omitida, and an empty state suggesting asking Hermes plus manual
 creation. The optional S10 habit toggle is out of scope for this delivery.
@@ -1137,8 +1212,10 @@ creation. The optional S10 habit toggle is out of scope for this delivery.
 #### Scenario: Bogotá date boundary
 
 - GIVEN an instant that is a different calendar day in UTC than in Bogotá
-- WHEN "today" and routine dates are computed
-- THEN the UI and backend use the `America/Bogota` calendar day
+- WHEN "today", ranges, midnight refresh or omitted goal/habit start dates are
+  computed
+- THEN the UI and backend use the `America/Bogota` calendar day, not
+  device-local/UTC dates
 
 #### Scenario: Semana manages routines and templates
 
@@ -1195,8 +1272,11 @@ Créditos), all **41** MCP tools, the 19-rule coach resource/prompt, shared
 metrics definitions plus body calculations (age Bogotá, BMI/WHO adult categories
 and minor/missing-birth-date note, Mifflin-St Jeor BMR + manual override
 priority/labels, TDEE factors, 7/30/90 trends + 7-day moving average + target
-distance, hints, `profile_complete`, privacy), body/measurement and media REST
-endpoints + URL allowlist/normalization/no-fetch rule, CSP fix, data model
+distance, hints, `profile_complete`, privacy), body/measurement, active-session
+unlog and media REST endpoints + URL allowlist/normalization/no-fetch rule and
+the stricter write-only custom-exercise `images[]` image-host allowlist,
+round-12 observed performance measurements (seeded ephemeral test data, not
+SLAs), CSP fix, data model
 (migrations 0025/0026/0027, `body_measurement`, `exercise_media`, session
 `weight_kg`), provenance and credits, enrichment pipeline (pinned RepDB
 `240f8021…` + exercemus `8286156…` fetched at runtime, conservative exact/high
@@ -1248,8 +1328,9 @@ inventing actions.
   403, 9 no-media exercises incl Shadow Boxing, bare `custom_name` items without
   catalog detail/media/instructions, legacy catalog `images[]` not rendered when
   `media` is empty, UI catalog limit 100, Historial
-  lacking a date-range filter, planned-value active-session set logging, and no
-  template deletion in UI or MCP) rather than inventing actions
+  lacking a date-range filter, planned-value active-session set logging with
+  persistent unlog via DELETE, image `images[]` write-only stricter host policy,
+  and no template deletion in UI or MCP) rather than inventing actions
 
 #### Scenario: Module README is self-contained
 
@@ -1259,7 +1340,9 @@ inventing actions.
   bundled Spanish seed (`--translations`, 887 entries/names, 3,788 steps,
   authored `Iron_Cross`/`Side_Jackknife` supplemental exception, NULL/empty fill
   and owner preservation), custom catalog media/instructions vs bare
-  `custom_name` limitation, Spanish visible credits with verbatim RepDB
+  `custom_name` limitation, active-session unlog endpoint and persistent UI
+  unmark, write-only custom `images[]` image-host allowlist, performance
+  measurements on seeded ephemeral test data, Spanish visible credits with verbatim RepDB
   attribution, responsive media layout notes, import commands and catalog-before-
   media order (catalog + media enrichment), migration note,
   CSP diagnosis/fix and verification commands in the repository, and all
@@ -1278,8 +1361,45 @@ inventing actions.
   claim that the CSP omits the remote media hosts, that Spanish comes only from
   RepDB matches, that English fallback is the default for seeded dataset rows,
   that `Iron_Cross`/`Side_Jackknife` have zero steps without the supplemental
-  exception, or that obsolete English credit/license constants are current
-  behavior remains
+  exception, that custom exercise images accept non-https/YouTube hosts, that
+  active-session unmark is local-only, or that obsolete English
+  credit/license constants are current behavior remains
+
+### Requirement: Exercise Query and Frontend Performance
+
+Exercise read paths (context, workouts, sessions, templates) SHALL batch N+1
+reads and load independent context/metrics branches concurrently while
+preserving response shape, ordering, error mapping and identical response
+hashes for equivalent data. Quick-complete SHALL batch planned `set_logs`
+snapshot inserts atomically without changing snapshot content. Progreso charts
+SHALL be dynamically imported on the client so route JS is deferred. Observed
+measurements on seeded ephemeral PostgreSQL 15 test data (not production SLAs):
+context 67→21 SQL / 50.9→13.2 ms; workouts 77→7 SQL / 39.9→6.3 ms; sessions
+13→4 SQL / 7.9→4.7 ms; templates 9→6 SQL / 3.8→3.0 ms (identical response
+hashes); quick-complete 5,000→10 `set_logs` INSERT statements / 5.64× faster;
+movement summary 13.0→7.2 ms; Progreso route lazy JS 550,653→71,343 bytes
+(−87%) with total static output +8,111 bytes.
+
+#### Scenario: Batched exercise reads preserve output
+
+- GIVEN seeded equivalent session/workout/context data
+- WHEN the batched/concurrent loaders run
+- THEN response shape, item/set ordering and error mapping match the prior
+  single-query behavior and the response hash is identical
+
+#### Scenario: Quick-complete snapshot remains unchanged while batched
+
+- GIVEN a planned routine with many items/sets and no logged sets
+- WHEN the session quick-completes
+- THEN the same planned set-log snapshots are created in batched inserts and
+  history/metrics count the same sets
+
+#### Scenario: Progreso charts load lazily
+
+- GIVEN the Progreso route renders
+- WHEN chart modules are loaded
+- THEN charts are dynamically imported client-side with a bounded loading
+  fallback, and the route's initial JS is reduced as measured above
 
 ### Requirement: Out of Scope and Non-Destructive Boundaries
 

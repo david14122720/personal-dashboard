@@ -85,6 +85,11 @@ MCP server (Streamable HTTP, TS) ──┘         │
   (0027 is additive only: it never drops, renames or rewrites existing rows).
 - **Date/timezone**: calendar dates and "today" are computed in
   `America/Bogota` (UTC−05:00); routines store a Bogota calendar `DATE`.
+  Frontend day/week/month ranges derive through shared Bogotá calendar helpers,
+  and `useTodayBogota` refreshes at Bogotá midnight and on visibility changes.
+  Omitted `start_date` on goal/habit creation defaults to today in
+  `America/Bogota` (explicit dates remain validated; the goal form sends an
+  explicit Bogotá date on create).
 
 ### Frontend (Next.js static export + SWR)
 
@@ -104,8 +109,9 @@ MCP server (Streamable HTTP, TS) ──┘         │
   motion, the `<ExerciseMedia>` cascade with inert fallback placeholder, the
   work/rest timer (`WorkRestTimer`), optional feedback modal
   (`SessionFeedbackModal`), history edit/delete (`HistoryScreen`,
-  `SessionEditModal`), Progreso charts (`ProgressScreen`, `ExerciseCharts`,
-  `BodyWeightChart`), body/weight modal (`WeightLogModal`) and Créditos section
+  `SessionEditModal`), Progreso charts (`ProgressScreen` lazy-loading
+  `ExerciseCharts` and `BodyWeightChart`), body/weight modal (`WeightLogModal`)
+  and Créditos section
   (`ExerciseCredits`), Biblioteca credit footer and the T9 modals
   (`ExerciseCatalogFormModal`, `ExerciseDetailModal`, `RoutineDetailModal`,
   `RoutineEditModal`, `TemplatesModal`, `SessionDetailModal`).
@@ -164,7 +170,12 @@ checklist/toggle, previous/next exercise, next-up hint, phase timing,
 planned-minutes timer ring, a work/rest timer (work counts down timed exercises
 or counts up rep-based sets; rest counts down; it never marks a set or finishes
 the session), and start/one-tap finish/optional-feedback finish/skip actions.
-The optional feedback modal collects RPE, energy, discomfort and notes.
+The optional feedback modal collects RPE, energy, discomfort and notes. Set
+toggles log planned values through `session_log_set`; unmarking an already-logged
+set in an open session calls
+`DELETE /api/exercise/sessions/{session_id}/sets/{workout_item_id}/{set_number}`,
+so the removal persists across reloads and finish (closed sessions reject with
+`409`).
 
 ### `<ExerciseMedia>` cascade and body UI notes
 
@@ -208,6 +219,18 @@ All 41 tools follow the S6 naming convention as exposed (`get_*`, `body`,
 always the first tool to call. The parity matrix has the full endpoint/surface
 mapping; this is the complete list.
 
+Round 12 hardening: destructive/full-replace Exercise tools require
+`confirm: true` (`update_profile`, `delete_exercise`, `workout_replace_items`,
+`workout_remove_item`, `workout_delete`, `session_delete`, `delete_measurement`,
+`set_exercise_media`, `remove_exercise_media`) and `workout_create` requires it
+only when `replace: true`; missing/false confirmation is rejected before any
+backend call and `confirm` is stripped before forwarding. Tool schemas bound
+free-text/query/date/range/URL inputs to backend limits, and `tools/call`
+responses keep the existing text fallback plus `structuredContent`
+(`{ data, untrusted: true }` on success, `{ error, isError: true }` on error)
+with prompt guidance that stored/tool text is untrusted data, never
+instructions. The tool and 19-rule counts are unchanged.
+
 ### Context and profile (3)
 
 - `get_context` — `GET /api/exercise/context` (`days_back` default 14, `days_ahead` default 3). Returns profile/`profile_complete` (body-based completeness), the additive `body` summary block (same numbers as `get_body`), recent sessions with snapshot set logs and `weight_kg`, `last_done_by_exercise`, `muscle_status`, adherence, `unconfirmed_past`, planned routines with per-item `has_media`, `user_notes`, `hints`, and today's Bogota date.
@@ -236,7 +259,7 @@ mapping; this is the complete list.
 
 ### Routines and templates (17)
 
-- `workout_create` — `POST /api/exercise/workouts` (complete `items[]`, optional `replace=true`; source defaults `agent` from MCP; returns `warnings[]`).
+- `workout_create` — `POST /api/exercise/workouts` (complete `items[]`, optional `replace=true`; when `replace=true`, `confirm=true` is required; source defaults `agent` from MCP; returns `warnings[]`).
 - `workout_list` — `GET /api/exercise/workouts` (`from`, `to`, `status`).
 - `workout_get` — `GET /api/exercise/workouts/{id}` (items include `has_media`).
 - `workout_update` — `PATCH /api/exercise/workouts/{id}` (metadata; returns `warnings[]`).
@@ -276,6 +299,28 @@ mapping; this is the complete list.
 - **Content**: the 19 rules verbatim in Spanish (12 base + 6 body + 1 media).
   See [`exercise-coach.md`](exercise-coach.md) and
   [`mcp-dashboard/src/exercise-guide.ts`](../mcp-dashboard/src/exercise-guide.ts).
+
+## Session set logging and active-session unlog
+
+- `PUT /api/exercise/sessions/{session_id}/sets`: logs or updates a set for an
+  open session and an item of its routine (`workout_item_id`, `set_number`,
+  `reps` or `duration_seconds`, optional `weight`); idempotent per
+  `(session, workout_item_id, set_number)` while snapshot columns keep their
+  first-logged values (MCP `session_log_set`).
+- `DELETE /api/exercise/sessions/{session_id}/sets/{workout_item_id}/{set_number}`:
+  removes one logged snapshot set from an owned **open** session and returns
+  `204` idempotently (also when the set is already absent). A closed/finished
+  session returns `409` without deleting; a foreign or unknown session returns
+  `404` (no cross-user leakage); `set_number` outside `1..=100` returns `422`;
+  non-UUID path segments are rejected by the Path extractor with `400`. There
+  is no MCP tool for unlogging (41 tools unchanged). `ExerciseScreen` persists
+  an unmark through this endpoint, updates its local set override and
+  revalidates the exercise namespace, so the set stays removed after reload and
+  finish; a failed DELETE surfaces the error without falsely unmarking it.
+- Active-session logging still uses the planned reps/duration/target weight;
+  corrections to a finished session remain `PATCH /api/exercise/sessions/{id}`
+  (`session_update`) in Historial/MCP or explicit `session_delete` (removes the
+  session and its set logs); `session_update` cannot delete one set-log row.
 
 ## Body and media REST endpoints
 
@@ -342,6 +387,13 @@ services.
   subdomains): `youtube.com`, `www.youtube.com`, `m.youtube.com`, `youtu.be`,
   `youtube-nocookie.com`, `www.youtube-nocookie.com`, `cdn.jsdelivr.net`,
   `raw.githubusercontent.com`, `upload.wikimedia.org`.
+- **Custom exercise `images[]` policy**: `POST /api/exercise/catalog` and
+  `PATCH /api/exercise/catalog/{id}` accept custom exercise images only as
+  `https://` URLs on the exact image host allowlist (`cdn.jsdelivr.net`,
+  `raw.githubusercontent.com`, `upload.wikimedia.org`; YouTube hosts are
+  media-only and rejected), max 500 chars each, max 20 after trim/dedupe, with
+  the same parser-trick restrictions. Validation runs on write only; existing
+  stored rows are not migrated or rewritten.
 - **YouTube normalization**: watch/`youtu.be`/embed/shorts URLs on the allowed
   YouTube hosts are normalized to
   `https://www.youtube-nocookie.com/embed/<11-char-id>` with type `youtube`;
@@ -756,6 +808,25 @@ still require explicit approval. Do not modify or delete data from other
 modules; the exercise tables cascade only from `users(id)` and account/body
 data is user-scoped.
 
+## Performance measurements (round 12)
+
+Measured on seeded ephemeral PostgreSQL 15 test data with identical response
+hashes verifying preserved behavior (not production SLAs):
+
+- Exercise context (`GET /api/exercise/context`): 67 → 21 SQL statements,
+  50.9 → 13.2 ms (independent context/metrics branches loaded concurrently).
+- Workout reads: 77 → 7 SQL statements, 39.9 → 6.3 ms (batched items, open
+  sessions and media lookup).
+- Session reads: 13 → 4 SQL statements, 7.9 → 4.7 ms (batched session set-log
+  reads).
+- Templates: 9 → 6 SQL statements, 3.8 → 3.0 ms.
+- Quick-complete: 5,000 → 10 `set_logs` INSERT statements and 5.64× faster
+  (planned-set snapshot inserts batched).
+- Movement summary (`GET /api/movements/summary`): 13.0 → 7.2 ms (parallel
+  aggregates).
+- Progreso route lazy chart JS: 550,653 → 71,343 bytes (−87%), with total
+  static output +8,111 bytes (charts dynamically imported on the client).
+
 ## Verification commands
 
 Use a throwaway user/database for database-backed checks, never destructive data.
@@ -927,14 +998,17 @@ DATABASE_URL=postgres://... scripts/import-exercise-media.sh
   has no single bulk-replace UI control, but the item-level editor reaches the
   same final item list (the `replaceExerciseWorkoutItems` API function exists
   and is tested, but no component calls it).
-- **Active-session set logging uses planned values and local unmark:** Hoy's set
-  toggle logs the planned reps/duration/target weight through
+- **Active-session set logging uses planned values; unmark persists via API:**
+  Hoy's set toggle logs the planned reps/duration/target weight through
   `session_log_set`; it has no per-set actual-value inputs during the session
   (corrections are available afterward in Historial via `session_update`, or
-  over MCP). Clicking an already-logged set in Hoy only unmarks it in local
-  view state; the immutable set-log row remains in the backend until corrected
-  through `session_update`/Historial or an explicit session delete (there is no
-  delete-set verb).
+  over MCP). Clicking an already-logged set in an open session calls
+  `DELETE /api/exercise/sessions/{session_id}/sets/{workout_item_id}/{set_number}`
+  and persists the removal (idempotent `204`, revalidated through the API), so
+  it stays unmarked after reload and does not return at finish. Closed sessions
+  reject the endpoint with `409`; `session_update` cannot delete individual
+  snapshot set rows (explicit `session_delete` removes the session). No MCP tool
+  is added for unlogging (41 tools unchanged).
 - **Historial has no date-range filter:** Historial loads all finished sessions
   (`session_list` without `from`/`to`) and filters by exercise/muscle through
   the history endpoints; Progreso uses `session_list(from,to)` for its selected
