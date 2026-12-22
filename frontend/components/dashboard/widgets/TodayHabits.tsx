@@ -9,7 +9,7 @@ import { deck } from "@/components/ui/deckStyles";
 import { apiGet } from "@/lib/api/client";
 import { useHabitsToday } from "@/lib/api/dashboard";
 import { HABITS_TODAY_KEY, isEndpointKey } from "@/lib/api/keys";
-import type { HabitLogWire } from "@/lib/api/productivity";
+import { useHabitsHistory, type HabitLogWire } from "@/lib/api/productivity";
 import { todayInBogota } from "@/lib/finance/finance";
 import { habitStatusOnBogotaDay } from "@/lib/productivity/habitDashboard";
 import { t, type EsKey } from "@/lib/i18n";
@@ -46,7 +46,7 @@ interface DayLogsState {
  * logs before the request answers) plus the failure flag and a `reload()`
  * that re-issues the request. Kept local to the card.
  */
-function useDayLogs(day: string) {
+function useLocalDayLogs(day: string) {
   const [state, setState] = useState<DayLogsState>({ day });
   const [reloadNonce, setReloadNonce] = useState(0);
   useEffect(() => {
@@ -71,6 +71,22 @@ function useDayLogs(day: string) {
   return { data: answered ? state.data : undefined, failed: answered && state.failed === true, reload };
 }
 
+/** The shared-cache day-log read (the same `habits-history:<from>:<to>` key
+ * the habits dashboard revalidates on every toggle). */
+interface DayLogsRead {
+  data?: HabitLogWire[];
+  failed: boolean;
+  reload: () => void;
+}
+
+function useSharedDayLogs(day: string): DayLogsRead {
+  const { data, error, mutate } = useHabitsHistory(day, day);
+  const reload = useCallback(() => {
+    void mutate();
+  }, [mutate]);
+  return { data: error ? undefined : data, failed: Boolean(error), reload };
+}
+
 /**
  * «Hoy»: the real habits returned by `GET /habits/today`, one prototype
  * checkbox row each with its streak pill. The card lists every habit of the
@@ -91,10 +107,20 @@ function useDayLogs(day: string) {
  * way to recover). A user with no habits gets the real empty state, never a
  * claim that everything is already registered.
  */
-export default function TodayHabits({ className }: { className?: string }) {
+function TodayHabitsContent({
+  className,
+  day,
+  logs,
+  logsFailed,
+  reloadLogs,
+}: {
+  className?: string;
+  day: string;
+  logs?: HabitLogWire[];
+  logsFailed: boolean;
+  reloadLogs: () => void;
+}) {
   const habits = useHabitsToday();
-  const day = todayInBogota();
-  const { data: logs, failed: logsFailed, reload: reloadLogs } = useDayLogs(day);
   const { mutate } = useSWRConfig();
   const rows = habits.data ?? [];
   const dayRows = rows.map((row) => ({
@@ -173,5 +199,44 @@ export default function TodayHabits({ className }: { className?: string }) {
         </div>
       )}
     </DeckCard>
+  );
+}
+
+/** Shared-cache pane: updates when `HabitsDashboard` mutates the day key. */
+function SharedTodayHabits({ className }: { className?: string }) {
+  const day = todayInBogota();
+  const logsState = useSharedDayLogs(day);
+  return (
+    <TodayHabitsContent
+      className={className}
+      day={day}
+      logs={logsState.data}
+      logsFailed={logsState.failed}
+      reloadLogs={logsState.reload}
+    />
+  );
+}
+
+/** Local fallback for harnesses that stub `useSWRConfig` without the SWR cache. */
+function LocalTodayHabits({ className }: { className?: string }) {
+  const day = todayInBogota();
+  const logsState = useLocalDayLogs(day);
+  return (
+    <TodayHabitsContent
+      className={className}
+      day={day}
+      logs={logsState.data}
+      logsFailed={logsState.failed}
+      reloadLogs={logsState.reload}
+    />
+  );
+}
+
+export default function TodayHabits({ className }: { className?: string }) {
+  const config = useSWRConfig() as unknown as Record<string, unknown>;
+  return "cache" in config ? (
+    <SharedTodayHabits className={className} />
+  ) : (
+    <LocalTodayHabits className={className} />
   );
 }

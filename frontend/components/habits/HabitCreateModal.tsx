@@ -73,6 +73,7 @@ export interface HabitCreateModalProps {
 export default function HabitCreateModal({ open, onClose, onCreated }: HabitCreateModalProps) {
   const panelRef = useRef<HTMLDivElement | null>(null);
   const nameRef = useRef<HTMLInputElement | null>(null);
+  const submittingRef = useRef(false);
 
   const [name, setName] = useState("");
   const [direction, setDirection] = useState<HabitDirection>("build");
@@ -164,6 +165,7 @@ export default function HabitCreateModal({ open, onClose, onCreated }: HabitCrea
 
   async function handleSubmit(event: React.FormEvent): Promise<void> {
     event.preventDefault();
+    if (submittingRef.current) return;
     setError(null);
     if (!name.trim()) {
       setNameError(t("habitsDashboard.createNameRequired"));
@@ -179,6 +181,7 @@ export default function HabitCreateModal({ open, onClose, onCreated }: HabitCrea
       setError(t("habitsDashboard.createInvalid"));
       return;
     }
+    submittingRef.current = true;
     setPending(true);
     try {
       await createHabit({
@@ -206,6 +209,7 @@ export default function HabitCreateModal({ open, onClose, onCreated }: HabitCrea
         setError(t("habitsDashboard.createFailed"));
       }
     } finally {
+      submittingRef.current = false;
       setPending(false);
     }
   }

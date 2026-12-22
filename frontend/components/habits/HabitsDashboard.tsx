@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useSWRConfig } from "swr";
 import { t, type EsKey } from "@/lib/i18n";
 import { DeckEmptyState } from "@/components/dashboard/DeckCard";
@@ -304,6 +304,7 @@ export default function HabitsDashboard({ todayYmd }: HabitsDashboardProps) {
   const [archivedOpen, setArchivedOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [overrides, setOverrides] = useState<Record<string, boolean>>({});
+  const pendingTogglesRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     if (!toast) return;
@@ -456,11 +457,18 @@ export default function HabitsDashboard({ todayYmd }: HabitsDashboardProps) {
       mutate(historyKey),
       mutate(monthFetchKey),
       mutate(HABITS_TODAY_KEY),
+      // The «Hoy» widget reads this exact day key; mutating it is what lets a
+      // hidden keep-alive Home pane pick up the toggle without remounting.
+      mutate(habitsHistoryKey(today, today)),
     ]);
   }
 
   async function handleToggle(habitId: string, date: string): Promise<void> {
     const key = `${habitId}|${date}`;
+    // One in-flight write per cell: a rapid second click must neither issue a
+    // second request nor race the optimistic rollback.
+    if (pendingTogglesRef.current.has(key)) return;
+    pendingTogglesRef.current.add(key);
     const currentlyDone = isDone(habitId, date);
     setOverrides((prev) => ({ ...prev, [key]: !currentlyDone }));
     try {
@@ -469,6 +477,7 @@ export default function HabitsDashboard({ todayYmd }: HabitsDashboardProps) {
     } catch {
       setToast(t("habitsDashboard.toggleFailed"));
     } finally {
+      pendingTogglesRef.current.delete(key);
       setOverrides((prev) => {
         if (!(key in prev)) return prev;
         const next = { ...prev };
