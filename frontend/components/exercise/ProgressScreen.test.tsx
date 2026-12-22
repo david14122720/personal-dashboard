@@ -593,13 +593,13 @@ describe("ProgressScreen metrics and charts", () => {
     expect(kpi("Ejercicios distintos")).toHaveTextContent("4");
     expect(within(kpis).getByText("6 en 30 días")).toBeInTheDocument();
 
-    const minutesChart = screen.getByRole("img", {
+    const minutesChart = await screen.findByRole("img", {
       name: /Gráfica de minutos por semana: .*40 min.*55,5 min/,
     });
     expect(minutesChart).toBeInTheDocument();
 
     expect(
-      screen.getByRole("img", {
+      await screen.findByRole("img", {
         name: /Gráfica de volumen por músculo: Pecho: 9 series; Dorsales: 4 series; Hombros: 3 series/,
       }),
     ).toBeInTheDocument();
@@ -630,12 +630,12 @@ describe("ProgressScreen metrics and charts", () => {
     expect(screen.getByText("1 sesión rápida en el rango")).toBeInTheDocument();
 
     expect(
-      screen.getByRole("img", {
+      await screen.findByRole("img", {
         name: /Gráfica de balance por grupo muscular: Pecho: 9 series \(60%\); Dorsales: 6 series \(40%\)/,
       }),
     ).toBeInTheDocument();
     expect(
-      screen.getByRole("img", {
+      await screen.findByRole("img", {
         name: /Gráfica de balance por patrón: Empuje: 8 series \(50%\); Tracción: 5 series \(31,3%\); Isométrico: 3 series \(18,7%\)/,
       }),
     ).toBeInTheDocument();
@@ -669,21 +669,21 @@ describe("ProgressScreen metrics and charts", () => {
     const windowGroup = screen.getByRole("group", { name: "Ventana de volumen muscular" });
     fireEvent.click(within(windowGroup).getByRole("radio", { name: "7 días" }));
     expect(
-      screen.getByRole("img", {
+      await screen.findByRole("img", {
         name: /Gráfica de volumen por músculo: Pecho: 4 series; Tríceps: 2 series/,
       }),
     ).toBeInTheDocument();
 
     fireEvent.click(within(windowGroup).getByRole("radio", { name: "30 días" }));
     expect(
-      screen.getByRole("img", {
+      await screen.findByRole("img", {
         name: /Gráfica de volumen por músculo: Pecho: 7 series; Dorsales: 3 series/,
       }),
     ).toBeInTheDocument();
 
     fireEvent.click(within(windowGroup).getByRole("radio", { name: "Rango (30 días)" }));
     expect(
-      screen.getByRole("img", {
+      await screen.findByRole("img", {
         name: /Gráfica de volumen por músculo: Pecho: 9 series/,
       }),
     ).toBeInTheDocument();
@@ -719,11 +719,11 @@ describe("ProgressScreen metrics and charts", () => {
     expect(
       screen.getAllByText("Sin minutos registrados en este rango").length,
     ).toBeGreaterThanOrEqual(1);
-    expect(screen.getAllByText("Sin series por músculo en esta ventana").length).toBeGreaterThanOrEqual(1);
+    expect((await screen.findAllByText("Sin series por músculo en esta ventana")).length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText("Sin progresión registrada")).toBeInTheDocument();
-    expect(screen.getByText("Sin datos de RPE o energía en este rango")).toBeInTheDocument();
-    expect(screen.getByText("Sin series con músculo primario en este rango")).toBeInTheDocument();
-    expect(screen.getByText("Sin datos de patrón de movimiento en este rango")).toBeInTheDocument();
+    expect(await screen.findByText("Sin datos de RPE o energía en este rango")).toBeInTheDocument();
+    expect(await screen.findByText("Sin series con músculo primario en este rango")).toBeInTheDocument();
+    expect(await screen.findByText("Sin datos de patrón de movimiento en este rango")).toBeInTheDocument();
     expect(screen.getByText("Sin molestias reportadas en el rango")).toBeInTheDocument();
     expect(screen.getByText("Sin duraciones comparables")).toBeInTheDocument();
   });
@@ -777,7 +777,7 @@ describe("ProgressScreen body data section (T13/S1)", () => {
     expect(bodyKpi("Gasto total")).toHaveTextContent(/2\.558\s*kcal\/día/);
     expect(bodyKpi("Gasto total")).toHaveTextContent("estimación");
 
-    const chart = screen.getByRole("img", {
+    const chart = await screen.findByRole("img", {
       name: /Gráfica de peso: .*19 de dic: 70,5 kg \(promedio 7 días: 70,8 kg\).*peso objetivo: 68 kg/,
     });
     expect(chart).toBeInTheDocument();
@@ -895,8 +895,8 @@ describe("ProgressScreen body data section (T13/S1)", () => {
       expect(bodyKpi(label)).toHaveTextContent("—");
     }
     expect(bodyKpi("Peso")).toHaveTextContent("Cambio 30 días: —");
-    expect(screen.getByText("Sin mediciones de peso")).toBeInTheDocument();
-    expect(screen.getByText("Sin mediciones registradas")).toBeInTheDocument();
+    expect(await screen.findByText("Sin mediciones registradas")).toBeInTheDocument();
+    expect(await screen.findByText("Sin mediciones de peso")).toBeInTheDocument();
     expect(screen.queryByRole("list", { name: "Señales corporales" })).toBeNull();
     expect(
       screen.getByText("El IMC no distingue músculo de grasa y las calorías son estimaciones"),
@@ -1013,5 +1013,6 @@ describe("ProgressScreen body data section (T13/S1)", () => {
     await waitFor(() => expect(bodyRequests.length).toBeGreaterThanOrEqual(2));
     expect(await screen.findByText("Evolución del peso")).toBeInTheDocument();
     expect(screen.getByText("Normal")).toBeInTheDocument();
+    expect(await screen.findByRole("img", { name: /Gráfica de peso:/ })).toBeInTheDocument();
   });
 });

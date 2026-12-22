@@ -1,5 +1,6 @@
 "use client";
 
+import dynamic from "next/dynamic";
 import { useMemo, useState } from "react";
 import DeckCard, { DeckEmptyState } from "@/components/dashboard/DeckCard";
 import { SectionError } from "@/components/dashboard/SectionStates";
@@ -38,13 +39,7 @@ import {
 import { forceLabel, muscleLabel } from "@/lib/exercise/options";
 import { usePrefersReducedMotion } from "@/lib/dashboard/useReducedMotion";
 import { t, type EsKey } from "@/lib/i18n";
-import BodyWeightChart from "./BodyWeightChart";
-import {
-  ExerciseBarChart,
-  ExerciseLineChart,
-  type ExerciseBarDatum,
-  type ExerciseLineDatum,
-} from "./ExerciseCharts";
+import type { ExerciseBarDatum, ExerciseLineDatum } from "./ExerciseCharts";
 import {
   BulbIcon,
   CalendarIcon,
@@ -66,6 +61,37 @@ const RANGE_OPTIONS: Array<{ value: ExerciseStatsRange; labelKey: EsKey }> = [
 
 type MuscleWindow = "7d" | "30d" | "range";
 type ProgressMetric = "weight" | "reps" | "duration_seconds";
+
+function ChartFallback({ height }: { height: number }) {
+  return (
+    <div
+      aria-hidden="true"
+      style={{ height }}
+      className="w-full animate-pulse rounded-lg border border-hair bg-card motion-reduce:animate-none"
+    />
+  );
+}
+
+const ExerciseBarChart = dynamic(
+  () => import("./ExerciseCharts").then((mod) => mod.ExerciseBarChart),
+  {
+    ssr: false,
+    loading: () => <ChartFallback height={240} />,
+  },
+);
+
+const ExerciseLineChart = dynamic(
+  () => import("./ExerciseCharts").then((mod) => mod.ExerciseLineChart),
+  {
+    ssr: false,
+    loading: () => <ChartFallback height={240} />,
+  },
+);
+
+const BodyWeightChart = dynamic(() => import("./BodyWeightChart"), {
+  ssr: false,
+  loading: () => <ChartFallback height={260} />,
+});
 
 function ProgressSkeleton() {
   return (
