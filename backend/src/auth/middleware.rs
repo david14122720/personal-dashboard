@@ -306,6 +306,22 @@ pub fn is_public_api_path(path: &str) -> bool {
     )
 }
 
+/// Round 12 (S5): exact path forms of the logout route that must bypass the
+/// pre-extraction auth gate so [`crate::routes::logout::logout_handler`] can
+/// clear both accepted session cookies even when the presented credential is
+/// invalid, expired or belongs to a deactivated user.
+///
+/// Separate from [`is_public_api_path`] on purpose: logout is not a public
+/// credential-issuing route, it only skips the pre-handler gate (which would
+/// answer 401 without clearing cookies); the handler still authenticates and
+/// revokes. Like `is_public_api_path`, only exact paths match, with trailing
+/// slashes normalized consistently, so no protected route can be skipped by
+/// path confusion.
+pub fn is_logout_api_path(path: &str) -> bool {
+    let path = path.trim_end_matches('/');
+    matches!(path, "/logout" | "/api/logout")
+}
+
 /// Test-only routes used by the `/api` layer placement tests are not part of
 /// the production surface. Exempting them under `cfg(test)` lets the DB-free
 /// timeout/cache/header harness keep exercising those layers; production
@@ -348,7 +364,7 @@ pub async fn api_auth_gate_middleware(
         return next.run(request).await;
     }
     let path = request.uri().path();
-    if is_public_api_path(path) {
+    if is_public_api_path(path) || is_logout_api_path(path) {
         return next.run(request).await;
     }
     #[cfg(test)]
@@ -933,6 +949,33 @@ mod tests {
     }
 
     // -- Round 11 (F-13bb75f504): pre-extraction auth gate --
+
+    #[test]
+    fn logout_gate_exemption_is_narrow_and_matches_trailing_slashes_consistently() {
+        for path in ["/logout", "/api/logout", "/logout/", "/api/logout/"] {
+            assert!(is_logout_api_path(path), "{path} must bypass the auth gate");
+            assert!(
+                !is_public_api_path(path),
+                "{path} must not broaden the public credential-route predicate"
+            );
+        }
+        for path in [
+            "/",
+            "/logoutx",
+            "/api/logoutx",
+            "/logout/extra",
+            "/api/logout/extra",
+            "/api/logout/../me",
+            "/api/logout%2f..%2fme",
+            "/api/me",
+            "/login",
+        ] {
+            assert!(
+                !is_logout_api_path(path),
+                "{path} must NOT bypass the auth gate as logout"
+            );
+        }
+    }
 
     #[test]
     fn public_auth_gate_paths_are_exact_and_cover_nested_and_unstripped_forms() {

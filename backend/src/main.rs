@@ -3621,6 +3621,217 @@ mod api_nest_tests {
             .await
             .expect("cleanup user");
     }
+
+    // -- Round 12 (S5): logout bypasses the pre-extraction auth gate --
+
+    fn logout_request(cookie_value: &str) -> Request<Body> {
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/logout")
+            .header(
+                axum::http::header::COOKIE,
+                format!("{}={cookie_value}", auth::middleware::SESSION_COOKIE_NAME),
+            )
+            .header("sec-fetch-site", "same-origin")
+            .body(Body::empty())
+            .expect("logout request")
+    }
+
+    fn assert_logout_clears_both_cookie_names(res: &axum::response::Response) {
+        let cookies: Vec<String> = res
+            .headers()
+            .get_all(axum::http::header::SET_COOKIE)
+            .iter()
+            .map(|value| value.to_str().expect("ASCII Set-Cookie").to_string())
+            .collect();
+        assert_eq!(
+            cookies.len(),
+            2,
+            "logout must clear exactly both accepted cookie names: {cookies:?}"
+        );
+        for name in ["__Host-pd_session=;", "pd_session=;"] {
+            let cookie = cookies
+                .iter()
+                .find(|cookie| cookie.starts_with(name))
+                .unwrap_or_else(|| panic!("logout must clear {name}: {cookies:?}"));
+            for attribute in [
+                "; HttpOnly",
+                "; SameSite=Strict",
+                "; Path=/",
+                "; Max-Age=0",
+            ] {
+                assert!(
+                    cookie.contains(attribute),
+                    "{name} clear must keep {attribute}: {cookie}"
+                );
+            }
+        }
+        let host_clear = cookies
+            .iter()
+            .find(|cookie| cookie.starts_with("__Host-pd_session=;"))
+            .expect("__Host clear present");
+        assert!(
+            host_clear.contains("; Secure"),
+            "the cleared __Host cookie must keep Secure: {host_clear}"
+        );
+    }
+
+    #[tokio::test]
+    // `COOKIE_SECURE` is process-wide; hold the lock across the router calls.
+    #[allow(clippy::await_holding_lock)]
+    async fn logout_route_bypasses_gate_and_clears_cookies_for_invalid_deactivated_and_expired_cookies_db() {
+        let Some(url) = std::env::var("DATABASE_URL").ok() else {
+            eprintln!(
+                "SKIP logout_route_bypasses_gate_and_clears_cookies_for_invalid_deactivated_and_expired_cookies_db: no DATABASE_URL"
+            );
+            return;
+        };
+        let _guard = crate::config::cookie_env_test_lock();
+        let _env = crate::config::CookieSecureEnv::set(Some("true"));
+        let pool = sqlx::PgPool::connect_lazy(&url).expect("lazy pool from DATABASE_URL");
+        let app = assemble(
+            AppState {
+                pool: pool.clone(),
+                session_ttl_hours: 24,
+                rate_limiter: Arc::new(auth::rate_limit::LoginRateLimiter::new()),
+            },
+            None,
+            api_routes(),
+            Duration::from_secs(15),
+            api_limiter(600),
+        );
+
+        // Invalid credential: the handler (not the gate) returns the generic
+        // 401 envelope and still clears both accepted cookie names.
+        let res = app
+            .clone()
+            .oneshot(logout_request("not-a-real-session-token"))
+            .await
+            .expect("infallible");
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert_logout_clears_both_cookie_names(&res);
+        let value = body_json(res).await;
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "error": {"code": "UNAUTHORIZED", "message": "Invalid credentials"}
+            })
+        );
+
+        // Deactivated user: same generic 401 plus both cookie deletions.
+        let (user_id, raw) = seed_router_session(&pool, "logout-deactivated").await;
+        sqlx::query("UPDATE users SET is_active = FALSE WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .expect("deactivate user");
+        let res = app
+            .clone()
+            .oneshot(logout_request(&raw))
+            .await
+            .expect("infallible");
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert_logout_clears_both_cookie_names(&res);
+        let value = body_json(res).await;
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "error": {"code": "UNAUTHORIZED", "message": "Invalid credentials"}
+            })
+        );
+        let revoked: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+            "SELECT revoked_at FROM sessions WHERE token_hash = $1",
+        )
+        .bind(auth::tokens::hash_token(&raw))
+        .fetch_one(&pool)
+        .await
+        .expect("read deactivated session");
+        assert!(
+            revoked.is_none(),
+            "a deactivated user's logout must not revoke the session row"
+        );
+        cleanup_router_user(&pool, user_id).await;
+
+        // Expired session of an active owner keeps the existing idempotent
+        // logout behavior (204, revoked=false) but must still clear both
+        // accepted cookies instead of being intercepted by the gate.
+        let (expired_user, expired_raw) = seed_router_session(&pool, "logout-expired").await;
+        sqlx::query(
+            "UPDATE sessions SET expires_at = now() - interval '1 hour' WHERE token_hash = $1",
+        )
+        .bind(auth::tokens::hash_token(&expired_raw))
+        .execute(&pool)
+        .await
+        .expect("expire session");
+        let res = app
+            .clone()
+            .oneshot(logout_request(&expired_raw))
+            .await
+            .expect("infallible");
+        assert_eq!(
+            res.status(),
+            StatusCode::NO_CONTENT,
+            "logout of an expired active-owner session remains idempotent 204"
+        );
+        assert_logout_clears_both_cookie_names(&res);
+        sqlx::query("DELETE FROM security_events WHERE user_id = $1")
+            .bind(expired_user)
+            .execute(&pool)
+            .await
+            .expect("cleanup expired events");
+        cleanup_router_user(&pool, expired_user).await;
+    }
+
+    #[tokio::test]
+    // `COOKIE_SECURE` is process-wide; hold the lock across the router calls.
+    #[allow(clippy::await_holding_lock)]
+    async fn logout_route_bypasses_gate_revokes_and_clears_cookies_for_active_session_db() {
+        let Some(url) = std::env::var("DATABASE_URL").ok() else {
+            eprintln!(
+                "SKIP logout_route_bypasses_gate_revokes_and_clears_cookies_for_active_session_db: no DATABASE_URL"
+            );
+            return;
+        };
+        let _guard = crate::config::cookie_env_test_lock();
+        let _env = crate::config::CookieSecureEnv::set(Some("true"));
+        let pool = sqlx::PgPool::connect_lazy(&url).expect("lazy pool from DATABASE_URL");
+        let (user_id, raw) = seed_router_session(&pool, "logout-active").await;
+        let app = assemble(
+            AppState {
+                pool: pool.clone(),
+                session_ttl_hours: 24,
+                rate_limiter: Arc::new(auth::rate_limit::LoginRateLimiter::new()),
+            },
+            None,
+            api_routes(),
+            Duration::from_secs(15),
+            api_limiter(600),
+        );
+
+        let res = app
+            .oneshot(logout_request(&raw))
+            .await
+            .expect("infallible");
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        assert_logout_clears_both_cookie_names(&res);
+        let revoked: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+            "SELECT revoked_at FROM sessions WHERE token_hash = $1",
+        )
+        .bind(auth::tokens::hash_token(&raw))
+        .fetch_one(&pool)
+        .await
+        .expect("read active session");
+        assert!(
+            revoked.is_some(),
+            "logout of an active session must revoke the session row"
+        );
+        sqlx::query("DELETE FROM security_events WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .expect("cleanup logout events");
+        cleanup_router_user(&pool, user_id).await;
+    }
 }
 
 #[cfg(test)]
