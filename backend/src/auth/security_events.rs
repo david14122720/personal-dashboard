@@ -220,21 +220,32 @@ impl ThrottlePersistDedupe {
     }
 
     fn claim(&mut self, key: &str, now: std::time::Instant) -> bool {
-        self.seen
-            .retain(|_, seen| now.duration_since(*seen) < self.cooldown);
-        if self.seen.contains_key(key) {
-            return false;
+        // Hot path O(1): a live key inside its cooldown stays coalesced and
+        // an expired existing key reclaims its own slot in place.
+        if let Some(seen_at) = self.seen.get_mut(key) {
+            if now.duration_since(*seen_at) < self.cooldown {
+                return false;
+            }
+            *seen_at = now;
+            return true;
         }
         if self.seen.len() >= self.cap {
-            let Some(victim) = self
-                .seen
-                .iter()
-                .min_by_key(|(_, seen)| **seen)
-                .map(|(key, _)| key.clone())
-            else {
-                return false;
-            };
-            self.seen.remove(&victim);
+            // Lazy cap-only pruning: drop expired keys only when a new key
+            // would exceed the cap, then evict the oldest live timestamp if
+            // the table is still full.
+            self.seen
+                .retain(|_, seen| now.duration_since(*seen) < self.cooldown);
+            if self.seen.len() >= self.cap {
+                let Some(victim) = self
+                    .seen
+                    .iter()
+                    .min_by_key(|(_, seen)| **seen)
+                    .map(|(key, _)| key.clone())
+                else {
+                    return false;
+                };
+                self.seen.remove(&victim);
+            }
         }
         self.seen.insert(key.to_string(), now);
         true
@@ -1461,6 +1472,81 @@ mod tests {
             dedupe.claim("key-a", now + Duration::from_millis(1)),
             "releasing a failed claim must allow a retry to persist"
         );
+    }
+
+    #[test]
+    fn throttle_dedupe_existing_key_expires_and_reclaims_in_place_at_cooldown_boundary() {
+        use std::time::{Duration, Instant};
+
+        let base = Instant::now();
+        let cooldown = Duration::from_secs(60);
+        let mut dedupe = ThrottlePersistDedupe::new(4, cooldown);
+        assert!(dedupe.claim("key-a", base));
+        assert!(
+            !dedupe.claim("key-a", base + cooldown - Duration::from_millis(1)),
+            "still inside the cooldown"
+        );
+        let reclaimed_at = base + cooldown;
+        assert!(
+            dedupe.claim("key-a", reclaimed_at),
+            "the exact cooldown boundary expires the key and allows a new persist"
+        );
+        assert_eq!(dedupe.seen.len(), 1, "reclaiming must not grow the table");
+        assert_eq!(
+            dedupe.seen.get("key-a").copied(),
+            Some(reclaimed_at),
+            "reclaiming in place must refresh the timestamp"
+        );
+        assert!(!dedupe.claim("key-a", reclaimed_at + Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn throttle_dedupe_hot_key_is_o1_and_does_not_prune_stale_entries_below_cap() {
+        use std::time::{Duration, Instant};
+
+        let base = Instant::now();
+        let cooldown = Duration::from_secs(60);
+        let mut dedupe = ThrottlePersistDedupe::new(4, cooldown);
+        assert!(dedupe.claim("stale", base));
+        let hot_at = base + cooldown;
+        assert!(dedupe.claim("hot", hot_at));
+        for i in 1..=5 {
+            assert!(
+                !dedupe.claim("hot", hot_at + Duration::from_millis(i)),
+                "a live hot key must stay coalesced"
+            );
+        }
+        assert!(
+            dedupe.seen.contains_key("stale"),
+            "the hot path must not scan/prune the expired key below the cap"
+        );
+        assert!(dedupe.seen.contains_key("hot"));
+    }
+
+    #[test]
+    fn throttle_dedupe_prunes_expired_only_at_cap_then_evicts_oldest_live() {
+        use std::time::{Duration, Instant};
+
+        let base = Instant::now();
+        let cooldown = Duration::from_secs(60);
+        let mut dedupe = ThrottlePersistDedupe::new(2, cooldown);
+        assert!(dedupe.claim("old", base));
+        assert!(dedupe.claim("newer", base + Duration::from_millis(1)));
+        assert!(
+            dedupe.claim("third", base + Duration::from_millis(2)),
+            "a new key at the cap evicts the oldest live key"
+        );
+        assert_eq!(dedupe.seen.len(), 2);
+        assert!(!dedupe.seen.contains_key("old"));
+        assert!(dedupe.seen.contains_key("newer"));
+        assert!(dedupe.seen.contains_key("third"));
+
+        // Once the remaining live entries expire, a new key prunes them
+        // instead of evicting just one entry.
+        let after_expiry = base + cooldown + Duration::from_secs(1);
+        assert!(dedupe.claim("fresh", after_expiry));
+        assert_eq!(dedupe.seen.len(), 1);
+        assert!(dedupe.seen.contains_key("fresh"));
     }
 
     #[tokio::test]

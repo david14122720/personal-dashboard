@@ -19,11 +19,11 @@
 //! `127.0.0.1`.
 //!
 //! D6: the state is in-process, which assumes a single replica. The map is
-//! bounded exactly like `auth::rate_limit`'s login buckets: expired windows
-//! are pruned on every check and, once `MAX_KEYS` distinct addresses are
-//! tracked, the least recently started window is evicted, so a flood of unique
-//! sources can neither grow memory nor the per-request prune cost without
-//! bound.
+//! bounded exactly like `auth::rate_limit`'s login buckets: a hot existing key
+//! is handled in place in O(1), expired windows are pruned lazily only when a
+//! new key would exceed `MAX_KEYS`, and if the table is still at the cap the
+//! least recently started window is evicted, so a flood of unique sources can
+//! neither grow memory nor add per-request prune work without bound.
 
 use std::{
     collections::HashMap,
@@ -153,21 +153,39 @@ impl ApiRateLimiter {
     pub fn check(&self, ip: IpAddr) -> Result<(), Duration> {
         let now = (self.inner.clock)();
         let mut buckets = self.inner.buckets.lock().unwrap_or_else(|e| e.into_inner());
-        // Drop every bucket whose window already closed: this is the only
-        // eviction expired keys need, and it keeps the map small.
-        buckets.retain(|_, bucket| now.duration_since(bucket.window_start) < self.inner.window);
-        if !buckets.contains_key(&ip) && buckets.len() >= self.inner.max_keys {
-            // Only a *new* key can push the map past its cap, so the victim is
-            // the least recently started window. There is deliberately no
-            // "blocked keys are protected" preference here: every tracked key
-            // is at most one window old, and refusing to evict would let a
-            // flood of unique sources grow the map unbounded.
-            let victim = buckets
-                .iter()
-                .min_by_key(|(_, bucket)| bucket.window_start)
-                .map(|(key, _)| *key);
-            if let Some(victim) = victim {
-                buckets.remove(&victim);
+        if let Some(bucket) = buckets.get_mut(&ip) {
+            // Hot path O(1): an existing key is updated in place. An expired
+            // window is reset in place, never triggering a full-map scan.
+            if now.duration_since(bucket.window_start) >= self.inner.window {
+                bucket.window_start = now;
+                bucket.count = 0;
+            }
+            if bucket.count >= self.inner.budget {
+                return Err((bucket.window_start + self.inner.window)
+                    .saturating_duration_since(now));
+            }
+            bucket.count = bucket.count.saturating_add(1);
+            return Ok(());
+        }
+        if buckets.len() >= self.inner.max_keys {
+            // Lazy cap-only pruning: drop expired buckets only when a new key
+            // would push the map past its cap. If the map is still full of
+            // live windows, the victim is the least recently started window.
+            // There is deliberately no "blocked keys are protected"
+            // preference here: every tracked key is at most one window old,
+            // and refusing to evict would let a flood of unique sources grow
+            // the map unbounded.
+            buckets.retain(|_, bucket| {
+                now.duration_since(bucket.window_start) < self.inner.window
+            });
+            if buckets.len() >= self.inner.max_keys {
+                let victim = buckets
+                    .iter()
+                    .min_by_key(|(_, bucket)| bucket.window_start)
+                    .map(|(key, _)| *key);
+                if let Some(victim) = victim {
+                    buckets.remove(&victim);
+                }
             }
         }
         let bucket = buckets
@@ -419,5 +437,87 @@ mod tests {
             vec![ip_n(200)],
             "only the fresh window may survive the eviction pass"
         );
+    }
+
+    #[test]
+    fn expired_existing_key_resets_in_place_after_the_window() {
+        let clock = ManualClock::new();
+        let limiter = ApiRateLimiter::for_tests(2, WINDOW, clock.clock());
+
+        assert!(limiter.check(ip_n(1)).is_ok());
+        assert!(limiter.check(ip_n(1)).is_ok());
+        assert!(limiter.check(ip_n(1)).is_err());
+        clock.advance(WINDOW);
+        assert!(
+            limiter.check(ip_n(1)).is_ok(),
+            "an expired existing key must start a fresh budget"
+        );
+        assert_eq!(limiter.tracked_keys(), vec![ip_n(1)]);
+        assert!(limiter.check(ip_n(1)).is_ok());
+        assert!(limiter.check(ip_n(1)).is_err());
+    }
+
+    #[test]
+    fn repeated_hot_key_is_o1_and_does_not_prune_stale_entries_below_cap() {
+        let clock = ManualClock::new();
+        let limiter = ApiRateLimiter::for_tests_with_cap(10, WINDOW, 4, clock.clock());
+
+        // Seed a key that is still live at the end but first seed a key that
+        // will be expired when the hot key is checked repeatedly.
+        assert!(limiter.check(ip_n(1)).is_ok());
+        clock.advance(WINDOW / 2);
+        assert!(limiter.check(ip_n(2)).is_ok());
+        clock.advance(WINDOW / 2);
+
+        for _ in 0..5 {
+            assert!(limiter.check(ip_n(2)).is_ok());
+        }
+        let keys = limiter.tracked_keys();
+        assert!(
+            keys.contains(&ip_n(1)),
+            "the hot path must not scan/prune the expired key below the cap: {keys:?}"
+        );
+        assert!(keys.contains(&ip_n(2)));
+    }
+
+    #[test]
+    fn new_key_at_cap_prunes_expired_then_evicts_oldest_live_window() {
+        let clock = ManualClock::new();
+        let limiter = ApiRateLimiter::for_tests_with_cap(10, WINDOW, 2, clock.clock());
+
+        assert!(limiter.check(ip_n(1)).is_ok());
+        clock.advance(Duration::from_secs(1));
+        assert!(limiter.check(ip_n(2)).is_ok());
+        clock.advance(Duration::from_secs(1));
+        assert!(limiter.check(ip_n(3)).is_ok());
+
+        let keys = limiter.tracked_keys();
+        assert_eq!(keys.len(), 2);
+        assert!(!keys.contains(&ip_n(1)), "the oldest live window is evicted");
+        assert!(keys.contains(&ip_n(2)));
+        assert!(keys.contains(&ip_n(3)));
+
+        // Once those windows expire, a new key prunes them rather than
+        // evicting one live bucket at a time.
+        clock.advance(WINDOW);
+        assert!(limiter.check(ip_n(4)).is_ok());
+        assert_eq!(limiter.tracked_keys(), vec![ip_n(4)]);
+    }
+
+    #[test]
+    fn refused_requests_are_not_counted_again() {
+        let clock = ManualClock::new();
+        let limiter = ApiRateLimiter::for_tests(2, WINDOW, clock.clock());
+        assert!(limiter.check(ip_n(1)).is_ok());
+        assert!(limiter.check(ip_n(1)).is_ok());
+        for _ in 0..10 {
+            assert!(limiter.check(ip_n(1)).is_err());
+        }
+        let buckets = limiter
+            .inner
+            .buckets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert_eq!(buckets.get(&ip_n(1)).expect("bucket").count, 2);
     }
 }
