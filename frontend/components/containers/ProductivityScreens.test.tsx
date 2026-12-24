@@ -1,8 +1,9 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SWRConfig } from "swr";
 import type { EventWire } from "@/lib/api/productivity";
 import { t } from "@/lib/i18n";
+import { addDaysYmd, bogotaDayStart } from "@/lib/time/bogota";
 import ProductivityScreens from "./ProductivityScreens";
 
 process.env.NEXT_PUBLIC_API_URL = "http://test.local/api";
@@ -11,16 +12,22 @@ const API = "http://test.local/api";
 const EVENTS_URL = `${API}/events?shape=brief`;
 
 /**
- * RFC 3339 instant at a local wall-clock hour, `dayOffset` days from today.
- * The screen's "today" is the local calendar day (`toISODate` for the KPI
- * bounds, `eventOverlapsDate` for the derived list), so fixtures must be built
- * on that same clock or they rot when the test runs near midnight.
+ * RFC 3339 instant at a Bogotá wall-clock hour on a fixed calendar day.
+ * The screen's "today" is the America/Bogota calendar day (`toISODate` and
+ * `eventOverlapsDate`), so fixtures and the frozen clock must share that day
+ * rather than the host TZ — otherwise CI's UTC clock shifts the fixtures.
  */
-function localInstant(dayOffset: number, hour: number): string {
-  const date = new Date();
-  date.setDate(date.getDate() + dayOffset);
-  date.setHours(hour, 0, 0, 0);
-  return date.toISOString();
+const TODAY_YMD = "2026-10-12";
+const FIXED_NOW = new Date("2026-10-12T15:00:00Z"); // 10:00 in Bogotá
+
+function bogotaInstant(ymd: string, hour: number): string {
+  const dayStart = bogotaDayStart(ymd);
+  if (dayStart === null) throw new Error(`invalid day ${ymd}`);
+  return new Date(dayStart + hour * 60 * 60 * 1000).toISOString();
+}
+
+function fixedDay(offset: number): string {
+  return addDaysYmd(TODAY_YMD, offset);
 }
 
 function event(
@@ -40,10 +47,10 @@ const TODAY_COUNT = 2;
 
 function eventsFixture(): EventWire[] {
   return [
-    event("e1", "Cobro de ayer", localInstant(-1, 10)),
-    event("e2", "Trasnoche", localInstant(-1, 22), localInstant(0, 2)),
-    event("e3", "Reunión de hoy", localInstant(0, 23)),
-    event("e4", "Viaje de la próxima semana", localInstant(7, 10)),
+    event("e1", "Cobro de ayer", bogotaInstant(fixedDay(-1), 10)),
+    event("e2", "Trasnoche", bogotaInstant(fixedDay(-1), 22), bogotaInstant(TODAY_YMD, 2)),
+    event("e3", "Reunión de hoy", bogotaInstant(TODAY_YMD, 23)),
+    event("e4", "Viaje de la próxima semana", bogotaInstant(fixedDay(7), 10)),
   ];
 }
 
@@ -138,6 +145,8 @@ function renderScreens() {
 }
 
 beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(FIXED_NOW);
   events = eventsFixture();
   eventsPending = false;
   requested = [];
@@ -147,6 +156,10 @@ beforeEach(() => {
   patchNoteFailure = false;
   seenPatches.length = 0;
   fetchMock.mockClear();
+});
+
+afterEach(() => {
+  vi.useRealTimers();
 });
 
 describe("S18 · la pantalla de productividad lee /events una sola vez", () => {
